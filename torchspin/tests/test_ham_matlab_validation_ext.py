@@ -226,9 +226,12 @@ _TERM_BUILDERS = {
     'Hnn_12':  lambda s, c: ham_nn(s, [1, 2]),
     'Hnn_13':  lambda s, c: ham_nn(s, [1, 3]),
     'Hnn_23':  lambda s, c: ham_nn(s, [2, 3]),
-    'Hnz':     lambda s, c: ham_nz(s, _B0(c)),
-    'Hnz_1':   lambda s, c: ham_nz(s, _B0(c), [1]),
-    'Hnz_2':   lambda s, c: ham_nz(s, _B0(c), [2]),
+    # EasySpin 6.0.x ham_nz(Sys,B) returns +mu.B although its help text says
+    # -mu.B; torchspin returns -mu.B (consistent with ham_ez, ham_oz and ham).
+    # Negate to compare against the reference as generated.
+    'Hnz':     lambda s, c: -ham_nz(s, _B0(c)),
+    'Hnz_1':   lambda s, c: -ham_nz(s, _B0(c), [1]),
+    'Hnz_2':   lambda s, c: -ham_nz(s, _B0(c), [2]),
     'Hez':     lambda s, c: ham_ez(s, _B0(c)),
     'mux_e':   lambda s, c: ham_ez(s)[0],
     'muy_e':   lambda s, c: ham_ez(s)[1],

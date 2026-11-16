@@ -295,6 +295,25 @@ dimensions 56, 40, 24 and 8 in place of 216).
   default one by the amounts above.
 - The steps of the section above (B135) remain inside the blocks.
 
+## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (Unreleased)
+
+**Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
+stands for d_pert = prod(2I+1) levels of the perturbational nuclei, and the Mims amplitudes
+of one core line sum to d_pert, so torchspin divides the core Boltzmann (or `initState`)
+polarization by d_pert. EasySpin 6.0.x (`resfields.m`, Boltzmann and `initState` branches)
+divides by prod(2I+1) over *all* nuclei, core nuclei included, although those are already
+part of the normalized core populations; from the code, its hybrid spectrum should then be
+(2I_core+1)-fold weaker than its own matrix spectrum (4x for a 63Cu core). This is read from
+`resfields.m`, not yet confirmed by a MATLAB run. torchspin's hybrid matches its matrix
+result and is unchanged by uncoupled spectator nuclei. Shapes are unaffected; only absolute
+amplitude differs. At infinite temperature (no `Exp.Temperature`) both packages agree.
+
+**`ham_nz(sys, B)`.** torchspin returns `H = -(mux*B[0] + muy*B[1] + muz*B[2])`, as EasySpin's
+help text states and as `ham_ez`, `ham_oz` and `ham` do. EasySpin's code returns `+mu.B` for
+this call. The moment operators, `ham(sys, B)`, and all simulators agree with EasySpin.
+
+---
+
 ## `SpinSystem` input shapes follow EasySpin (0.9.15)
 
 The constructor accepts the short forms EasySpin's `validatespinsys.m` expands and expands

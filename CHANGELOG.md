@@ -6,6 +6,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
+  and non-equilibrium populations of the core levels were not divided by the number of
+  sublevels of the perturbational nuclei, while the Mims amplitudes of each core line sum to
+  that number, so every perturbational nucleus multiplied the spectrum by 2I+1 (an uncoupled
+  14N by 3, two by 9). Hybrid now agrees with `Method='matrix'` in absolute amplitude and is
+  unchanged by uncoupled spectator nuclei (`resfields_batch.py`; regression tests in
+  `test_pepper_hybrid.py`). The infinite-temperature path was already correct. EasySpin 6.0.x
+  divides by the nuclear count of the *whole* system in these branches, which by reading the
+  code should leave its hybrid (2I_core+1)-fold weaker than its matrix result (not yet confirmed
+  in MATLAB); torchspin does not reproduce that (see
+  KNOWN_LIMITATIONS.md).
+- **`ham_nz(sys, B)` sign.** The field-valued form now returns `-mu.B`, like `ham_ez`,
+  `ham_oz` and `ham`, so `ham(sys, B) - ham(sys, 0) == ham_ez(sys, B) + ham_nz(sys, B)`. The
+  moment operators (`ham_nz(sys)`) and therefore every simulator are unchanged; only direct
+  callers of the field-valued helper see the sign flip. EasySpin's `ham_nz.m` documents
+  `-mu.B` but computes `+mu.B`; the MATLAB parity test now compares against the negated
+  reference.
+
 ## [1.0.0] — 2026-12-03
 
 ### Changed
