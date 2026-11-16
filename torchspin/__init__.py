@@ -62,7 +62,7 @@ from torchspin.constants import (BMAGN, BOLTZMANN, CLIGHT, EVOLT, GFREE, NMAGN, 
 from torchspin.convspec import convspec
 from torchspin.eprload import eprload, eprload_info
 from torchspin.eprsave import eprsave, eprsave_info
-from torchspin.esfit import esfit, FitOptions, FitResult
+from torchspin.esfit import esfit, FitOptions, FitResult, reduce_bounds
 from torchspin.experiment import Experiment, Options
 from torchspin.curry import curry
 from torchspin.fastmotion import fastmotion
@@ -113,6 +113,7 @@ from torchspin.saffron import saffron, PulseExperiment, SaffronOptions
 from torchspin.signalprocessing import signalprocessing
 from torchspin.saffron_pathways import find_refocusing_pathways
 from torchspin.spinsystem import SpinSystem, nucspinrmv, nucspinkeep, nucspinadd, isotopologues, spinvec
+from torchspin.easyspin_io import save_easyspin, load_easyspin
 from torchspin.sigeq import sigeq
 from torchspin.fdaxis import fdaxis
 from torchspin.plegendre import plegendre
@@ -140,6 +141,8 @@ __all__ = [
     'pepper_autograd',
     # Core
     'SpinSystem',
+    'save_easyspin',
+    'load_easyspin',
     'nucspinrmv',
     'nucspinkeep',
     'nucspinadd',
@@ -288,6 +291,7 @@ __all__ = [
     'esfit',
     'FitOptions',
     'FitResult',
+    'reduce_bounds',
     # Batch simulation
     'batch_pepper',
     'batch_simulate',

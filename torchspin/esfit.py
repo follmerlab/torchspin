@@ -18,7 +18,7 @@ from typing import Callable, Optional, Union, Any
 from scipy.optimize import minimize, least_squares, OptimizeResult
 
 
-__all__ = ['esfit', 'FitOptions', 'FitResult', 'TorchSpinParameterHandler']
+__all__ = ['esfit', 'FitOptions', 'FitResult', 'TorchSpinParameterHandler', 'reduce_bounds']
 
 
 @dataclass
@@ -232,6 +232,33 @@ class FitOptions:
         ``progress``, checked after every evaluation; ``True`` stops the fit.
         An exception it raises propagates out of :func:`esfit`, since a stop
         condition that cannot be evaluated cannot be honored.
+    transforms : dict or None, default None
+        Coordinates the optimizer works in, per parameter: a mapping from a
+        parameter name exactly as :attr:`FitResult.pnames` spells it
+        (``'p1'`` for array-style fits; ``'Sys.tcorr'``, ``'Sys.lw[1]'``,
+        ``'Sys.g[0,2]'`` for dict-style fits) to ``'linear'`` (``u = p``),
+        ``'log'`` (``u = log10(p)``, for positive quantities spanning
+        decades) or ``'softplus'`` (``u = log(expm1(p))``, for positive
+        widths), the transforms of :class:`torchspin.ml.ParamSpec`. Unnamed
+        parameters are linear. The start point and the bounds are
+        transformed and the optimizer, the parameter clipping and the
+        uncertainty Jacobian work in ``u``; the model always receives the
+        physical values, and :class:`FitResult` reports ``pfit``,
+        ``p_start``, ``pstd``, ``ci95``, ``cov`` and ``history`` in physical
+        units (see :func:`esfit` Notes). ``'log'`` and ``'softplus'`` need a
+        finite lower bound ``lb > 0`` (``ValueError`` otherwise; a bound of 0,
+        e.g. the clipped lower bound of a dict-style ``vary`` on a
+        non-negative field, is not clamped silently). Step-size options act
+        in ``u`` (``lm_delta``, ``trf_diff_step``, ``trf_x_scale``), and the
+        ``best_x`` of ``callback``/``progress`` dicts is in ``u``. ``None``
+        or ``{}``: no transform, results identical to a fit without this
+        option.
+    keep_history : bool, default False
+        Keep every objective evaluation the optimizer makes in
+        :attr:`FitResult.history` as ``(p, rmsd)`` pairs, ``p`` the active
+        parameters in physical units after clipping to the bounds (the values
+        the model received). Off by default; the bookkeeping does not add
+        model evaluations.
 
     See Also
     --------
@@ -356,6 +383,10 @@ class FitOptions:
     progress_interval: float = 1.0
     max_time: Optional[float] = None
     stop_when: Optional[Callable] = None
+    # Optimizer coordinates per parameter name: 'linear' | 'log' | 'softplus'.
+    transforms: Optional[dict] = None
+    # Keep every evaluated (physical p, rmsd) pair in FitResult.history.
+    keep_history: bool = False
 
 
 @dataclass
@@ -459,10 +490,25 @@ class FitResult:
         failure of a fit is reported with a warning. A nonzero count means
         part of the parameter space could not be simulated (a bug in the
         model, or parameter ranges outside its domain).
+    p_full : numpy.ndarray, shape (n_total,), or None
+        All parameters at the fit, fixed ones included, in physical units and
+        in the order of ``p_fixed``.
+    pnames_full : list of str, length n_total, or None
+        Names of all parameters, in the order of ``p_fixed``.
+    lb, ub : numpy.ndarray, shape (n_total,), or None
+        Bounds the fit used, in physical units and in the order of
+        ``p_fixed`` (fixed parameters have ``lb == ub``). Used by
+        :func:`reduce_bounds`.
+    transforms : dict or None
+        ``FitOptions.transforms`` of the fit (``None`` without transforms).
+    history : list of (numpy.ndarray, float), or None
+        With ``FitOptions.keep_history``: every evaluation as ``(p, rmsd)``,
+        ``p`` the active parameters (physical units, clipped to the bounds)
+        in evaluation order, the start evaluation first. ``None`` otherwise.
 
     See Also
     --------
-    esfit, FitOptions
+    esfit, FitOptions, reduce_bounds
 
     Notes
     -----
@@ -472,6 +518,17 @@ class FitResult:
     a poor fit the value can be far off (even hugely negative). Compute
     ``1 - sum(res.residuals**2) / sum((data - data.mean())**2)`` yourself
     when the exact value matters.
+
+    With ``FitOptions.transforms``, ``pfit``, ``p_start``, ``pstd``, ``cov``
+    and ``ci95`` are in physical units: ``cov`` by the delta method
+    ``D C_u D`` (``D = diag(dp/du)`` at the fit), ``pstd`` its diagonal's
+    square root, and ``ci95`` the normal interval ``u +/- 1.96 sigma_u``
+    mapped back through the transform, so it is asymmetric about ``pfit``
+    for ``'log'`` and ``'softplus'`` parameters (and never crosses 0 for
+    them). ``corr`` is the same in both coordinates.
+
+    :meth:`to_dict`, :meth:`save` and :meth:`load` store a result as JSON;
+    see :meth:`to_dict`.
     """
     pfit: np.ndarray
     pnames: list[str]
@@ -501,6 +558,133 @@ class FitResult:
     elapsed_s: Optional[float] = None        # optimizer wall time (excludes the initial RMSD evaluation)
     interrupted: bool = False                # True when stopped early (interrupt, max_time, stop_when, callback)
     n_failed_evals: int = 0                  # model evaluations that raised and were penalized with rmsd 1e10
+    p_full: Optional[np.ndarray] = None      # all parameters at the fit (physical), order of p_fixed
+    pnames_full: Optional[list] = None       # names of all parameters, order of p_fixed
+    lb: Optional[np.ndarray] = None          # bounds of all parameters (physical), order of p_fixed
+    ub: Optional[np.ndarray] = None
+    transforms: Optional[dict] = None        # FitOptions.transforms of the fit
+    history: Optional[list] = None           # [(p_active_physical, rmsd), ...] with keep_history
+
+    _FORMAT = 'torchspin.FitResult'
+    _FORMAT_VERSION = 1
+
+    def to_dict(self) -> dict:
+        """A JSON-serializable dict of every field.
+
+        Arrays become (nested) lists, with their dtype and shape recorded
+        under ``'__arrays__'`` so :meth:`from_dict` restores them exactly;
+        NumPy scalars become Python numbers; ``history`` becomes a list of
+        ``[p_list, rmsd]`` pairs. Float values survive a JSON round trip
+        bit for bit (Python writes the shortest repr that round-trips).
+        Non-finite values (``nan`` in ``pstd``, infinite bounds) are kept as
+        the ``NaN``/``Infinity`` tokens of Python's :mod:`json`, which strict
+        JSON parsers outside Python may reject. Nothing is pickled; the
+        model and the options are not stored, except ``transforms``.
+
+        Returns
+        -------
+        dict
+        """
+        out: dict = {'__format__': self._FORMAT, '__version__': self._FORMAT_VERSION}
+        arrays: dict = {}
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if f.name == 'history':
+                out[f.name] = None if v is None else [
+                    [np.asarray(p, dtype=float).tolist(), float(c)] for p, c in v]
+            elif isinstance(v, np.ndarray):
+                arrays[f.name] = {'dtype': v.dtype.str, 'shape': list(v.shape)}
+                out[f.name] = v.tolist()
+            elif isinstance(v, np.generic):
+                out[f.name] = v.item()
+            elif isinstance(v, (list, tuple)):
+                out[f.name] = [x.item() if isinstance(x, np.generic) else x for x in v]
+            elif isinstance(v, dict):
+                out[f.name] = dict(v)
+            else:
+                out[f.name] = v
+        out['__arrays__'] = arrays
+        return out
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'FitResult':
+        """Rebuild a :class:`FitResult` from :meth:`to_dict` output.
+
+        Parameters
+        ----------
+        d : dict
+            Output of :meth:`to_dict` (possibly after a JSON round trip).
+
+        Returns
+        -------
+        FitResult
+
+        Raises
+        ------
+        ValueError
+            If ``d`` is not a serialized :class:`FitResult`.
+        """
+        if d.get('__format__') != cls._FORMAT:
+            raise ValueError("not a serialized torchspin FitResult (missing '__format__')")
+        arrays = d.get('__arrays__', {})
+        kw = {}
+        names = {f.name for f in dataclasses.fields(cls)}
+        for name in names:
+            if name not in d:
+                continue
+            v = d[name]
+            if name in arrays and v is not None:
+                meta = arrays[name]
+                v = np.array(v, dtype=np.dtype(meta['dtype'])).reshape(meta['shape'])
+            elif name == 'history' and v is not None:
+                v = [(np.array(p, dtype=float), float(c)) for p, c in v]
+            kw[name] = v
+        return cls(**kw)
+
+    def save(self, path) -> None:
+        """Write the result to ``path`` as JSON (see :meth:`to_dict`).
+
+        A single JSON file holds every field, the arrays (fit, residuals,
+        history, ...) as lists; at the sizes of EPR spectra this stays small
+        enough that no binary sidecar is used.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Output file, conventionally ``*.json``.
+        """
+        import json
+        with open(path, 'w') as fh:
+            json.dump(self.to_dict(), fh)
+
+    @classmethod
+    def load(cls, path) -> 'FitResult':
+        """Read a result written by :meth:`save`.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+
+        Returns
+        -------
+        FitResult
+            Equal field by field to the saved result.
+
+        Examples
+        --------
+        >>> import numpy as np, tempfile, os
+        >>> from torchspin import esfit, FitOptions, FitResult
+        >>> x = np.linspace(-3, 3, 61)
+        >>> res = esfit(np.exp(-x**2), lambda p: np.exp(-(x - p[0])**2), [0.2], vary=[1.0],
+        ...             options=FitOptions(method='levmar'))
+        >>> path = os.path.join(tempfile.mkdtemp(), 'fit.json')
+        >>> res.save(path)
+        >>> bool(np.array_equal(FitResult.load(path).pfit, res.pfit))
+        True
+        """
+        import json
+        with open(path) as fh:
+            return cls.from_dict(json.load(fh))
 
 
 class TorchSpinParameterHandler:
@@ -1568,6 +1752,16 @@ class _FitProgress:
         self.elapsed_s: Optional[float] = None
         self.n_failed_evals = 0
         self._warned: set = set()
+        # FitOptions.keep_history: every (x, f) pair; esfit sets to_physical to map
+        # the optimizer's coordinates to the physical parameters the model saw
+        self.history: Optional[list] = [] if getattr(options, 'keep_history', False) else None
+        self.to_physical: Optional[Callable] = None
+
+    def _keep(self, x, f) -> None:
+        x = np.array(x, dtype=float, copy=True)
+        if self.to_physical is not None:
+            x = self.to_physical(x)
+        self.history.append((x, float(f)))
 
     def warn_once(self, key: str, message: str) -> None:
         """Issue ``message`` as a RuntimeWarning the first time ``key`` occurs in this fit."""
@@ -1632,6 +1826,8 @@ class _FitProgress:
     def record(self, x, f: float, emit: bool = True) -> None:
         self.n_evaluations += 1
         self._count_failures((f,))
+        if self.history is not None:
+            self._keep(x, f)
         f = float(f)
         self.last_f = f
         if f < self.best_f:
@@ -1647,6 +1843,9 @@ class _FitProgress:
         F = np.asarray(F, dtype=float).ravel()
         if F.size == 0:
             return
+        if self.history is not None:
+            for x, f in zip(np.asarray(X), F):
+                self._keep(x, f)
         self.n_evaluations += int(F.size)
         i = int(np.argmin(F))
         self.last_f = float(F[i])
@@ -2835,6 +3034,155 @@ def _compute_fit_diagnostics(
     }
 
 
+def _seed_from_result(p0, resume: 'FitResult'):
+    """``p0`` with the parameters of ``resume`` set to ``resume.pfit`` (by name)."""
+    from torchspin._fit_transforms import seed_p0
+    names = list(resume.pnames)
+    pfit = np.asarray(resume.pfit, dtype=float).ravel()
+    if len(names) != pfit.size:
+        raise ValueError(
+            f"resume: {len(names)} parameter names but {pfit.size} values in pfit")
+    return seed_p0(p0, names, pfit)
+
+
+def _check_resume(handler: 'ParameterHandler', resume: 'FitResult', explicit_bounds: bool) -> None:
+    """Names of ``resume`` must be parameters of this fit and cover its active ones."""
+    full = list(handler.pnames)
+    active = handler.get_names()
+    unknown = [n for n in resume.pnames if n not in full]
+    if unknown:
+        raise ValueError(
+            f"resume: parameter(s) {unknown} are not parameters of this fit {full}")
+    missing = [n for n in active if n not in resume.pnames]
+    if missing:
+        raise ValueError(
+            f"resume: active parameter(s) {missing} of this fit are not in the resumed "
+            f"result (its parameters: {list(resume.pnames)})")
+    if explicit_bounds:
+        vals = dict(zip(resume.pnames, np.asarray(resume.pfit, dtype=float).ravel()))
+        for name, lo, hi in zip(full, handler.lb, handler.ub):
+            v = vals.get(name)
+            if v is not None and not (lo <= v <= hi):
+                raise ValueError(
+                    f"resume: {name} = {v!r} lies outside the bounds [{lo!r}, {hi!r}] of this fit")
+
+
+def _history_point(x, handler) -> np.ndarray:
+    """The physical active parameters the model received for optimizer point ``x``."""
+    lo, hi = handler.get_bounds()
+    xc = np.clip(np.asarray(x, dtype=float), lo, hi)
+    to_physical = getattr(handler, 'to_physical', None)
+    return to_physical(xc) if to_physical is not None else xc
+
+
+def _finalize_result(result: 'FitResult', param_handler, base_handler, tracker: '_FitProgress',
+                     options: 'FitOptions') -> None:
+    """Report transformed fits in physical units and attach bounds, layout and history."""
+    from torchspin._fit_transforms import TransformedParameterHandler
+    if isinstance(param_handler, TransformedParameterHandler):
+        u_fit = np.asarray(result.pfit, dtype=float)
+        result.pfit = param_handler.to_physical(u_fit)
+        result.p_start = param_handler.to_physical(np.asarray(result.p_start, dtype=float))
+        unc = param_handler.uncertainties_to_physical(
+            u_fit, {'pstd': result.pstd, 'ci95': result.ci95, 'cov': result.cov, 'corr': result.corr})
+        result.pstd, result.ci95, result.cov, result.corr = unc['pstd'], unc['ci95'], unc['cov'], unc['corr']
+        result.transforms = dict(param_handler.transforms)
+    result.p_full = np.asarray(base_handler.to_full(np.asarray(result.pfit, dtype=float)), dtype=float)
+    result.pnames_full = list(base_handler.pnames)
+    result.lb = np.array(base_handler.lb, dtype=float)
+    result.ub = np.array(base_handler.ub, dtype=float)
+    result.history = tracker.history
+
+
+def reduce_bounds(result: FitResult, k: float = 3.0):
+    """Narrow the bounds of a fit to ``pfit +/- k * pstd``, for a refinement fit.
+
+    Each active parameter gets the interval ``pfit +/- k * pstd`` intersected
+    with the bounds of the original fit, so the new bounds always lie within
+    the old ones and contain ``pfit``. For a parameter fitted with a
+    ``'log'`` or ``'softplus'`` transform the interval is taken in the
+    transformed coordinate, ``f^-1(u +/- k * sigma_u)`` (the same
+    construction as ``FitResult.ci95``), so it stays positive. A parameter
+    whose ``pstd`` is ``nan`` or 0 keeps its original bounds; fixed
+    parameters keep ``lb == ub``.
+
+    Parameters
+    ----------
+    result : FitResult
+        A result of :func:`esfit` with uncertainties (``pstd`` not ``None``)
+        and bounds (``result.lb``/``result.ub``, recorded by esfit).
+    k : float, default 3.0
+        Half-width of the new interval in standard deviations; must be > 0.
+
+    Returns
+    -------
+    lb, ub
+        The narrowed bounds in the form :func:`esfit` takes as ``lb``/``ub``:
+        for an array-style fit two arrays of shape ``(n_total,)`` (all
+        parameters, fixed ones included); for a dict-style fit two dicts in
+        the layout of ``vary``, e.g. ``{'Sys': {'lw': [[0.0], [0.45]]}}``,
+        with array fields as nested lists.
+
+    Raises
+    ------
+    ValueError
+        If ``k <= 0``, ``result.pstd`` is ``None`` (fit with
+        ``compute_uncertainties=True``), or the result carries no bounds.
+
+    See Also
+    --------
+    esfit : pass the bounds back with ``resume=result`` to start at ``pfit``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from torchspin import esfit, FitOptions, reduce_bounds
+    >>> x = np.linspace(-5, 5, 201)
+    >>> rng = np.random.default_rng(0)
+    >>> model = lambda p: np.exp(-0.5 * ((x - p[0]) / p[1]) ** 2)
+    >>> data = model([0.5, 1.2]) + 0.01 * rng.standard_normal(x.size)
+    >>> res = esfit(data, model, [0.0, 1.0], vary=[2.0, 0.5],
+    ...             options=FitOptions(method='levmar'))
+    >>> lb, ub = reduce_bounds(res, k=3.0)
+    >>> bool(np.all(lb >= res.lb) and np.all(ub <= res.ub))
+    True
+    >>> res2 = esfit(data, model, [0.0, 1.0], lb=lb, ub=ub, resume=res,
+    ...              options=FitOptions(method='levmar'))
+    """
+    from torchspin import _fit_transforms as _ft
+    if not k > 0:
+        raise ValueError(f"reduce_bounds: k must be > 0, got {k!r}")
+    if result.pstd is None:
+        raise ValueError(
+            "reduce_bounds: result has no pstd; fit with FitOptions(compute_uncertainties=True)")
+    if result.lb is None or result.ub is None or result.p_full is None or result.pnames_full is None:
+        raise ValueError(
+            "reduce_bounds: result carries no bounds (FitResult.lb/ub); it was not made by "
+            "this version of esfit")
+    lb_full = np.array(result.lb, dtype=float)
+    ub_full = np.array(result.ub, dtype=float)
+    active = ~np.asarray(result.p_fixed, dtype=bool)
+    tf = result.transforms or {}
+    kinds = [tf.get(n, 'linear') for n in result.pnames]
+    pfit = np.asarray(result.pfit, dtype=float)
+    pstd = np.asarray(result.pstd, dtype=float)
+    lb_a, ub_a = lb_full[active], ub_full[active]
+    u = _ft.forward(kinds, pfit)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        su = pstd / _ft.dp_du(kinds, pfit)
+    lo = _ft.inverse(kinds, u - k * su)
+    hi = _ft.inverse(kinds, u + k * su)
+    new_lb = np.maximum(lb_a, lo)
+    new_ub = np.minimum(ub_a, hi)
+    ok = np.isfinite(su) & (su > 0) & (new_lb < new_ub)
+    lb_full[active] = np.where(ok, new_lb, lb_a)
+    ub_full[active] = np.where(ok, new_ub, ub_a)
+    if _ft.is_dict_style_names(result.pnames_full):
+        return (_ft.names_to_nested(result.pnames_full, lb_full),
+                _ft.names_to_nested(result.pnames_full, ub_full))
+    return lb_full, ub_full
+
+
 def esfit(
     data: Union[np.ndarray, torch.Tensor],
     model_fn: Callable,
@@ -2842,7 +3190,8 @@ def esfit(
     vary: Optional[Union[np.ndarray, dict]] = None,
     lb: Optional[Union[np.ndarray, dict]] = None,
     ub: Optional[Union[np.ndarray, dict]] = None,
-    options: Optional[FitOptions] = None
+    options: Optional[FitOptions] = None,
+    resume: Optional[FitResult] = None,
 ) -> FitResult:
     """Fit a model to data by least squares (port of EasySpin's ``esfit``).
 
@@ -2907,8 +3256,19 @@ def esfit(
         the other methods need finite bounds (with an infinite bound they
         return NaN parameters, raise, or, for ``'grid'``, return ``p0``).
     options : FitOptions, optional
-        Algorithm, scaling, baseline, target, budget, parallelism and
-        progress. Default ``FitOptions()``.
+        Algorithm, scaling, baseline, target, budget, parallelism,
+        progress, parameter transforms and history. Default
+        ``FitOptions()``.
+    resume : FitResult, optional
+        A previous result (e.g. from :meth:`FitResult.load`) to start from:
+        each parameter named in ``resume.pnames`` gets ``resume.pfit`` as
+        its value in ``p0`` before the bounds are formed, so with ``vary``
+        the bounds are centered on the resumed values, while explicit
+        ``lb``/``ub`` are used as given (and must contain them). The names
+        must match this fit's parameters: a name ``p0`` does not have, or an
+        active parameter of this fit missing from ``resume``, raises
+        ``ValueError``. Combine with :func:`reduce_bounds` to refine a fit
+        in narrowed bounds.
 
     Returns
     -------
@@ -2932,6 +3292,11 @@ def esfit(
         ``lsq_negative_scale``, or a model output with the wrong number of
         values, raises ``ValueError`` only at the final evaluation, after the
         optimizer has run (see Notes).
+        ``FitOptions.transforms`` raises ``ValueError`` for an unknown
+        parameter name or transform, and for ``'log'``/``'softplus'`` on a
+        parameter whose lower bound is not finite and positive. ``resume``
+        raises ``ValueError`` when its parameter names do not match, or when
+        an array-style resumed value lies outside explicit ``lb``/``ub``.
     TypeError
         In the dict style, if a varied field is neither a number nor a
         list/array/tensor.
@@ -2970,6 +3335,18 @@ def esfit(
     ``1e-7 * max(|p|, 1)``), the covariance is the HC1 sandwich estimator
     ``(J'J)^-1 J' diag(r^2) J (J'J)^-1 * n_data / (n_data - n_active)``, and
     ``ci95`` is ``pfit +/- 1.96 * pstd``.
+
+    Transforms (``FitOptions.transforms``): the optimizer sees ``u = f(p)``
+    with bounds ``f(lb)``, ``f(ub)`` and start ``f(p0)``; every model call
+    gets ``p = f^-1(u)``. The Jacobian above is taken in ``u`` (step
+    ``1e-7 * max(|u|, 1)``) and its covariance ``C_u`` is reported in
+    physical units by the delta method, ``cov = D C_u D`` with ``D =
+    diag(dp/du)`` at the fit (``dp/du = p ln 10`` for ``'log'``, ``1 -
+    exp(-p)`` for ``'softplus'``). ``ci95`` is computed in ``u`` and mapped
+    back, ``[f^-1(u - 1.96 sigma_u), f^-1(u + 1.96 sigma_u)]``: for a
+    nonlinear transform it is asymmetric about ``pfit`` (a log-normal
+    interval for ``'log'``), which describes a positive parameter better
+    than ``pfit +/- 1.96 * pstd``. The shape stays ``(n_active, 2)``.
 
     Examples
     --------
@@ -3036,8 +3413,17 @@ def esfit(
         print(f"  Target:    {options.target}")
         print(f"  Data points: {len(data)}")
     
-    # 2. Parse parameters and bounds
+    # 2. Parse parameters and bounds (resume: start from a previous result's pfit;
+    #    transforms: the optimizer works in u = f(p), the model still gets p)
+    if resume is not None:
+        p0 = _seed_from_result(p0, resume)
     param_handler = ParameterHandler(p0, vary=vary, lb=lb, ub=ub)
+    if resume is not None:
+        _check_resume(param_handler, resume, explicit_bounds=vary is None)
+    base_handler = param_handler
+    if options.transforms:
+        from torchspin._fit_transforms import TransformedParameterHandler
+        param_handler = TransformedParameterHandler(base_handler, options.transforms)
     pvec_0 = param_handler.to_vector(p0)
     lb_vec, ub_vec = param_handler.get_bounds()
     pnames = param_handler.get_names()
@@ -3056,6 +3442,8 @@ def esfit(
     obj_fn = functools.partial(_objective_function, data=data, model_wrapper=model_wrapper,
                                param_handler=param_handler, options=worker_options)
     tracker = _FitProgress(options, options.method, n_params=param_handler.n_active, n_data=len(data))
+    if tracker.history is not None:
+        tracker.to_physical = functools.partial(_history_point, handler=param_handler)
     tracked = _TrackedObjective(obj_fn, tracker)
     
     # 5. Evaluate initial RMSD (recorded, so an early interrupt still returns p0)
@@ -3176,10 +3564,11 @@ def esfit(
             interrupted=tracker.interrupted,
             n_failed_evals=tracker.n_failed_evals,
         )
+        _finalize_result(result, param_handler, base_handler, tracker, options)
     
         if options.verbosity > 0:
             print("\nFitted parameters:")
-            for i, (name, val, std) in enumerate(zip(pnames, pfit_vec, uncertainties['pstd'] if uncertainties['pstd'] is not None else [None]*len(pfit_vec))):
+            for i, (name, val, std) in enumerate(zip(pnames, result.pfit, result.pstd if result.pstd is not None else [None]*len(pfit_vec))):
                 if std is not None:
                     print(f"  {name}: {val:.6e} ± {std:.6e}")
                 else:

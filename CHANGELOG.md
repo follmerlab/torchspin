@@ -6,6 +6,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **Parameter transforms in `esfit`:** `FitOptions.transforms={'Sys.tcorr': 'log', ...}`
+  (`'linear'`, `'log'` = log10, `'softplus'`, the same definitions as `ml.ParamSpec`). The
+  optimizer and the uncertainty Jacobian work in transformed coordinates; the model always
+  sees physical values. `pfit`, `pstd` and `cov` are reported in physical units (delta method);
+  `ci95` is mapped back from the transformed interval, so it is asymmetric for `'log'` and never
+  crosses zero. `'log'`/`'softplus'` require a finite lower bound > 0. Without transforms the
+  results are bit-identical to before (all 10 methods tested). New `torchspin/_fit_transforms.py`.
+- **Fit persistence:** `FitResult.to_dict()/from_dict()/save(path)/load(path)` (one JSON file,
+  no pickling, bit-exact round trip); `FitOptions.keep_history` records every evaluated point
+  as `FitResult.history`; `esfit(..., resume=result)` restarts from a saved fit;
+  `reduce_bounds(result, k=3.0)` returns `lb`/`ub` narrowed to `pfit ± k·pstd`.
+  `FitResult` also carries `p_full`, `pnames_full`, `lb`, `ub` and `transforms`.
+- **EasySpin `.mat` interoperability:** `save_easyspin(path, Sys, Exp, Opt)` /
+  `load_easyspin(path)` (new `torchspin/easyspin_io.py`) write and read MATLAB structs with
+  EasySpin field names and units; torchspin-only fields travel in a separate `torchspin_extra`
+  struct, and EasySpin fields torchspin does not model are kept in a `passthrough` dict with a
+  warning. `SpinSystem.to_dict()/from_dict()` and `Experiment.to_dict()/from_dict()` give
+  JSON-safe round trips. Checked against a MATLAB-generated reference (`ref_pepper_ext.mat`).
+
 ### Fixed
 
 - **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
