@@ -188,3 +188,42 @@ def test_hybrid_is_not_silently_differentiable():
     sys = _sys(1)
     with pytest.raises(NotImplementedError, match='hybrid'):
         pepper_autograd(sys, _exp(), _hybrid_opt())
+
+
+# ── Population normalization at finite temperature / with initState ─────────
+# Regression for the spectator-nucleus amplitude bug: with Exp.Temperature set,
+# the Boltzmann populations of the core levels were not divided by the number
+# of perturbational nuclear sublevels, while the Mims amplitudes of each core
+# line sum to that number, so every uncoupled 14N multiplied the spectrum by 3.
+
+def _spectator_sys(n_spectators):
+    return SpinSystem(S=[0.5], g=[[2.05, 2.05, 2.22]],
+                      Nucs=['63Cu'] + ['14N'] * n_spectators,
+                      A=[[20.0, 20.0, 620.0]] + [[0.0, 0.0, 0.0]] * n_spectators,
+                      lw=[0.8, 0.3])
+
+
+@pytest.mark.parametrize('temperature', [None, 300.0, 4.0])
+def test_uncoupled_spectators_do_not_change_hybrid_amplitude(temperature):
+    exp = Experiment(mwFreq=9.5, Range=[260.0, 360.0], nPoints=256, Temperature=temperature)
+    opt = Options(Method='hybrid', HybridCoreNuclei=[1], GridSize=13,
+                  GridSymmetry='D2h', Verbosity=0)
+    ref = pepper(_spectator_sys(0), exp, opt)[1].numpy()
+    for n in (1, 2):
+        spc = pepper(_spectator_sys(n), exp, opt)[1].numpy()
+        np.testing.assert_allclose(spc, ref, rtol=0, atol=1e-9 * np.abs(ref).max(),
+                                   err_msg=f'{n} spectator(s), T={temperature}')
+
+
+@pytest.mark.parametrize('temperature', [None, 300.0])
+def test_hybrid_matches_matrix_amplitude_at_temperature(temperature):
+    """Weakly coupled 14N: hybrid and exact diagonalization must agree in absolute
+    amplitude, not only in shape, with and without Boltzmann populations."""
+    sys = _sys(1, a_n=5.0)
+    exp = Experiment(mwFreq=9.347144, Range=[233.8, 433.8], nPoints=1024,
+                     Temperature=temperature)
+    opt = dict(GridSize=[31, 4], Verbosity=0)
+    exact = pepper(sys, exp, Options(**opt))[1].numpy()
+    hyb = pepper(sys, exp, Options(Method='hybrid', HybridCoreNuclei=[1], **opt))[1].numpy()
+    assert _cos(hyb, exact) > 0.999
+    assert abs(np.abs(hyb).max() / np.abs(exact).max() - 1) < 0.01

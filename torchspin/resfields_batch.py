@@ -422,9 +422,27 @@ def resfields_batch(
     dBdE = torch.where(slope > 1e-5, 1.0 / slope, torch.ones_like(slope))
     intensities_all = intensities_all * dBdE
 
+    # With Method='hybrid' the populations below are those of the *core* levels,
+    # but every core level stands for d_pert levels (one per sublevel of the
+    # perturbational nuclei), and the Mims-matrix amplitudes of one core line,
+    # summed over its sub-lines, give back d_pert.  Dividing by d_pert keeps
+    # the total intensity independent of how many nuclei are treated
+    # perturbationally (an uncoupled spectator nucleus changes nothing) and
+    # makes hybrid agree with Method='matrix'.  EasySpin's resfields.m divides
+    # by prod(2I+1) over *all* nuclei in these two branches, core nuclei
+    # included, so its hybrid comes out (2I_core+1)-fold weaker than its
+    # matrix result there; see KNOWN_LIMITATIONS.md.  The infinite-temperature
+    # branch below already counts every nucleus exactly once.
+    d_pert = 1.0
+    if hybrid is not None:
+        _full = hybrid['full_sys']
+        _mults = _full.n or [1] * _full.nNuclei
+        for _i in hybrid['perturb_idx']:
+            d_pert *= (2 * _full.I[_i] + 1) ** int(_mults[_i])
+
     # Non-equilibrium populations (EasySpin Sys.initState): polarization
-    # <u|rho|u> - <v|rho|v> (or rho[u,u]-rho[v,v] in the eigenbasis); nuclear
-    # sublevels are already accounted for in rho (no 1/prod(2I+1)).
+    # <u|rho|u> - <v|rho|v> (or rho[u,u]-rho[v,v] in the eigenbasis); the core
+    # nuclear sublevels are already accounted for in rho.
     if init_state is not None:
         rho, basis = init_state
         rho = rho.to(device=psi_i.device, dtype=psi_i.dtype)
@@ -435,7 +453,7 @@ def resfields_batch(
             pu = (psi_i.conj() * (psi_i @ rho.T)).sum(dim=-1).real
             pv = (psi_j.conj() * (psi_j @ rho.T)).sum(dim=-1).real
             polar = pu - pv
-        intensities_all = intensities_all * polar
+        intensities_all = intensities_all * (polar / d_pert)
     # Boltzmann populations
     elif exp.Temperature is not None and exp.Temperature > 0:
         from torchspin.constants import PLANCK, BOLTZMANN
@@ -445,7 +463,7 @@ def resfields_batch(
         pops   = torch.exp(-pf * rel_E)
         pops   = pops / pops.sum(dim=-1, keepdim=True)   # out of place: keeps autograd through Exp
         polar  = (pops[bk, pi_bk] - pops[bk, pj_bk]).real
-        intensities_all = intensities_all * polar
+        intensities_all = intensities_all * (polar / d_pert)
     else:
         # Infinite temperature (EasySpin resfields.m): polarization 1 shared
         # among the nuclear sublevels → 1/prod(2I+1).  With hybrid the count is
