@@ -14,7 +14,7 @@ import warnings
 import numpy as np
 import torch
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Union, Any
+from typing import Callable, Optional, Sequence, Union, Any
 from scipy.optimize import minimize, least_squares, OptimizeResult
 
 
@@ -259,6 +259,42 @@ class FitOptions:
         parameters in physical units after clipping to the bounds (the values
         the model received). Off by default; the bookkeeping does not add
         model evaluations.
+    weights : sequence of float or None, default None
+        Relative weights of the data blocks of a global (multi-dataset) fit,
+        one per block (see :func:`esfit`, ``data`` given as a list). The
+        weight multiplies the block's (target-transformed) residuals, so it
+        enters the sum of squares as ``weight**2``. Only the ratios matter:
+        the weights are normalized so that equal weights reproduce the plain
+        RMSD over all points, ``rmsd = sqrt(sum_b w_b**2 * SSR_b / sum_b
+        w_b**2 * N_b)``. A weight of 0 removes a block from the fit (its
+        model is still evaluated). ``None``: all 1. Must be finite, >= 0,
+        not all 0, and have one entry per block (a single array counts as
+        one block); ``ValueError`` otherwise.
+    n_starts : int, default 1
+        Number of local fits started from different points, to find
+        alternative minima. ``1``: a single fit from ``p0`` (results
+        identical to a fit without this option). ``> 1``: start 0 is
+        ``p0``, the other ``n_starts - 1`` starts are a scrambled Sobol
+        sequence (seeded with ``seed``) within the bounds (in the
+        transformed coordinates with ``transforms``); ``method`` runs from
+        each start, the endpoints are clustered (``cluster_tol``) and the
+        best cluster becomes the fit, the others
+        :attr:`FitResult.alternatives`. The cost is about ``n_starts``
+        single fits; the starts run one after another (each local fit still
+        uses ``n_workers`` for its finite-difference probes). Needs finite
+        bounds on all active parameters (``ValueError`` otherwise). Meant
+        for the local methods; the population methods hardly depend on the
+        start point.
+    cluster_tol : float, default 1e-2
+        Two endpoints of a multi-start fit belong to the same minimum when
+        every active parameter agrees to within ``cluster_tol`` in the
+        bounds rescaled to [-1, 1] (Chebyshev distance), i.e. to within
+        ``cluster_tol / 2`` of the bound range. The default is two orders of
+        magnitude above the simplex termination tolerance in the same
+        coordinates (``xatol = 1e-4``), because endpoints of one minimum
+        scatter along ill-conditioned (correlated) directions much more
+        than the termination tolerance; distinct minima closer than 0.5 %
+        of the bound range are rarely physically distinct.
 
     See Also
     --------
@@ -387,6 +423,12 @@ class FitOptions:
     transforms: Optional[dict] = None
     # Keep every evaluated (physical p, rmsd) pair in FitResult.history.
     keep_history: bool = False
+    # Global fits: relative residual weight per data block (None = all 1).
+    weights: Optional[Sequence[float]] = None
+    # Multi-start: number of local fits (1 = single fit from p0) and the
+    # endpoint clustering tolerance in bounds rescaled to [-1, 1].
+    n_starts: int = 1
+    cluster_tol: float = 1e-2
 
 
 @dataclass
@@ -505,6 +547,29 @@ class FitResult:
         With ``FitOptions.keep_history``: every evaluation as ``(p, rmsd)``,
         ``p`` the active parameters (physical units, clipped to the bounds)
         in evaluation order, the start evaluation first. ``None`` otherwise.
+    rmsd_blocks : list of float, or None
+        Global fits (``data`` a list of blocks): RMSD of each block's
+        target-transformed residuals, unweighted, in block order. ``rmsd``
+        is then the weighted RMSD over all blocks (see
+        ``FitOptions.weights``). ``None`` for a single array.
+    alternatives : list of dict, or None
+        Multi-start fits (``FitOptions.n_starts > 1``): the other minima
+        found, best first, each a dict with ``'pfit'`` (active parameters,
+        physical units), ``'rmsd'`` (the objective at that endpoint),
+        ``'delta_ssr'`` (sum of squares of the same residual vector the fit
+        minimizes, minus the best fit's), ``'delta_chi2'`` (``delta_ssr``
+        divided by the best fit's noise variance estimate ``SSR_best /
+        (n_res - n_active)``, i.e. on the chi-square scale: values of a few
+        units are not significant) and ``'n_hits'`` (starts that ended in
+        that minimum). Empty when all starts reached the best minimum;
+        ``None`` for ``n_starts = 1``.
+
+    For a global fit, ``fit``, ``fit_raw``, ``residuals`` and ``baseline``
+    are lists with one array per block, each in the shape of its data
+    block, and ``scale`` is a list of the per-block scales; ``n_data``,
+    ``ssr``, ``r_squared``, ``reduced_chi_square`` and ``noise_std`` refer
+    to all points together (``ssr`` of the weighted residual vector, the
+    others of the unweighted residuals).
 
     See Also
     --------
@@ -564,6 +629,8 @@ class FitResult:
     ub: Optional[np.ndarray] = None
     transforms: Optional[dict] = None        # FitOptions.transforms of the fit
     history: Optional[list] = None           # [(p_active_physical, rmsd), ...] with keep_history
+    rmsd_blocks: Optional[list] = None       # per-block RMSD of a global fit
+    alternatives: Optional[list] = None      # other minima of a multi-start fit
 
     _FORMAT = 'torchspin.FitResult'
     _FORMAT_VERSION = 1
@@ -592,6 +659,15 @@ class FitResult:
             if f.name == 'history':
                 out[f.name] = None if v is None else [
                     [np.asarray(p, dtype=float).tolist(), float(c)] for p, c in v]
+            elif f.name == 'alternatives':
+                out[f.name] = None if v is None else [
+                    {k: (np.asarray(x).tolist() if isinstance(x, np.ndarray)
+                         else x.item() if isinstance(x, np.generic) else x)
+                     for k, x in alt.items()} for alt in v]
+            elif isinstance(v, (list, tuple)) and v and all(isinstance(x, np.ndarray) for x in v):
+                # per-block arrays of a global fit
+                arrays[f.name] = {'blocks': [{'dtype': x.dtype.str, 'shape': list(x.shape)} for x in v]}
+                out[f.name] = [x.tolist() for x in v]
             elif isinstance(v, np.ndarray):
                 arrays[f.name] = {'dtype': v.dtype.str, 'shape': list(v.shape)}
                 out[f.name] = v.tolist()
@@ -633,11 +709,16 @@ class FitResult:
             if name not in d:
                 continue
             v = d[name]
-            if name in arrays and v is not None:
+            if name in arrays and v is not None and 'blocks' in arrays[name]:
+                v = [np.array(x, dtype=np.dtype(m['dtype'])).reshape(m['shape'])
+                     for x, m in zip(v, arrays[name]['blocks'])]
+            elif name in arrays and v is not None:
                 meta = arrays[name]
                 v = np.array(v, dtype=np.dtype(meta['dtype'])).reshape(meta['shape'])
             elif name == 'history' and v is not None:
                 v = [(np.array(p, dtype=float), float(c)) for p, c in v]
+            elif name == 'alternatives' and v is not None:
+                v = [dict(alt, pfit=np.array(alt['pfit'], dtype=float)) for alt in v]
             kw[name] = v
         return cls(**kw)
 
@@ -1385,6 +1466,168 @@ def _apply_target_transform(residuals: np.ndarray, target: str) -> np.ndarray:
         raise ValueError(f"Unknown target: '{target}'. Use 'fcn', 'int', or 'diff'")
 
 
+def _autoscale(sim: np.ndarray, data: np.ndarray, options: FitOptions):
+    """Scale and baseline of ``sim`` against ``data`` per ``FitOptions.autoscale``.
+
+    Returns ``(fit, scale, baseline, negative_scale)`` with ``fit = scale * sim
+    + baseline``.
+    """
+    negative_scale = False
+    if options.autoscale == 'lsq':
+        scale, baseline, negative_scale = _fit_scale_baseline_lsq(
+            sim, data, options.baseline,
+            negative_scale=options.lsq_negative_scale, return_negative=True)
+        fit = scale * sim + baseline
+    elif options.autoscale == 'maxabs':
+        scale = np.max(np.abs(data)) / (np.max(np.abs(sim)) + 1e-12)
+        # polynomial baseline fitted to what the scaled model leaves over
+        baseline = _fit_polynomial_baseline(data - scale * sim, options.baseline)
+        fit = scale * sim + baseline
+    else:  # 'none'
+        scale = 1.0
+        baseline = _fit_polynomial_baseline(data - sim, options.baseline)
+        fit = sim + baseline
+    return fit, scale, baseline, negative_scale
+
+
+class _DataBlocks:
+    """Layout of the data blocks of a global (multi-dataset) fit.
+
+    The blocks are flattened (C order) and concatenated into one vector, the
+    form the optimizers, the model wrapper and the uncertainty estimate work
+    with; :func:`compute_residuals` splits it again per block.
+
+    Attributes
+    ----------
+    shapes : list of tuple
+        Shape of each data block.
+    slices : list of slice
+        Position of each block in the concatenated vector.
+    weights : numpy.ndarray
+        ``FitOptions.weights`` (all 1 when unset).
+    norm_weights : numpy.ndarray
+        ``weights / c`` with ``c = sqrt(sum w_b**2 N_b / sum N_b)``, so the
+        RMS of the weighted residual vector is the weighted RMSD and equal
+        weights leave the residuals unchanged.
+    data : numpy.ndarray
+        Concatenated, flattened data.
+    """
+
+    def __init__(self, blocks, weights=None):
+        arrays = []
+        for b in blocks:
+            if isinstance(b, torch.Tensor):
+                b = b.detach().cpu().numpy()
+            arrays.append(np.asarray(b, dtype=float))
+        if not arrays:
+            raise ValueError("esfit: data is an empty list of blocks")
+        for i, a in enumerate(arrays):
+            if a.size == 0:
+                raise ValueError(f"esfit: data block {i} is empty")
+        self.shapes = [a.shape for a in arrays]
+        sizes = [a.size for a in arrays]
+        edges = np.concatenate([[0], np.cumsum(sizes)])
+        self.slices = [slice(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
+        self.data = np.concatenate([a.ravel() for a in arrays])
+        w = np.ones(len(arrays)) if weights is None else np.asarray(weights, dtype=float).ravel()
+        if w.size != len(arrays):
+            raise ValueError(
+                f"esfit: FitOptions.weights has {w.size} entries but data has {len(arrays)} block(s)")
+        if not np.all(np.isfinite(w)) or np.any(w < 0) or not np.any(w > 0):
+            raise ValueError(f"esfit: FitOptions.weights must be finite, >= 0 and not all 0, got {w.tolist()}")
+        self.weights = w
+        n = np.asarray(sizes, dtype=float)
+        self.norm_weights = w / np.sqrt(np.sum(w**2 * n) / np.sum(n))
+
+    @property
+    def n_blocks(self) -> int:
+        return len(self.shapes)
+
+    def split(self, vec) -> list:
+        """Per-block arrays (in the data blocks' shapes) of a concatenated vector."""
+        vec = np.asarray(vec)
+        return [vec[sl].reshape(shape) for sl, shape in zip(self.slices, self.shapes)]
+
+
+def _is_block_list(data) -> bool:
+    """Whether ``data`` is a list/tuple of array or tensor blocks (a global fit).
+
+    A list of numbers, or nested Python lists, is one array, as before.
+    """
+    return (isinstance(data, (list, tuple)) and len(data) > 0
+            and all(isinstance(b, (np.ndarray, torch.Tensor)) and np.ndim(b) >= 1 for b in data))
+
+
+class _BlockModel:
+    """A block model ``model_fn(p) -> [block, ...]`` as a model returning the
+    concatenated, flattened blocks (module level, so it pickles for workers)."""
+
+    def __init__(self, model_fn: Callable, blocks: _DataBlocks):
+        self.model_fn = model_fn
+        self.shapes = list(blocks.shapes)
+
+    def __call__(self, p):
+        out = self.model_fn(p)
+        if isinstance(out, torch.Tensor) or not isinstance(out, (list, tuple)):
+            raise ValueError(
+                f"esfit: with data given as a list of {len(self.shapes)} blocks the model must "
+                f"return a list or tuple of {len(self.shapes)} arrays, got {type(out).__name__}")
+        if len(out) != len(self.shapes):
+            raise ValueError(
+                f"esfit: the model returned {len(out)} block(s) but data has {len(self.shapes)}")
+        parts = []
+        for i, (b, shape) in enumerate(zip(out, self.shapes)):
+            if isinstance(b, torch.Tensor):
+                b = b.detach().cpu().numpy()
+            b = np.asarray(b, dtype=float)
+            if b.size != int(np.prod(shape)) or (b.ndim > 1 and b.shape != shape):
+                raise ValueError(
+                    f"esfit: model block {i} has shape {b.shape} but data block {i} has shape {shape}")
+            parts.append(b.ravel())
+        return np.concatenate(parts)
+
+
+def _apply_target_transform_rows(residuals: np.ndarray, target: str, shape: tuple) -> np.ndarray:
+    """Target transformation of one block, along its last axis (row by row for
+    2-D blocks); identical to :func:`_apply_target_transform` for 1-D blocks."""
+    if len(shape) <= 1 or target == 'fcn':
+        return _apply_target_transform(residuals, target)
+    rows = residuals.reshape(-1, shape[-1])
+    if target == 'int':
+        return np.cumsum(rows, axis=1).ravel()
+    if target == 'diff':
+        return np.diff(rows, axis=1, prepend=0).ravel()
+    return _apply_target_transform(residuals, target)       # raises for an unknown target
+
+
+def _compute_block_residuals(pvec_active, data, model_wrapper, param_handler, options, blocks):
+    """:func:`compute_residuals` of a global fit: scale, baseline and target per
+    block, residuals multiplied by the normalized block weights and stacked."""
+    sim = model_wrapper(pvec_active, param_handler)
+    parts, fits, raws, scales, baselines, rmsd_blocks = [], [], [], [], [], []
+    negative = False
+    for sl, shape, w in zip(blocks.slices, blocks.shapes, blocks.norm_weights):
+        fit_b, scale_b, base_b, neg_b = _autoscale(sim[sl], data[sl], options)
+        raw_b = fit_b - data[sl]
+        r_b = _apply_target_transform_rows(raw_b, options.target, shape)
+        negative = negative or bool(neg_b and w > 0)
+        rmsd_blocks.append(float(np.sqrt(np.mean(r_b**2))))
+        parts.append(w * r_b)
+        fits.append(fit_b); raws.append(raw_b); scales.append(float(scale_b)); baselines.append(base_b)
+    residuals = np.concatenate(parts)
+    rmsd = np.sqrt(np.mean(residuals**2))
+    info = {
+        'sim': sim,
+        'fit': np.concatenate(fits),
+        'scale': scales,
+        'baseline': np.concatenate(baselines),
+        'residuals_raw': np.concatenate(raws),
+        'negative_scale': negative,
+        'rmsd_blocks': rmsd_blocks,
+    }
+    return residuals, rmsd, info
+
+
 def compute_residuals(
     pvec_active: np.ndarray,
     data: np.ndarray,
@@ -1417,25 +1660,16 @@ def compute_residuals(
     info : dict
         Additional info (sim, scale, baseline, fit, etc.)
     """
+    # Global fit: per-block scale, baseline and target, weighted and stacked
+    blocks = getattr(model_wrapper, 'blocks', None)
+    if blocks is not None:
+        return _compute_block_residuals(pvec_active, data, model_wrapper, param_handler, options, blocks)
+
     # 1. Evaluate model
     sim = model_wrapper(pvec_active, param_handler)
     
     # 2. Apply autoscaling
-    negative_scale = False
-    if options.autoscale == 'lsq':
-        scale, baseline, negative_scale = _fit_scale_baseline_lsq(
-            sim, data, options.baseline,
-            negative_scale=options.lsq_negative_scale, return_negative=True)
-        fit = scale * sim + baseline
-    elif options.autoscale == 'maxabs':
-        scale = np.max(np.abs(data)) / (np.max(np.abs(sim)) + 1e-12)
-        # polynomial baseline fitted to what the scaled model leaves over
-        baseline = _fit_polynomial_baseline(data - scale * sim, options.baseline)
-        fit = scale * sim + baseline
-    else:  # 'none'
-        scale = 1.0
-        baseline = _fit_polynomial_baseline(data - sim, options.baseline)
-        fit = sim + baseline
+    fit, scale, baseline, negative_scale = _autoscale(sim, data, options)
     
     # 3. Compute residuals
     residuals_raw = fit - data
@@ -3183,8 +3417,120 @@ def reduce_bounds(result: FitResult, k: float = 3.0):
     return lb_full, ub_full
 
 
+_LOCAL_METHODS = ('simplex', 'levmar', 'trf', 'lbfgsb', 'powell')
+
+
+def _run_method(method: str, objective_fn: Callable, p0: np.ndarray, bounds, options: FitOptions,
+                resid_fn: Optional[Callable] = None) -> OptimizeResult:
+    """Run optimizer ``method`` from ``p0`` (``resid_fn`` for levmar and trf)."""
+    if method == 'simplex':
+        return _optimize_simplex(objective_fn, p0, bounds, options)
+    if method == 'lbfgsb':
+        return _optimize_lbfgsb(objective_fn, p0, bounds, options)
+    if method == 'powell':
+        return _optimize_powell(objective_fn, p0, bounds, options)
+    if method == 'grid':
+        return _optimize_grid(objective_fn, p0, bounds, options)
+    if method == 'montecarlo':
+        return _optimize_montecarlo(objective_fn, p0, bounds, options)
+    if method == 'genetic':
+        return _optimize_genetic(objective_fn, p0, bounds, options)
+    if method == 'swarm':
+        return _optimize_swarm(objective_fn, p0, bounds, options)
+    if method == 'global':
+        return _optimize_global(objective_fn, p0, bounds, options)
+    local_solver = _optimize_trf if method == 'trf' else _optimize_levmar
+    return local_solver(objective_fn, p0, bounds, options, resid_fn=resid_fn)
+
+
+def _sobol_starts(lb: np.ndarray, ub: np.ndarray, n: int, seed: Optional[int]) -> np.ndarray:
+    """``n`` scrambled Sobol points in the box ``[lb, ub]`` (seeded with ``seed``)."""
+    from scipy.stats import qmc
+    d = len(lb)
+    if seed is None:
+        sampler = qmc.Sobol(d, scramble=True)
+    else:
+        try:
+            sampler = qmc.Sobol(d, scramble=True, rng=np.random.default_rng(seed))
+        except TypeError:                       # SciPy < 1.15
+            sampler = qmc.Sobol(d, scramble=True, seed=np.random.default_rng(seed))
+    m = int(np.ceil(np.log2(max(n, 1))))
+    U = sampler.random_base2(m)[:n]             # a power of 2 keeps the sequence balanced
+    return lb + U * (ub - lb)
+
+
+def _cluster_endpoints(X: np.ndarray, F: np.ndarray, lb: np.ndarray, ub: np.ndarray,
+                       tol: float) -> list:
+    """Greedy leader clustering of multi-start endpoints, best first.
+
+    Endpoints are visited in order of increasing objective (ties: lower start
+    index first); each joins the first cluster whose leader (its best point) is
+    within ``tol`` in every coordinate of the bounds rescaled to [-1, 1], or
+    starts a new cluster. Returns ``[(leader_index, member_indices), ...]``
+    ordered by the leaders' objective.
+    """
+    Z = 2.0 * (X - lb) / (ub - lb) - 1.0
+    F = np.where(np.isfinite(F), F, np.inf)
+    clusters: list = []
+    for i in np.argsort(F, kind='stable'):
+        for leader, members in clusters:
+            if np.max(np.abs(Z[i] - Z[leader])) < tol:
+                members.append(int(i))
+                break
+        else:
+            clusters.append((int(i), [int(i)]))
+    return clusters
+
+
+def _multistart(first: OptimizeResult, run: Callable, lb: np.ndarray, ub: np.ndarray,
+                options: FitOptions, tracker: '_FitProgress'):
+    """Run ``run(start)`` from ``n_starts - 1`` Sobol starts besides ``first`` (the
+    fit from ``p0``), cluster the endpoints and return ``(best, alternatives)``:
+    the best cluster's optimizer result and, per other cluster, a dict with the
+    endpoint ``x`` (optimizer coordinates), ``rmsd`` and ``n_hits``."""
+    n = int(options.n_starts)
+    results = [first]
+    for k, start in enumerate(_sobol_starts(lb, ub, n - 1, options.seed), start=2):
+        tracker.set_phase(f'{options.method} start {k}/{n}')
+        results.append(run(start))
+    X = np.array([np.clip(np.asarray(r.x, dtype=float), lb, ub) for r in results])
+    F = np.array([float(r.fun) for r in results])
+    clusters = _cluster_endpoints(X, F, lb, ub, float(options.cluster_tol))
+    lead, members = clusters[0]
+    best = results[lead]
+    out = OptimizeResult(
+        x=X[lead], fun=F[lead], success=best.success,
+        message=(f"multi-start: {n} starts, {len(clusters)} distinct minima, best from start "
+                 f"{lead} ({len(members)} hit(s)): {best.message}"),
+        nit=int(sum(getattr(r, 'nit', getattr(r, 'nfev', 0)) or 0 for r in results)),
+        nfev=int(sum(getattr(r, 'nfev', 0) or 0 for r in results)))
+    alternatives = [{'x': X[i], 'rmsd': float(F[i]), 'n_hits': len(m)} for i, m in clusters[1:]]
+    return out, alternatives
+
+
+def _alternatives_report(alternatives: list, param_handler, rmsd_best: float, n_res: int,
+                         n_active: int) -> list:
+    """FitResult.alternatives: physical ``pfit``, ``rmsd``, ``delta_ssr``,
+    ``delta_chi2`` (on the scale of the best fit's noise variance) and ``n_hits``."""
+    to_physical = getattr(param_handler, 'to_physical', None)
+    ssr_best = n_res * rmsd_best**2
+    s2 = ssr_best / max(n_res - n_active, 1)
+    out = []
+    for alt in alternatives:
+        x = np.asarray(alt['x'], dtype=float)
+        delta_ssr = n_res * alt['rmsd']**2 - ssr_best
+        if s2 > 0:
+            delta_chi2 = delta_ssr / s2
+        else:
+            delta_chi2 = 0.0 if delta_ssr <= 0 else float('inf')
+        out.append({'pfit': to_physical(x) if to_physical is not None else x.copy(),
+                    'rmsd': float(alt['rmsd']), 'delta_ssr': float(delta_ssr),
+                    'delta_chi2': float(delta_chi2), 'n_hits': int(alt['n_hits'])})
+    return out
+
+
 def esfit(
-    data: Union[np.ndarray, torch.Tensor],
+    data: Union[np.ndarray, torch.Tensor, Sequence],
     model_fn: Callable,
     p0: Union[np.ndarray, dict],
     vary: Optional[Union[np.ndarray, dict]] = None,
@@ -3202,9 +3548,15 @@ def esfit(
 
     Parameters
     ----------
-    data : array_like or torch.Tensor
+    data : array_like or torch.Tensor, or list/tuple of them
         Experimental data. Flattened to 1-D, so any shape works as long as
-        the model returns the same number of values (``n_data``).
+        the model returns the same number of values (``n_data``). A list or
+        tuple of arrays/tensors (each at least 1-D, any shapes, e.g. spectra
+        at two frequencies or a field x time map) is a global fit: the model
+        must then return a list or tuple of as many blocks, each with the
+        shape (or, for a 1-D model block, the size) of its data block, and
+        each block gets its own scale and baseline (see Notes). A list of
+        numbers or a nested list stays a single array.
     model_fn : callable
         The model. Its calling convention depends on ``p0``:
 
@@ -3225,7 +3577,8 @@ def esfit(
           deep copy of ``p0`` whose varied fields hold the trial values.
 
         The output may be any array-like or tensor (detached and flattened);
-        it must have ``n_data`` elements.
+        it must have ``n_data`` elements (for a global fit: one block per data
+        block).
     p0 : array_like, shape (n_params,), or dict
         Start values. Array style: one float per parameter. Dict style: a
         mapping from names to objects, e.g. ``{'Sys': SpinSystem(...),
@@ -3348,6 +3701,33 @@ def esfit(
     interval for ``'log'``), which describes a positive parameter better
     than ``pfit +/- 1.96 * pstd``. The shape stays ``(n_active, 2)``.
 
+    Global fits (``data`` a list of blocks): the scale and the baseline are
+    fitted per block exactly as for a single array (the baseline polynomial
+    over the flattened block, so ``baseline=-1`` is the natural choice for a
+    2-D block), and ``target`` acts on each block separately (along its last
+    axis for a 2-D block, so ``'int'`` integrates each row). Each block's
+    transformed residuals are multiplied by its normalized weight
+    (``FitOptions.weights``) and the blocks are stacked into one residual
+    vector, which the optimizers minimize and the uncertainty estimate uses:
+    the information of all blocks adds up, so a block given twice with equal
+    weights reduces ``pstd`` by ``sqrt(2)`` (up to the HC1 factor
+    ``n_data / (n_data - n_active)``). ``rmsd`` is the RMS of that vector,
+    ``FitResult.rmsd_blocks`` the unweighted RMSD of each block. A model
+    that returns the wrong number of blocks or a wrong block shape raises
+    ``ValueError`` at the initial evaluation (any error of the model at
+    ``p0`` does in a global fit).
+
+    Multi-start (``FitOptions.n_starts > 1``): the chosen method runs from
+    ``p0`` and from ``n_starts - 1`` Sobol points within the (transformed)
+    bounds, serially, at about ``n_starts`` times the cost of one fit; all
+    starts share the evaluation budget accounting (``n_evaluations``,
+    ``max_time``, ``keep_history``). The endpoints are clustered
+    (``FitOptions.cluster_tol``); the fit is the best cluster's endpoint,
+    with residuals and uncertainties computed there as for a single fit,
+    and the other clusters are reported in ``FitResult.alternatives``.
+    ``n_iterations`` is the sum over the starts. With ``seed`` set the
+    starts, and so the result, are reproducible.
+
     Examples
     --------
     Fit the position and width of a Gaussian line; the amplitude is
@@ -3385,10 +3765,22 @@ def esfit(
     >>> res.pnames, round(float(res.pfit[0]), 2)
     (['Sys.lw[1]'], 0.5)
     """
-    # 1. Validate inputs
-    data = np.asarray(data).ravel()
+    # 1. Validate inputs (a list of array blocks is a global fit)
     if options is None:
         options = FitOptions()
+    blocks = None
+    if _is_block_list(data):
+        blocks = _DataBlocks(data, options.weights)
+        data = blocks.data
+    else:
+        data = np.asarray(data).ravel()
+        if options.weights is not None and np.size(options.weights) != 1:
+            raise ValueError(
+                f"esfit: FitOptions.weights has {np.size(options.weights)} entries but data is a "
+                "single array (give data as a list of blocks for a global fit)")
+    n_starts = int(options.n_starts)
+    if n_starts < 1:
+        raise ValueError(f"esfit: FitOptions.n_starts must be >= 1, got {options.n_starts!r}")
 
     # Resolve target='auto': pick 'int' for derivative-like data
     # (mean << std, characteriztic of field-modulated CW EPR with
@@ -3399,6 +3791,11 @@ def esfit(
         data_mean = float(np.abs(np.mean(data)))
         data_std = float(np.std(data))
         is_derivative_like = data_std > 0 and data_mean < 0.1 * data_std
+        if blocks is not None:
+            # global fit: 'int' only when every block is derivative-like
+            is_derivative_like = all(
+                float(np.std(b)) > 0 and float(np.abs(np.mean(b))) < 0.1 * float(np.std(b))
+                for b in blocks.split(data))
         from dataclasses import replace
         options = replace(options, target='int' if is_derivative_like else 'fcn')
         if options.verbosity > 0:
@@ -3431,8 +3828,21 @@ def esfit(
     if options.verbosity > 0:
         print(f"  Parameters: {param_handler.n_active} variable, {param_handler.n_params - param_handler.n_active} fixed")
     
-    # 3. Wrap model function
-    model_wrapper = ModelWrapper(model_fn, p0, len(data))
+    # 3. Wrap model function (global fit: the model's blocks are concatenated
+    #    and compute_residuals splits them again)
+    if blocks is None:
+        model_wrapper = ModelWrapper(model_fn, p0, len(data))
+    else:
+        model_wrapper = ModelWrapper(_BlockModel(model_fn, blocks), p0, len(data))
+        model_wrapper.is_torchspin = False
+        model_wrapper.blocks = blocks
+    if n_starts > 1:
+        if not (np.all(np.isfinite(lb_vec)) and np.all(np.isfinite(ub_vec))):
+            raise ValueError("esfit: FitOptions.n_starts > 1 needs finite bounds on all active parameters")
+        if options.method not in _LOCAL_METHODS:
+            warnings.warn(
+                f"esfit: n_starts={n_starts} with the population method '{options.method}', "
+                "which hardly depends on the start point", UserWarning, stacklevel=2)
     
     # 4. Define objective function (a partial of a worker-safe options copy, so it
     #    pickles for the process pool; progress/stop callables stay in this process)
@@ -3446,8 +3856,13 @@ def esfit(
         tracker.to_physical = functools.partial(_history_point, handler=param_handler)
     tracked = _TrackedObjective(obj_fn, tracker)
     
-    # 5. Evaluate initial RMSD (recorded, so an early interrupt still returns p0)
-    rmsd_0 = obj_fn(pvec_0)
+    # 5. Evaluate initial RMSD (recorded, so an early interrupt still returns p0;
+    #    a global fit evaluates unguarded, so a block mismatch raises here)
+    if blocks is None:
+        rmsd_0 = obj_fn(pvec_0)
+    else:
+        rmsd_0 = compute_residuals(np.clip(pvec_0, lb_vec, ub_vec), data, model_wrapper,
+                                   param_handler, worker_options)[1]
     tracker.record(pvec_0, rmsd_0, emit=False)     # before the guarded block: no reporting/stop yet
     if options.verbosity > 0:
         print(f"  Initial RMSD: {rmsd_0:.6e}")
@@ -3463,30 +3878,19 @@ def esfit(
     _dev_token = _FIT_DEVICES.set(list(options.devices) if options.devices else None)
     try:
         tracker.start()
+        alternatives = None
         try:
-            if options.method == 'simplex':
-                opt_result = _optimize_simplex(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'lbfgsb':
-                opt_result = _optimize_lbfgsb(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'powell':
-                opt_result = _optimize_powell(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'grid':
-                opt_result = _optimize_grid(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'montecarlo':
-                opt_result = _optimize_montecarlo(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'genetic':
-                opt_result = _optimize_genetic(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'swarm':
-                opt_result = _optimize_swarm(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'global':
-                opt_result = _optimize_global(tracked, pvec_0, (lb_vec, ub_vec), options)
-            else:
+            resid_fn = None
+            if options.method in ('levmar', 'trf'):
                 # a partial of a module-level function, so it pickles for the worker pool
                 resid_fn = functools.partial(_bounded_residuals, lb=lb_vec, ub=ub_vec, data=data,
                                              model_wrapper=model_wrapper, param_handler=param_handler,
                                              options=worker_options)
-                local_solver = _optimize_trf if options.method == 'trf' else _optimize_levmar
-                opt_result = local_solver(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
+            run = functools.partial(_run_method, options.method, tracked, bounds=(lb_vec, ub_vec),
+                                    options=options, resid_fn=resid_fn)
+            opt_result = run(pvec_0)
+            if n_starts > 1:
+                opt_result, alternatives = _multistart(opt_result, run, lb_vec, ub_vec, options, tracker)
         except KeyboardInterrupt:
             opt_result = tracker.synthesize_result('KeyboardInterrupt')
         except _StopFit as e:
@@ -3565,6 +3969,16 @@ def esfit(
             n_failed_evals=tracker.n_failed_evals,
         )
         _finalize_result(result, param_handler, base_handler, tracker, options)
+        if blocks is not None:
+            # global fit: per-block arrays in the data blocks' shapes
+            result.fit, result.fit_raw = blocks.split(result.fit), blocks.split(result.fit_raw)
+            result.residuals, result.baseline = blocks.split(result.residuals), blocks.split(result.baseline)
+            result.scale = list(info['scale'])
+            result.rmsd_blocks = list(info['rmsd_blocks'])
+        if n_starts > 1:
+            # an interrupted multi-start fit has no clustering; it reports no alternatives
+            result.alternatives = (None if alternatives is None else _alternatives_report(
+                alternatives, param_handler, float(rmsd), len(residuals), len(pfit_vec)))
     
         if options.verbosity > 0:
             print("\nFitted parameters:")

@@ -63,6 +63,8 @@ from torchspin.convspec import convspec
 from torchspin.eprload import eprload, eprload_info
 from torchspin.eprsave import eprsave, eprsave_info
 from torchspin.esfit import esfit, FitOptions, FitResult, reduce_bounds
+from torchspin.fitstats import (profile_likelihood, residual_bootstrap,
+                                 effective_sample_size, correlation_corrected)
 from torchspin.experiment import Experiment, Options
 from torchspin.curry import curry
 from torchspin.fastmotion import fastmotion
@@ -292,6 +294,10 @@ __all__ = [
     'FitOptions',
     'FitResult',
     'reduce_bounds',
+    'profile_likelihood',
+    'residual_bootstrap',
+    'effective_sample_size',
+    'correlation_corrected',
     # Batch simulation
     'batch_pepper',
     'batch_simulate',

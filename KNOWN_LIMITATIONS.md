@@ -146,6 +146,30 @@ on a finer grid and reports what changed — the only trustworthy test, and the
 one used to produce the table above.  The two `cupc_grid19_4N_*` cases are kept in the validation suite as
 the record of this.
 
+## `esfit` uncertainties with correlated residuals (measured, Unreleased)
+
+`esfit`'s `pstd`/`ci95` (Jacobian + HC1 sandwich) assume independent residuals. EPR residuals
+are usually correlated (filtering, oversampling, baseline drift, model error), and then those
+intervals are too narrow. Coverage study in `torchspin/tests/test_fitstats.py` (`-m slow`;
+Gaussian line, N = 400, AR(1) noise with ρ = 0.8; fraction of nominal 95 % intervals that
+contain the true center / width):
+
+| Method | Datasets | Center | Width |
+|---|---|---|---|
+| `esfit` `ci95` (Wald) | 200 | 0.480 | 0.495 |
+| `fitstats.correlation_corrected` (N_eff) | 200 | 0.890 | 0.925 |
+| `fitstats.profile_likelihood` | 200 | 0.495 | 0.530 |
+| profile with `n_eff` | 200 | 0.925 | 0.945 |
+| `fitstats.residual_bootstrap` (moving block) | 100 | 0.850 | 0.900 |
+
+These are one synthetic case, not a general calibration. For real spectra, check
+`effective_sample_size(result.residuals)`; if it is well below N, report
+`correlation_corrected` or N_eff-scaled profile intervals rather than the raw `ci95`. The
+block bootstrap still under-covers somewhat at this correlation (fitting removes the
+low-frequency noise that drives the parameter variance); its test floor is 0.70.
+
+---
+
 ## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (Unreleased)
 
 **Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level

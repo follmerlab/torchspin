@@ -27,6 +27,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   warning. `SpinSystem.to_dict()/from_dict()` and `Experiment.to_dict()/from_dict()` give
   JSON-safe round trips. Checked against a MATLAB-generated reference (`ref_pepper_ext.mat`).
 
+- **Global (multi-dataset) fits:** `esfit` accepts a list of data blocks (any shapes, e.g.
+  multifrequency spectra or a 2-D field×time map) with a model returning a matching list. Each
+  block gets its own scale and baseline; `FitOptions.weights` multiplies block residuals (w² in
+  χ²); `FitResult.rmsd_blocks` gives per-block RMSD. Single-array fits are bit-identical.
+- **Alternative minima:** `FitOptions.n_starts` runs the local method from `p0` plus scrambled
+  Sobol starts within the bounds and clusters the endpoints (`FitOptions.cluster_tol`, default
+  1e-2 in bounds scaled to [-1, 1]); the best minimum is the result and the others are in
+  `FitResult.alternatives` (`pfit`, `rmsd`, `delta_ssr`, `delta_chi2`, `n_hits`). Cost ≈
+  `n_starts` × one fit.
+- **Post-fit uncertainty, `torchspin.fitstats`:** `profile_likelihood` (refits with one
+  parameter pinned; asymmetric and open intervals reported as such), `residual_bootstrap`
+  (moving-block, Künsch 1989, Politis–White block length; `block_length=1` is the iid
+  bootstrap), `effective_sample_size` (Geyer initial positive sequence) and
+  `correlation_corrected` (scales `cov` by N/N_eff), plus optional `fitstats.mcmc` (emcee).
+  A slow coverage study (`-m slow`) measures 95 % coverage on correlated noise; see
+  KNOWN_LIMITATIONS.md.
+
 ### Fixed
 
 - **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
