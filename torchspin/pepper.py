@@ -736,17 +736,33 @@ def _gauss_bins_fft(pos: torch.Tensor, sig: torch.Tensor, amp: torch.Tensor,
     row_lo = cls * M
     step = max(1, elems // (2 * hw + 1))                         # cache-sized chunks of lines
     acc = _GaussDeposit.apply(frac, s2, coef, row_lo + j0, row_lo, hw, M, K * M, step)
+    rows = acc.view(K, M)
 
-    w = torch.arange(M // 2 + 1, dtype=torch.float64, device=dev) * (2.0 * math.pi / M)
+    # Every class filter is below exp(−45) ≈ 3e-20 beyond ω = √(90/c0): only the
+    # lowest ``nf`` frequencies are filtered and summed, the rest are zero.
+    nf = min(M // 2 + 1, int(math.sqrt(90.0 / c0) * M / (2.0 * math.pi)) + 2)
+    w = torch.arange(nf, dtype=torch.float64, device=dev) * (2.0 * math.pi / M)
     w2 = (w * w)[None, :]
     box = torch.sinc(w / (2.0 * math.pi))                        # sin(ω/2)/(ω/2)
     cc = c0 + torch.arange(K, dtype=torch.float64, device=dev) * delta
-    rows = acc.view(K, M)
-    spec_f = None
-    for k0 in range(0, K, 128):                                  # blocks of classes bound the memory
-        part = (torch.fft.rfft(rows[k0:k0 + 128], dim=1) * torch.exp(-0.5 * cc[k0:k0 + 128, None] * w2)).sum(dim=0)
-        spec_f = part if spec_f is None else spec_f + part
-    return torch.fft.irfft(spec_f * box, n=M)[pad:pad + n]
+
+    def _block(k0: int) -> torch.Tensor:
+        F = torch.fft.rfft(rows[k0:k0 + 32], dim=1)[:, :nf]
+        return (F * torch.exp(-0.5 * cc[k0:k0 + 32, None] * w2)).sum(dim=0)
+
+    blocks = list(range(0, K, 32))
+    if dev.type == 'cpu' and not acc.requires_grad:
+        # Like the deposit chunks: single-threaded blocks side by side in the thread
+        # pool.  Left to torch's own threads next to that pool, this stage is several
+        # times slower on many cores when idle OpenMP threads spin (torch imported
+        # before torchspin).
+        from torchspin._linalg import pool_map
+        parts = pool_map(_block, blocks)
+    else:
+        parts = [_block(k0) for k0 in blocks]
+    low = (parts[0] if len(parts) == 1 else torch.stack(parts).sum(dim=0)) * box
+    spec_f = torch.cat([low, torch.zeros(M // 2 + 1 - nf, dtype=low.dtype, device=dev)])
+    return torch.fft.irfft(spec_f, n=M)[pad:pad + n]
 
 def _gaussian_bins(x: torch.Tensor, pos: np.ndarray, fwhm: np.ndarray, amp: np.ndarray,
                    min_fwhm: float, chunk: int = 256) -> torch.Tensor:
