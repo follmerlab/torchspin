@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.41] — 2026-11-29
+
 ### Changed
 
 - **`pepper`, `pepper_autograd`: strain broadening is several times faster and its gradient needs
@@ -15,16 +17,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   sampled Gaussians into classes of equal remaining variance, and the rest of the width and the
   integration over one bin are applied in Fourier space (`pepper._gauss_bins_fft`): a few tens of
   evaluations per line instead of several hundred, and exact to rounding rather than tabulated.
-  A Cu(II) powder with `gStrain` and `AStrain` (4224 points, `GridSize = [31 4]`, one thread)
-  goes from 4.8 s to 0.53 s; spectra agree with the previous kernel to 1e-14 of the maximum for
-  convolved spectra and 5e-11 for derivative spectra taken by finite differences (the old kernel's
-  `erf` cancellation noise, about 1e-12 point to point, is gone: against a 34-digit reference the
-  new sum is accurate to 5e-16). The same code serves the differentiable route: gradients equal
-  those of the `erf` kernel to 1e-15, and one gradient at 2048 points is about 6 times faster and peaks
-  at 1.1 GB instead of 4.9 GB, because the graph keeps the per-line inputs only and the backward
+  A Cu(II) powder with `gStrain` and `AStrain` (4224 points, `GridSize = [31 4]`) on one thread
+  goes from 4.8 s to 0.49 s on a laptop and from 3.0 s to 0.63 s on a 64-core Linux workstation;
+  with all 64 threads there, from 1.5 s to 0.7 s. Spectra agree with the previous kernel to 1e-14
+  of the maximum for convolved spectra and 5e-11 for derivative spectra taken by finite
+  differences (the old kernel's `erf` cancellation noise, about 1e-12 point to point, is gone:
+  against a 34-digit reference the new sum is accurate to 5e-16). Spectra without strain are
+  bit-identical. The same code serves the differentiable route: gradients equal those of the
+  `erf` kernel to 1e-15, and one gradient at 2048 points is about 6 times faster and peaks at
+  1.0 GB instead of 4.9 GB, because the graph keeps the per-line inputs only and the backward
   pass recomputes the windows. Narrow lines, lines broader than the axis and calls with fewer
   than 32 broad lines use the `erf` kernel as before; `pepper._GAUSS_FFT = False` restores it for
   every line.
+- The Fourier stage filters only the frequencies its class filters let through (every filter is
+  below 3e-20 beyond them) and runs as single-threaded blocks in the thread pool, like the
+  deposit. Left to torch's own threads it was several times slower on many cores when `torch`
+  had been imported before `torchspin` (idle OpenMP threads spin-waiting): 3.1 s instead of 0.7 s
+  on 64 threads for the case above, slower than the kernel it replaced.
 
 ## [0.9.40] — 2026-11-27
 
