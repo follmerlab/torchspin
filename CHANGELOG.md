@@ -6,6 +6,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **`pepper`, `pepper_autograd`: strain broadening is several times faster and its gradient needs
+  far less memory.** Powder spectra with `gStrain`, `AStrain`, `HStrain` or `DStrain` spent about
+  95 % of their time integrating every orientation/transition Gaussian over every bin of a ±7σ√2
+  window with `erf`. Lines broad against the bin width (σ ≥ 3 bins) are now deposited as narrow
+  sampled Gaussians into classes of equal remaining variance, and the rest of the width and the
+  integration over one bin are applied in Fourier space (`pepper._gauss_bins_fft`): a few tens of
+  evaluations per line instead of several hundred, and exact to rounding rather than tabulated.
+  A Cu(II) powder with `gStrain` and `AStrain` (4224 points, `GridSize = [31 4]`, one thread)
+  goes from 4.8 s to 0.53 s; spectra agree with the previous kernel to 1e-14 of the maximum for
+  convolved spectra and 5e-11 for derivative spectra taken by finite differences (the old kernel's
+  `erf` cancellation noise, about 1e-12 point to point, is gone: against a 34-digit reference the
+  new sum is accurate to 5e-16). The same code serves the differentiable route: gradients equal
+  those of the `erf` kernel to 1e-15, and one gradient at 2048 points is about 6 times faster and peaks
+  at 1.1 GB instead of 4.9 GB, because the graph keeps the per-line inputs only and the backward
+  pass recomputes the windows. Narrow lines, lines broader than the axis and calls with fewer
+  than 32 broad lines use the `erf` kernel as before; `pepper._GAUSS_FFT = False` restores it for
+  every line.
+
 ## [0.9.40] — 2026-11-27
 
 ### Fixed
