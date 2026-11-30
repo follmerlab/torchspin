@@ -426,7 +426,11 @@ def gaussian_bins_t(x: torch.Tensor, pos: torch.Tensor, fwhm: torch.Tensor, amp:
     ``amp``); widths below ``min_fwhm`` are clipped (lisum1i).  Differentiable in
     ``pos``, ``fwhm`` and ``amp``.  Lines are sorted by width and every chunk is
     evaluated over a ±7σ√2 window (erfc(7) ≈ 4e-23: the bins left out are zero to
-    double precision); up to 0.9.38 every line was evaluated over the whole axis."""
+    double precision); up to 0.9.38 every line was evaluated over the whole axis.
+    Lines broad against the bin width (σ ≥ 3 bins) are summed by
+    ``pepper._gauss_bins_fft`` instead: the same values and gradients to rounding,
+    with a graph of a few tens of elements per line rather than one per bin of the
+    window."""
     n = x.shape[0]
     dev = pos.device
     if pos.numel() == 0:
@@ -434,6 +438,18 @@ def gaussian_bins_t(x: torch.Tensor, pos: torch.Tensor, fwhm: torch.Tensor, amp:
     dx = float(x[1] - x[0])
     x0 = float(x[0])
     sig = torch.clamp(fwhm, min=min_fwhm) / math.sqrt(8.0 * math.log(2.0))
+    broad_sum = None
+    if _pep._GAUSS_FFT and dx > 0 and pos.numel() >= _pep._GAUSS_FFT_MIN_LINES:
+        broad, on_axis = _pep._gauss_fft_mask(pos, sig, x0, dx, n)
+        if int(broad.sum()) >= _pep._GAUSS_FFT_MIN_LINES:
+            if bool(on_axis.any()):
+                broad_sum = _pep._gauss_bins_fft(pos[on_axis], sig[on_axis], amp[on_axis], x0, dx, n)
+            else:
+                broad_sum = torch.zeros(n, dtype=_F64, device=dev)
+            rest = ~broad
+            if not bool(rest.any()):
+                return broad_sum
+            pos, sig, amp = pos[rest], sig[rest], amp[rest]
     sg = sig * math.sqrt(2.0)
     order = torch.argsort(sg.detach(), stable=True)
     pos, sg, amp = pos[order], sg[order], amp[order]
@@ -444,7 +460,7 @@ def gaussian_bins_t(x: torch.Tensor, pos: torch.Tensor, fwhm: torch.Tensor, amp:
         sl = slice(k0, k0 + chunk)
         out = out + _pep._gauss_bin_chunk(pos[sl, None], sg[sl, None], amp[sl, None], half[sl, None],
                                           int(nw_all[sl].max()), x0, dx, n)
-    return out
+    return out if broad_sum is None else out + broad_sum
 
 
 # =============================================================================

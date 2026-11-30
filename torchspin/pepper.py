@@ -590,6 +590,163 @@ def _gauss_bin_chunk(p, sg, a, half, nw: int, x0: float, dx: float, n: int) -> t
     return torch.zeros(n, dtype=torch.float64, device=dev).index_add(
         0, k.clamp(0, n - 1).reshape(-1), vals.reshape(-1))
 
+# Fourier route for broad bin-integrated Gaussians (see _gauss_bins_fft).  Set to
+# False to evaluate every line with the erf kernel (_gauss_bin_chunk) instead.
+_GAUSS_FFT = True
+_GAUSS_FFT_TAU = 1.5          # narrowest deposited Gaussian (σ in bins)
+_GAUSS_FFT_Z = 8.5            # deposit window half-width in σ (exp(−z²/2) ≈ 2e-16)
+_GAUSS_FFT_MIN_SIGMA = 3.0    # lines narrower than this (σ in bins) use the erf kernel
+_GAUSS_FFT_MIN_LINES = 32     # fewer broad lines than this: erf kernel
+_GAUSS_FFT_MAX_CLASSES = 2048   # and at most one class per 56 lines
+
+
+def _fft_fast_len(m: int) -> int:
+    """Smallest 5-smooth integer ≥ ``m`` (a fast FFT length)."""
+    while True:
+        k = m
+        for f in (2, 3, 5):
+            while k % f == 0:
+                k //= f
+        if k == 1:
+            return m
+        m += 1
+
+
+def _gauss_fft_mask(pos: torch.Tensor, sig: torch.Tensor, x0: float, dx: float, n: int):
+    """Lines the Fourier route takes: finite, σ ≥ ``_GAUSS_FFT_MIN_SIGMA`` bins and a
+    ±7σ√2 window no longer than the axis.  Returns ``(broad, on_axis)``: ``broad``
+    lines leave the erf kernel; of those only ``on_axis`` ones (window overlapping
+    the axis) contribute at all (the others are zero to double precision)."""
+    with torch.no_grad():
+        sb = sig / dx
+        half = 7.0 * math.sqrt(2.0) * sb
+        u = (pos - x0) / dx
+        broad = torch.isfinite(pos) & torch.isfinite(sig) & (sb >= _GAUSS_FFT_MIN_SIGMA) & (half <= n)
+        on_axis = broad & (u >= -half) & (u <= (n - 1) + half)
+    return broad, on_axis
+
+
+class _GaussDeposit(torch.autograd.Function):
+    """Deposit of sampled Gaussians for :func:`_gauss_bins_fft`: line ``i`` adds
+    ``coef_i · exp(−(o − frac_i)² / (2·s2_i))`` at the flat indices ``base_i + o``,
+    ``o = −hw … hw`` (clamped to the row ``[row_lo_i, row_lo_i + M)`` of its class).
+
+    Written as a Function so that the graph keeps the per-line inputs only: the
+    backward pass recomputes the (lines × window) values chunk by chunk instead of
+    storing them.  The backward pass is itself made of differentiable operations.
+    """
+
+    @staticmethod
+    def _chunks(n_lines, step):
+        return [slice(k0, k0 + step) for k0 in range(0, n_lines, step)]
+
+    @staticmethod
+    def _window(sl, frac, s2, base, row_lo, off, off_f, M):
+        d = off_f[None, :] - frac[sl, None]
+        q = d * d
+        e = torch.exp(q * (-0.5 / s2[sl, None]))
+        lo = row_lo[sl, None]
+        idx = torch.minimum(torch.maximum(base[sl, None] + off[None, :], lo), lo + (M - 1))
+        return d, q, e, idx
+
+    @staticmethod
+    def forward(ctx, frac, s2, coef, base, row_lo, hw, M, size, step):
+        ctx.save_for_backward(frac, s2, coef, base, row_lo)
+        ctx.args = (hw, M, step)
+        dev = frac.device
+        off = torch.arange(-hw, hw + 1, dtype=torch.long, device=dev)
+        off_f = off.to(torch.float64)
+
+        def _chunk(sl):
+            _, _, e, idx = _GaussDeposit._window(sl, frac, s2, base, row_lo, off, off_f, M)
+            return idx.reshape(-1), (coef[sl, None] * e).reshape(-1)
+
+        acc = torch.zeros(size, dtype=torch.float64, device=dev)
+        chunks = _GaussDeposit._chunks(frac.numel(), step)
+        if dev.type == 'cpu':
+            from torchspin._linalg import pool_map
+            for part in pool_map(_chunk, chunks):
+                acc.index_add_(0, *part)
+        else:
+            for sl in chunks:
+                acc.index_add_(0, *_chunk(sl))
+        return acc
+
+    @staticmethod
+    def backward(ctx, g_acc):
+        frac, s2, coef, base, row_lo = ctx.saved_tensors
+        hw, M, step = ctx.args
+        off = torch.arange(-hw, hw + 1, dtype=torch.long, device=frac.device)
+        off_f = off.to(torch.float64)
+        g_frac, g_s2, g_coef = [], [], []
+        for sl in _GaussDeposit._chunks(frac.numel(), step):
+            d, q, e, idx = _GaussDeposit._window(sl, frac, s2, base, row_lo, off, off_f, M)
+            ge = g_acc[idx] * e
+            gc = ge * coef[sl, None]
+            g_coef.append(ge.sum(dim=1))
+            g_frac.append((gc * d).sum(dim=1) / s2[sl])
+            g_s2.append((gc * q).sum(dim=1) * 0.5 / (s2[sl] * s2[sl]))
+        return torch.cat(g_frac), torch.cat(g_s2), torch.cat(g_coef), None, None, None, None, None, None
+
+
+def _gauss_bins_fft(pos: torch.Tensor, sig: torch.Tensor, amp: torch.Tensor,
+                    x0: float, dx: float, n: int, elems: int = 1 << 16) -> torch.Tensor:
+    """Sum of bin-integrated Gaussians (centers ``pos``, standard deviations ``sig``,
+    areas ``amp``) on the axis ``x0 + k·dx``, for lines broad against the bin width.
+    Same result as the erf kernel (:func:`_gauss_bin_chunk`) to rounding, at a few
+    tens of evaluations per line instead of one per bin of a ±7σ√2 window.
+
+    A Gaussian of variance σ² is one of variance s² convolved with one of variance
+    c = σ² − s².  The lines are sorted into classes of equal ``c`` (in bins², spaced
+    by δ), and each line is deposited into the row of its class as a *sampled*
+    Gaussian of the residual width s, τ ≤ s ≤ √(τ² + δ) bins, over ±z·s.  With
+    s ≥ τ = 1.5 bins the samples carry the Fourier transform of the continuous
+    Gaussian (aliases below exp(−4π²τ²(1 − τ²/σ²)) < 1e-28 where the class filter
+    has not already removed them).  Every row is then multiplied in Fourier space by
+    ``exp(−c·ω²/2) · sinc(ω/2)`` (the rest of the width and the integration over one
+    bin), the rows are summed and transformed back once.  The transform is periodic,
+    so the axis is padded by the longest window on both sides.
+
+    The class of a line and its window are fixed (detached); the result is an exact
+    function of ``pos``, ``sig`` and ``amp`` for any choice of classes, so gradients
+    are those of the bin-integrated Gaussians.  Callers pass lines selected by
+    :func:`_gauss_fft_mask` (``on_axis``).
+    """
+    dev = pos.device
+    tau2 = _GAUSS_FFT_TAU ** 2
+    sb = sig / dx
+    v = sb * sb
+    vd = v.detach()
+    vmin = float(vd.min())
+    vmax = float(vd.max())
+    kmax = max(1, min(_GAUSS_FFT_MAX_CLASSES, pos.numel() // 56))
+    delta = max(3.0 * tau2, (vmax - vmin) / kmax * (1.0 + 1e-9))
+    cls = ((vd - vmin) / delta).floor().to(torch.long)
+    K = int(cls.max()) + 1
+    c0 = vmin - tau2
+    s2 = v - (c0 + cls.to(torch.float64) * delta)                # residual variance, ≥ τ²
+    hw = int(math.ceil(_GAUSS_FFT_Z * math.sqrt(tau2 + delta))) + 1
+    pad = int(math.ceil(7.0 * math.sqrt(2.0 * vmax))) + hw + 2
+    M = _fft_fast_len(n + 2 * pad)
+
+    up = (pos - x0) / dx + pad
+    j0 = up.detach().round().to(torch.long)
+    frac = up - j0.to(torch.float64)
+    coef = amp / torch.sqrt(2.0 * math.pi * s2)
+    row_lo = cls * M
+    step = max(1, elems // (2 * hw + 1))                         # cache-sized chunks of lines
+    acc = _GaussDeposit.apply(frac, s2, coef, row_lo + j0, row_lo, hw, M, K * M, step)
+
+    w = torch.arange(M // 2 + 1, dtype=torch.float64, device=dev) * (2.0 * math.pi / M)
+    w2 = (w * w)[None, :]
+    box = torch.sinc(w / (2.0 * math.pi))                        # sin(ω/2)/(ω/2)
+    cc = c0 + torch.arange(K, dtype=torch.float64, device=dev) * delta
+    rows = acc.view(K, M)
+    spec_f = None
+    for k0 in range(0, K, 128):                                  # blocks of classes bound the memory
+        part = (torch.fft.rfft(rows[k0:k0 + 128], dim=1) * torch.exp(-0.5 * cc[k0:k0 + 128, None] * w2)).sum(dim=0)
+        spec_f = part if spec_f is None else spec_f + part
+    return torch.fft.irfft(spec_f * box, n=M)[pad:pad + n]
 
 def _gaussian_bins(x: torch.Tensor, pos: np.ndarray, fwhm: np.ndarray, amp: np.ndarray,
                    min_fwhm: float, chunk: int = 256) -> torch.Tensor:
@@ -605,6 +762,10 @@ def _gaussian_bins(x: torch.Tensor, pos: np.ndarray, fwhm: np.ndarray, amp: np.n
     larger chunks are 3-4× slower per line) with a tight common window; on the
     CPU the chunks run concurrently in a thread pool
     (``_linalg.pool_map``), on CUDA sequentially on the device.
+
+    Lines that are broad against the bin width (σ ≥ 3 bins, the strain case)
+    do not go through the erf kernel: :func:`_gauss_bins_fft` sums them to the
+    same values (to rounding) at a fraction of the cost.
     """
     n = x.shape[0]
     dev = x.device
@@ -613,6 +774,22 @@ def _gaussian_bins(x: torch.Tensor, pos: np.ndarray, fwhm: np.ndarray, amp: np.n
     dx = float(x[1] - x[0])
     x0 = float(x[0])
     sig = np.maximum(np.asarray(fwhm, dtype=float), min_fwhm) / math.sqrt(8.0 * math.log(2.0))
+    pos = np.asarray(pos, dtype=float)
+    amp = np.asarray(amp, dtype=float)
+    broad_sum = None
+    if _GAUSS_FFT and dx > 0 and pos.size >= _GAUSS_FFT_MIN_LINES:
+        broad, on_axis = _gauss_fft_mask(torch.from_numpy(pos), torch.from_numpy(sig), x0, dx, n)
+        if int(broad.sum()) >= _GAUSS_FFT_MIN_LINES:
+            sel = on_axis.numpy()
+            if sel.any():
+                broad_sum = _gauss_bins_fft(torch.from_numpy(pos[sel]).to(dev), torch.from_numpy(sig[sel]).to(dev),
+                                            torch.from_numpy(amp[sel]).to(dev), x0, dx, n)
+            else:
+                broad_sum = torch.zeros(n, dtype=torch.float64, device=dev)
+            rest = ~broad.numpy()
+            if not rest.any():
+                return broad_sum
+            pos, sig, amp = pos[rest], sig[rest], amp[rest]
     order = np.argsort(sig, kind='stable')
     pos_t = torch.from_numpy(np.asarray(pos, dtype=float)[order]).to(dev)
     sg_all = torch.from_numpy(sig[order] * math.sqrt(2.0)).to(dev)
@@ -631,7 +808,8 @@ def _gaussian_bins(x: torch.Tensor, pos: np.ndarray, fwhm: np.ndarray, amp: np.n
         parts = pool_map(_chunk, starts)
     else:
         parts = [_chunk(k0) for k0 in starts]
-    return torch.stack(parts).sum(dim=0) if len(parts) > 1 else parts[0]
+    out = torch.stack(parts).sum(dim=0) if len(parts) > 1 else parts[0]
+    return out if broad_sum is None else out + broad_sum
 
 
 def _interp_grid(values: np.ndarray, symmetry: str, N_c: int, N_f: int, linear: bool = False) -> np.ndarray:
