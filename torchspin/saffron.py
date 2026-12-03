@@ -1052,7 +1052,37 @@ def saffron(
         raise NotImplementedError('saffron: the Mims-ENDOR path accumulates in NumPy and is not differentiable yet.')
     n_skipped = 0
 
-    for i_ori in range(n_orient):
+    # Predefined sequences of an S = 1/2 system without the product rule: every
+    # orientation at once (torchspin.saffron_batch) instead of the loop below,
+    # which then has nothing left to do.
+    batched = (two_manifolds and not is_endor and exp_id in (1, 2, 3, 4)
+               and not opt.ProductRule and not opt.TimeDomain)
+    from torchspin import saffron_batch
+    batched = batched and saffron_batch.ENABLED
+    if batched:
+        phi_d = phi_arr.to(device=device, dtype=torch.float64)
+        theta_d = theta_arr.to(device=device, dtype=torch.float64)
+        sin_t = torch.sin(theta_d)
+        zLab_all = torch.stack([sin_t * torch.cos(phi_d), sin_t * torch.sin(phi_d),
+                                torch.cos(theta_d)], dim=1)                    # (n_orient, 3)
+        quant_all = zLab_all @ g_mol                                         # rows: g_mol.T @ zLab
+        quant_all = quant_all / quant_all.norm(dim=1, keepdim=True)
+        weight_all = weights_arr.to(device=device, dtype=torch.float64)
+        if orientation_selection:
+            geff_all = (zLab_all @ g_mol.T).norm(dim=1)
+            nu_mw_all = geff_all * BMAGN * exp.Field / (1e3 * PLANCK * 1e6)  # MHz
+            hstrain = hstrain_local.to(torch.float64).to(device)
+            lw_vec = zLab_all * hstrain if hstrain.ndim == 1 else zLab_all @ hstrain.T
+            lw2_all = (lw_vec * lw_vec).sum(dim=1) + exp.ExciteWidth**2
+            orisel_all = torch.exp(-(nu_mw_all - exp.mwFreq * 1e3)**2 / lw2_all)
+            keep = orisel_all.detach() >= opt.OriThreshold
+            n_skipped = int((~keep).sum())
+            zLab_all, quant_all = zLab_all[keep], quant_all[keep]
+            weight_all = (weight_all * orisel_all)[keep]
+        saffron_batch.accumulate_peaks(exp_id, inc_scheme_id, exp, pf[0], zLab_all, quant_all,
+                                       weight_all, nuc_subspaces, buff_re, buff_im)
+
+    for i_ori in range(0 if batched else n_orient):
         phi = float(phi_arr[i_ori])
         theta = float(theta_arr[i_ori])
         chi = float(chi_arr[i_ori]) if chi_arr is not None else 0.0

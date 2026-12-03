@@ -6,6 +6,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **`saffron`: predefined sequences of S = 1/2 systems are computed for all orientations at
+  once.** The fast (ideal-pulse) algorithm looped over the powder grid in Python: per orientation
+  and pathway two small eigendecompositions, a few matrix products and one peak accumulation, so
+  the time went into call overhead (8272 calls for a HYSCORE of one 57Fe on a 1891-orientation
+  grid: 0.86 s on one laptop core whatever the number of points; EasySpin 0.33 s). The nuclear
+  Hamiltonians, eigenvectors, mixing matrices, peak amplitudes and bin indices now carry a
+  leading orientation dimension (`torchspin.saffron_batch`), in chunks that bound the memory,
+  for 2pESEEM, 3pESEEM, 4pESEEM and HYSCORE without the product rule, with orientation
+  selection (`Exp.ExciteWidth`, skipped orientations) and for crystals. That HYSCORE takes
+  0.037 s at 350 x 350 points (23 times faster) and 0.013 s at 128 x 128; the 1D sequences with
+  14N are 25 to 50 times faster. The signal equals the loop's to 2e-14 of its maximum (the
+  operations are the same, in the same order; only the order of the sum over orientations
+  differs). S > 1/2, `ProductRule`, Mims ENDOR and custom sequences use the loop as before, and
+  `saffron_batch.ENABLED = False` restores it everywhere. `Opt.TimeDomain = True` is not
+  batched by this change.
+
 ### Fixed
 
 - **`pepper`: `Method='perturb'` with strains ran the matrix solver, silently.** Every perturbation
@@ -38,6 +56,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `Threshold = 1e-4` loses peak amplitude (8 % with four nuclei, 19 % with five, in the benchmark
   system), in EasySpin as well (8 %); `Threshold = 0`, `hybrid` and `perturb` agree with each
   other.
+- `benchmarks/python/saffron_hyscore.py`: loop against batch for the predefined sequences in the
+  default mode, with their difference.
 
 ## [0.9.41] — 2026-11-29
 
