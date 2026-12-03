@@ -3,7 +3,7 @@ message: "If you use torchspin in your research, please cite both torchspin and 
 title: "torchspin: Differentiable PyTorch port of EasySpin for EPR spectroscopy"
 type: software
 version: "1.0.0"
-date-released: "2026-12-02"
+date-released: "2026-12-03"
 license: MIT
 authors:
   - family-names: "Follmer"
