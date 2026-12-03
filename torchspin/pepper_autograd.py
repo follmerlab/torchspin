@@ -68,6 +68,26 @@ from torchspin.resfields_batch import resfields_batch
 from torchspin.sphgrid import sphgrid
 from torchspin.spinsystem import SpinSystem
 import importlib as _importlib
+import warnings
+
+
+def _warn_perturb_fallback(opt, use_perturb: bool, sys, strain_present: bool) -> None:
+    """Say so when Opt.Method='perturb*' is solved by the matrix solver instead."""
+    if use_perturb or not str(opt.Method).startswith('perturb'):
+        return
+    if sys.nElectrons != 1:
+        why = f"it has {sys.nElectrons} electron spins"
+    elif float(sys.S[0]) > 0.5 and sys.D is not None:
+        why = "it has S > 1/2 with a zero-field splitting"
+    elif strain_present:
+        why = ("it has strain broadening, which the differentiable perturbation route does not "
+               "compute yet (pepper without grad inputs does)")
+    else:
+        why = "of its configuration"
+    warnings.warn(
+        f"pepper_autograd: Options.Method='{opt.Method}' is not available for this simulation "
+        f"because {why}; the matrix solver (full diagonalization) is used instead, which can be "
+        f"much slower. Use Method='matrix' to choose it explicitly.", stacklevel=3)
 _pep = _importlib.import_module("torchspin.pepper")   # the module, not the exported function
 
 __all__ = ['pepper_autograd', 'convspec_t', 'projecttriangles_t', 'projectzones_t']
@@ -642,6 +662,7 @@ def _pepper_autograd_single(sys: SpinSystem, exp: Experiment, opt: Options) -> t
     needs_exact_boltz = (float(sys.S[0]) > 0.5 and sys.D is not None)
     use_perturb = (str(opt.Method).startswith('perturb') and sys.nElectrons == 1
                    and not strain_present and not needs_exact_boltz)
+    _warn_perturb_fallback(opt, use_perturb, sys, strain_present)
     all_B, all_I, all_P, all_Wl = [None] * n_orient, [None] * n_orient, [None] * n_orient, [None] * n_orient
     post_thr = 0.0 if trans_all else float(opt.Threshold)
 
@@ -830,6 +851,7 @@ def _orientations_single(sys, exp, opt, x, dx, H0, mux, muy, muz, user_ori, stra
     strain_present = any(_nz(getattr(sys, k, None)) for k in ('HStrain', 'gStrain', 'AStrain', 'DStrain'))
     use_perturb = (str(opt.Method).startswith('perturb') and sys.nElectrons == 1 and not strain_present
                    and not (float(sys.S[0]) > 0.5 and sys.D is not None))
+    _warn_perturb_fallback(opt, use_perturb, sys, strain_present)
     Bs, Is, Ws, ks = [], [], [], []
     if use_perturb:
         from torchspin.resfields_perturb import resfields_perturb_batch

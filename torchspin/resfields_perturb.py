@@ -416,6 +416,87 @@ def resfields_perturb_batch(
     return B_res_list, intens_list
 
 
+def perturb_strain_widths(
+    sys: SpinSystem,
+    phi_batch: torch.Tensor,
+    theta_batch: torch.Tensor,
+    exp: Experiment,
+) -> torch.Tensor:
+    """Gaussian strain widths (FWHM, mT) of the lines of :func:`resfields_perturb_batch`.
+
+    EasySpin ``resfields_perturb.m`` ("Widths"): the frequency-domain width of a
+    line is the root sum of squares of the ``HStrain`` term ``sum(HStrain^2 n^2)``
+    and the ``gStrain``/``AStrain`` term ``|(G + gAStrainCorr mI A') n|^2``, with
+    ``n`` the field direction in the molecular frame, ``G = diag(gStrain/g) mwFreq``
+    and ``A' = diag(AStrain)`` rotated to the molecular frame, and ``mI`` the
+    projection of the first nucleus of that line.  It becomes a field width
+    through ``dB/dE = h/(g_eff muB)``, the slope perturbation theory uses for the
+    intensities too.  The strain matrix enters as its matrix square, as in the
+    matrix solver (``strainwidth.compute_strain_widths_batch``), not EasySpin's
+    element-wise square; the two are equal for untilted ``gFrame``/``AFrame``.
+
+    ``DStrain`` is not included: ``pepper`` uses the matrix solver for it.
+
+    Returns
+    -------
+    ``(M, n_slots)`` tensor in the slot order of
+    ``resfields_perturb_batch(..., return_full=True)``: electron transitions
+    (outer) times nuclear projection combinations (inner).
+    """
+    from torchspin.strainwidth import _astrain_active, _gstrain_matrices
+
+    device = phi_batch.device
+    dtype = torch.float64
+    M = phi_batch.shape[0]
+    n_transitions = int(2 * sys.S[0])
+
+    if sys.fullg:
+        g = sys.g[:3, :].to(dtype=dtype, device=device)
+    else:
+        R_g2M = erot(sys.gFrame[0, :], device=device).T
+        g = R_g2M @ torch.diag(sys.g[0, :].to(dtype=dtype, device=device)) @ R_g2M.T
+    sin_th = torch.sin(theta_batch).to(dtype)
+    n0 = torch.stack([sin_th * torch.cos(phi_batch).to(dtype),
+                      sin_th * torch.sin(phi_batch).to(dtype),
+                      torch.cos(theta_batch).to(dtype)], dim=1)               # (M, 3)
+    g_eff = torch.linalg.norm(n0 @ g, dim=1)                                  # (M,)
+    dBdE = 1e9 * PLANCK / (g_eff * BMAGN)                                     # (M,) mT/MHz
+
+    if sys.nNuclei > 0:
+        mI_first = torch.tensor(
+            [c[0] for c in itertools.product(*[torch.arange(-I, I + 1, 1).tolist() for I in sys.I])],
+            dtype=dtype, device=device)                                       # (n_combos,)
+    else:
+        mI_first = torch.zeros(1, dtype=dtype, device=device)
+    n_combos = mI_first.shape[0]
+
+    lw2 = torch.zeros(M, n_combos, dtype=dtype, device=device)                # MHz^2
+    if sys.HStrain is not None:
+        H2 = sys.HStrain.to(device=device, dtype=dtype) ** 2
+        lw2 = lw2 + (H2.unsqueeze(0) * n0 ** 2).sum(dim=1, keepdim=True)
+    has_g = sys.gStrain is not None and bool(torch.any(sys.gStrain[0].detach() != 0))
+    G = (_gstrain_matrices(sys, exp.mwFreq, device)[0] if has_g
+         else torch.zeros(3, 3, dtype=dtype, device=device))
+    if _astrain_active(sys):
+        A_s = torch.diag(sys.AStrain.to(device=device, dtype=dtype))
+        if sys.AFrame is not None and (sys.AFrame.requires_grad or bool(torch.any(sys.AFrame[0] != 0))):
+            R_A2M = erot(sys.AFrame[0], device=device).T.to(dtype=dtype)
+            A_s = R_A2M @ A_s @ R_A2M.T
+        corr = float(getattr(sys, 'gAStrainCorr', 1.0))
+        mI_u = torch.unique(mI_first)                                          # (n_mI,)
+        SM = G.unsqueeze(0) + (corr * mI_u).view(-1, 1, 1) * A_s.unsqueeze(0)  # (n_mI, 3, 3)
+        per_mI = torch.einsum('mi,cij,mj->mc', n0, SM @ SM, n0)                # (M, n_mI)
+        lw2 = lw2 + per_mI[:, torch.searchsorted(mI_u, mI_first)]
+    elif has_g:
+        lw2 = lw2 + ((n0 @ (G @ G)) * n0).sum(dim=1, keepdim=True)
+
+    # sqrt with a finite gradient at lw2 = 0 (as in compute_strain_widths_batch)
+    pos = lw2.detach() > 0
+    widths = dBdE.unsqueeze(1) * torch.where(
+        pos, torch.sqrt(torch.where(pos, lw2, torch.ones_like(lw2))), torch.zeros_like(lw2))
+    return widths.repeat(1, n_transitions)
+
+
 def resfields_perturb(
     sys: SpinSystem,
     phi: float,

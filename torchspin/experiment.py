@@ -394,7 +394,10 @@ class Options:
 
         * :func:`~torchspin.pepper`: ``'matrix'`` (or ``'exact'``),
           exact diagonalization; ``'perturb'``/``'perturb2'`` second-order
-          and ``'perturb1'`` first-order perturbation theory; ``'hybrid'``,
+          and ``'perturb1'`` first-order perturbation theory (strain widths
+          included; what perturbation theory does not cover falls back to
+          the matrix solver with a warning, see :func:`~torchspin.pepper`);
+          ``'hybrid'``,
           an exactly diagonalized core (all electrons plus
           ``HybridCoreNuclei``) with the other nuclei treated by perturbation
           theory.  ``'perturb3'`` to ``'perturb5'`` raise ``ValueError``.

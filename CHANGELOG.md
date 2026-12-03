@@ -6,6 +6,39 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pepper`: `Method='perturb'` with strains ran the matrix solver, silently.** Every perturbation
+  branch required a system without strain, so with any `HStrain`, `gStrain` or `AStrain` a
+  `perturb`/`perturb1`/`perturb2` simulation was solved by full diagonalization over every level
+  pair (as `Method='matrix'` with `Threshold=0`): S = 1/2 with two 31P and two 57Fe and `HStrain`
+  took 12.3 s on one laptop core, against 0.22 s for the same system with `lw` only and for
+  `hybrid`; five nuclei took minutes. Strained systems now stay in perturbation theory, with the
+  widths of EasySpin's `resfields_perturb.m` (`resfields_perturb.perturb_strain_widths`:
+  `HStrain`, `gStrain`, and `AStrain` with the exact `mI` of the first nucleus and
+  `gAStrainCorr`) on the powder, `Exp.Orientations` and isotropic paths. The case above takes
+  0.17 s and equals the previous (exact) spectrum to cosine 1 - 1e-8, 2.8e-4 of the maximum;
+  `perturb1` with strain is now first order, as its name says (it was exact). Nine new EasySpin
+  references (first and second order; `HStrain`, `HStrain` + `gStrain`, `gStrain` + `AStrain`
+  correlated and anticorrelated, `AStrain` alone; `tests/data/ref_pepper_perturb_strain.mat`)
+  match to a relative L2 error below 2e-3, amplitude included. Spectra without strain are
+  bit-identical. As in the matrix solver the strain matrix enters as its matrix square, so
+  tilted `gFrame`/`AFrame` with g/A strain differ from EasySpin in the documented way (B84).
+- **`pepper`, `pepper_autograd`: a `perturb` simulation that falls back to the matrix solver says
+  so.** S > 1/2 with a zero-field splitting, more than one electron spin, `DStrain`, frequency
+  sweeps, crystals and (in the differentiable route) any strain are outside the perturbation
+  solver and are diagonalized exactly, which can be orders of magnitude slower; a `UserWarning`
+  now names the reason. Results in those cases are unchanged.
+
+### Added
+
+- `benchmarks/python/perturb_strain.py`: cost and mutual agreement of `perturb1`, `perturb`,
+  `hybrid` and `matrix` (`Threshold=0`) for three to five nuclei, with and without `HStrain`.
+- `KNOWN_LIMITATIONS.md`: with several weakly coupled nuclei the matrix method's default
+  `Threshold = 1e-4` loses peak amplitude (8 % with four nuclei, 19 % with five, in the benchmark
+  system), in EasySpin as well (8 %); `Threshold = 0`, `hybrid` and `perturb` agree with each
+  other.
+
 ## [0.9.41] — 2026-11-29
 
 ### Changed
