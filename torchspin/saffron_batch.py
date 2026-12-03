@@ -15,6 +15,13 @@ custom sequences).
 
 The operations of the loop are kept in the same order, so the nuclear
 Hamiltonians and what follows agree with it to rounding.
+
+Time domain (``Opt.TimeDomain``, the route gradients take): a 2D signal is a
+sum over orientations of low-rank terms, ``signal[k1, k2] = sum_c L[k1, c]
+R[c, k2]`` with a few columns ``c`` per orientation.  The columns of a chunk
+of orientations are stacked and multiplied once, instead of one small product
+and one full-size addition per orientation; nothing is modified in place, so
+the result stays on the autograd graph.
 """
 from __future__ import annotations
 
@@ -24,7 +31,8 @@ import torch
 
 from torchspin.saffron_peaks import _dft_bin
 
-__all__ = ['manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks']
+__all__ = ['manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks',
+           'sf_evolve_batch', 'accumulate_td']
 
 # False restores saffron's per-orientation loop for every simulation (the two
 # agree to rounding; the switch is there for tests and for debugging).
@@ -180,3 +188,101 @@ def accumulate_peaks(exp_id: int, inc_scheme_id: int, exp, pf0: float,
             Ea, Eb, M = manifolds(sub, exp.Field, zLab[sl], quant[sl])
             for G, D, mix, fl, fr in pathways(exp_id, exp, pf0 * weight[sl], Ea, Eb, M):
                 sf_peaks_batch(inc_scheme_id, buff_re, buff_im, exp.dt, fl, fr, Ea, Eb, G, D, *mix)
+
+
+def _steps(E: torch.Tensor, n: int, dt: float, cache: dict, key) -> torch.Tensor:
+    """``exp(-2 pi i dt k E)`` for k = 0..n-1: ``(K, n, N)``, cached per manifold and axis."""
+    if key not in cache:
+        k = torch.arange(n, dtype=torch.float64, device=E.device).reshape(1, -1, 1)
+        cache[key] = torch.exp((-2j * math.pi * dt) * (k * E.unsqueeze(1)))
+    return cache[key]
+
+
+def sf_evolve_batch(inc_scheme_id: int, n_points: list, dt: list, free_l: list, free_r: list,
+                    Ea: torch.Tensor, Eb: torch.Tensor, G: torch.Tensor, D: torch.Tensor,
+                    *mixing_mats: torch.Tensor, cache=None) -> torch.Tensor:
+    """``saffron_peaks.sf_evolve`` summed over a batch of orientations.
+
+    ``Ea``, ``Eb`` ``(K, N)`` and the matrices ``(K, N, N)`` carry a leading
+    orientation dimension.  Returns the summed signal, ``(nPoints,)`` or
+    ``(nPoints1, nPoints2)``.  Schemes 1, 2, 3 (1D) and 11 (2D).  ``cache``
+    (a dict) shares the step phases between the pathways of one chunk.
+    """
+    E = [Ea, Eb]
+    K, N = Ea.shape
+    cache = {} if cache is None else cache
+    DT = D.transpose(-1, -2)
+    l0, r0 = free_l[0] - 1, free_r[0] - 1
+    n1 = int(n_points[0])
+    u1l = _steps(E[l0], n1, dt[0], cache, (l0, 0))                    # (K, n1, N)
+    u1r = _steps(E[r0], n1, dt[0], cache, (r0, 0))
+
+    if inc_scheme_id == 1:
+        # signal[k] = sum_jk exp(-2 pi i dt k (E1l[j] - E1r[k'])) D[k', j] G[j, k']
+        return torch.einsum('bkj,bkm,bjm->k', u1l, u1r.conj(), DT * G)
+
+    T1l, T1r = mixing_mats[0], mixing_mats[1]
+    l1, r1 = free_l[1] - 1, free_r[1] - 1
+
+    if inc_scheme_id in (2, 3):
+        # fd[k] = (P2 T1l P1) G (Q1 T1r Q2), P = diag(exp(-/+ 2 pi i E t)); scheme 3
+        # decrements the second evolution
+        u2l = _steps(E[l1], n1, dt[0], cache, (l1, 0))
+        u2r = _steps(E[r1], n1, dt[0], cache, (r1, 0))
+        if inc_scheme_id == 3:
+            u2l, u2r = u2l.conj(), u2r.conj()
+        L = (u2l.unsqueeze(-1) * T1l.unsqueeze(1)) * u1l.unsqueeze(-2)        # (K, n, N, N)
+        R = (u1r.conj().unsqueeze(-1) * T1r.unsqueeze(1)) * u2r.conj().unsqueeze(-2)
+        fd = L @ G.unsqueeze(1) @ R
+        return (fd * DT.unsqueeze(1)).sum(dim=(0, 2, 3))
+
+    if inc_scheme_id == 11:
+        # signal[k1, k2] = sum_{a,c} D[c, a] p2[k2, a, c] sum_{j,m} T1l[a, j] p1[k1, j, m] G[j, m] T1r[m, c]
+        n2 = int(n_points[1])
+        u2l = _steps(E[l1], n2, dt[1], cache, (l1, 1))                 # (K, n2, N)
+        u2r = _steps(E[r1], n2, dt[1], cache, (r1, 1))
+        W = torch.einsum('bca,baj,bjm,bmc->bacjm', D, T1l, G, T1r).reshape(K, N * N, N * N)
+        p1 = (u1l.unsqueeze(-1) * u1r.conj().unsqueeze(-2)).reshape(K, n1, N * N)
+        Lb = p1 @ W.transpose(1, 2)                                    # (K, n1, (a, c))
+        if l1 == r1:
+            # a = c: the second evolution carries no phase, so those columns are one
+            # rank-one term, constant along dimension 2
+            diag = torch.arange(N, device=Ea.device) * (N + 1)
+            off = torch.ones(N * N, dtype=torch.bool, device=Ea.device)
+            off[diag] = False
+            const = Lb[:, :, diag].sum(dim=(0, 2))                     # (n1,)
+            Lb = Lb[:, :, off]
+            a_idx, c_idx = torch.nonzero(off.reshape(N, N), as_tuple=True)
+        else:
+            const = None
+            a_idx, c_idx = torch.nonzero(torch.ones(N, N, dtype=torch.bool, device=Ea.device), as_tuple=True)
+        signal = None
+        if a_idx.numel():
+            Rb = u2l[:, :, a_idx] * u2r[:, :, c_idx].conj()            # (K, n2, cols)
+            n_col = K * a_idx.numel()
+            signal = Lb.permute(1, 0, 2).reshape(n1, n_col) @ Rb.permute(0, 2, 1).reshape(n_col, n2)
+        if const is not None:
+            rank1 = const.unsqueeze(1).expand(n1, n2)
+            signal = rank1 if signal is None else signal + rank1
+        return signal
+
+    raise NotImplementedError(f"sf_evolve_batch: IncSchemeID={inc_scheme_id} is not batched.")
+
+
+def accumulate_td(exp_id: int, inc_scheme_id: int, exp, pf0: float,
+                  zLab: torch.Tensor, quant: torch.Tensor, weight: torch.Tensor,
+                  subspaces: list, total_td: torch.Tensor) -> torch.Tensor:
+    """Time-domain signal of all orientations, added to ``total_td`` (not in place)."""
+    n_max = max(int(n) for n in exp.nPoints)
+    parts = []
+    for sub in subspaces:
+        N = sub.Hnq.shape[0]
+        for sl in _chunks(zLab.shape[0], n_max * N * N):
+            Ea, Eb, M = manifolds(sub, exp.Field, zLab[sl], quant[sl])
+            cache: dict = {}
+            for G, D, mix, fl, fr in pathways(exp_id, exp, pf0 * weight[sl], Ea, Eb, M):
+                parts.append(sf_evolve_batch(inc_scheme_id, exp.nPoints, exp.dt, fl, fr,
+                                             Ea, Eb, G, D, *mix, cache=cache))
+    if not parts:
+        return total_td
+    return total_td + torch.stack(parts).sum(dim=0)

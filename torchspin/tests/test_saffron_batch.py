@@ -5,6 +5,11 @@ for all orientations at once (``torchspin.saffron_batch``).  The loop it replace
 is still the reference implementation (and serves S > 1/2, ProductRule, ENDOR
 and custom sequences), so every case here runs both and compares the whole
 time-domain signal.
+
+With ``TimeDomain=True`` the batch stacks the low-rank factors of a chunk of
+orientations into one matrix product; this is the route gradients take, so the
+gradients with respect to ``A``, ``AFrame`` and ``g`` are checked too: against
+the loop's and with ``torch.autograd.gradcheck``.
 """
 import time
 
@@ -62,9 +67,11 @@ def _both(sys_kw, exp_kw, opt_kw, monkeypatch):
     return out
 
 
+@pytest.mark.parametrize('time_domain', [False, True])
 @pytest.mark.parametrize('name', sorted(CASES))
-def test_batch_equals_loop(name, monkeypatch):
-    (td_b, fd_b), (td_l, fd_l) = _both(*CASES[name], monkeypatch)
+def test_batch_equals_loop(name, time_domain, monkeypatch):
+    sys_kw, exp_kw, opt_kw = CASES[name]
+    (td_b, fd_b), (td_l, fd_l) = _both(sys_kw, exp_kw, {**opt_kw, 'TimeDomain': time_domain}, monkeypatch)
     assert td_b.shape == td_l.shape
     scale = np.abs(td_l).max()
     if name == 'no_nuclei':
@@ -123,3 +130,60 @@ def test_batch_is_faster_than_loop(monkeypatch):
     finally:
         torch.set_num_threads(torch_threads)
     assert times[True] * 3 < times[False]
+
+
+# --- time domain: gradients -------------------------------------------------
+
+_GRAD_SEQS = {
+    'HYSCORE': dict(Sequence='HYSCORE', Field=1211.6, tau=0.1, dt=0.012, nPoints=6, t1=0.04, t2=0.04,
+                    mwFreq=34.142, ExciteWidth=1000 / 12),
+    '2pESEEM': dict(Sequence='2pESEEM', Field=1211.6, tau=0.1, dt=0.012, nPoints=12),
+    '3pESEEM': dict(Sequence='3pESEEM', Field=1211.6, tau=0.1, T=0.06, dt=0.012, nPoints=12),
+    '4pESEEM': dict(Sequence='4pESEEM', Field=1211.6, tau=0.1, T=0.06, dt=0.012, nPoints=12),
+}
+
+
+def _signal(A, AFrame, g, seq):
+    sys_ = SpinSystem(S=0.5, g=g, HStrain=[150., 90., 100.], Nucs="57Fe", A=A, AFrame=AFrame)
+    y = saffron(sys_, PulseExperiment(**_GRAD_SEQS[seq]),
+                SaffronOptions(GridSize=5, GridSymmetry='Ci', TimeDomain=True))[1]
+    return torch.view_as_real(y)
+
+
+def _leaves():
+    f64 = torch.float64
+    return (torch.tensor([[6.0, -4.2, 4.2]], dtype=f64, requires_grad=True),
+            torch.tensor([[-0.35, 1.05, 0.52]], dtype=f64, requires_grad=True),
+            torch.tensor([1.96, 2.01, 2.05], dtype=f64, requires_grad=True))
+
+
+@pytest.mark.parametrize('seq', sorted(_GRAD_SEQS))
+def test_time_domain_gradcheck(seq):
+    A, AFrame, g = _leaves()
+    assert saffron_batch.ENABLED
+    assert torch.autograd.gradcheck(lambda a, f, gg: _signal(a, f, gg, seq), (A, AFrame, g),
+                                    eps=1e-6, atol=1e-7, rtol=1e-5)
+
+
+@pytest.mark.parametrize('seq', sorted(_GRAD_SEQS))
+def test_time_domain_gradients_equal_loop(seq, monkeypatch):
+    grads = []
+    for enabled in (True, False):
+        monkeypatch.setattr(saffron_batch, 'ENABLED', enabled)
+        leaves = _leaves()
+        y = _signal(*leaves, seq)
+        w = torch.linspace(0.5, 1.5, y.numel(), dtype=torch.float64).reshape(y.shape)
+        grads.append(torch.cat([t.reshape(-1) for t in torch.autograd.grad((w * y).sum(), leaves)]))
+    assert float(grads[0].abs().min()) > 0
+    assert torch.allclose(grads[0], grads[1], rtol=1e-9, atol=1e-12 * float(grads[1].abs().max()))
+
+
+def test_time_domain_grid_weights_stay_on_graph():
+    """Orientation selection puts g on the graph through the excitation weights only when
+    nothing else does: the batched weights must carry that gradient."""
+    g = torch.tensor([1.96, 2.01, 2.05], dtype=torch.float64, requires_grad=True)
+    sys_ = SpinSystem(S=0.5, g=g, HStrain=[150., 90., 100.], Nucs="57Fe", A=[[6.0, -4.2, 4.2]])
+    y = saffron(sys_, PulseExperiment(**_GRAD_SEQS['HYSCORE']), SaffronOptions(GridSize=5, GridSymmetry='Ci'))[1]
+    assert torch.is_tensor(y) and y.requires_grad
+    (dg,) = torch.autograd.grad(y.abs().sum(), g)
+    assert bool(torch.all(torch.isfinite(dg))) and float(dg.abs().max()) > 0
