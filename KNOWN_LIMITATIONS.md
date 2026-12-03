@@ -152,7 +152,7 @@ part of the intensity sits in pairs that each fall below it.  For systems like
 this use `perturb` or `hybrid` (all the intensity stays on the electron
 transition), or `matrix` with `Threshold = 0` as the reference.
 
-**`Method='perturb'` with strains (after 0.9.41).** `HStrain`, `gStrain` and
+**`Method='perturb'` with strains (from 1.0.0).** `HStrain`, `gStrain` and
 `AStrain` widths are computed in perturbation theory
 (`resfields_perturb.perturb_strain_widths`, EasySpin's `resfields_perturb.m`
 model: `HStrain` and `|(G + gAStrainCorr mI A') n|` with the exact `mI` of the
@@ -1954,7 +1954,7 @@ torchspin evaluates exactly that, and `|(G + gAStrainCorr·mI·A) z|²` with ASt
 - **Now:** the tilted and the untilted description agree to 1e-14 (widths) and 3e-14 (pepper
   powder spectra, with the strain symmetry now Dinfh/D2h in the g frame instead of Ci);
   `gFrame = 0` and diagonal strain matrices are unchanged bit for bit. The torchspin field-sweep
-  paths with strain used the matrix path only up to 0.9.41; after 0.9.41 `Method='perturb*'`
+  paths with strain used the matrix path only up to 0.9.41; from 1.0.0 `Method='perturb*'`
   computes its own widths with the same matrix square (`perturb_strain_widths`), so it is
   covariant too and differs from EasySpin's perturbation widths for tilted frames in the same way. Frequency sweeps use the linear form `z' G z` and were already covariant.
 - **Consequence:** EasySpin reference cases with a tilted g or A frame and g/A strain are strict
