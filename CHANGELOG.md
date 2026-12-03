@@ -23,6 +23,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   differs). S > 1/2, `ProductRule`, Mims ENDOR and custom sequences use the loop as before, and
   `saffron_batch.ENABLED = False` restores it everywhere. `Opt.TimeDomain = True` is not
   batched by this change.
+- **`saffron`: `Opt.TimeDomain = True` no longer multiplies and accumulates one orientation at a
+  time.** For a 2D sequence every orientation and pathway contributed a rank-N^2 product
+  `(n1 x N^2) @ (N^2 x n2)` and a full `n1 x n2` complex addition: 8272 of each for a HYSCORE of
+  one 57Fe (GridSize 61), 4.9 s at 350 x 350 points on one laptop core, and no faster with more
+  threads (5.6 s on eight), because nothing in it was large enough for BLAS to split. The
+  weighted factors of a chunk of orientations are now stacked and multiplied once
+  (`saffron_batch.sf_evolve_batch`); the columns whose second evolution carries no phase (same
+  nuclear level on both sides) are summed into one rank-one term first, which halves the product
+  for I = 1/2. The same simulation takes 0.38 s on one thread and 0.19 s on eight (13 and 30
+  times faster); 128 x 128 goes from 1.1 s to 0.14 s. 2pESEEM, 3pESEEM and 4pESEEM take the
+  batched route too. The signal equals the loop's to 1e-14 of its maximum. This is the mode
+  gradients use: nothing is modified in place, `torch.autograd.gradcheck` passes for `A`,
+  `AFrame` and `g` on all four sequences, and the gradients equal the loop's to 1e-9.
 
 ### Fixed
 
@@ -58,6 +71,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   other.
 - `benchmarks/python/saffron_hyscore.py`: loop against batch for the predefined sequences in the
   default mode, with their difference.
+- `benchmarks/python/saffron_hyscore_timedomain.py`: the same comparison for
+  `Opt.TimeDomain = True`, at one and several threads.
+- `SaffronOptions` documents its fields, and what `TimeDomain` changes: the default mode bins
+  every peak to the nearest point of a zero-filled frequency grid (EasySpin `sf_peaks`), the
+  time-domain mode evolves at the exact frequencies. For 57Fe HYSCORE at Q-band the two signals
+  differ by 12 % (350 x 350) to 18 % (128 x 128) in mean-centered relative L2 (mean-centered
+  cosine 0.993 and 0.983); EasySpin's two modes differ in the same way.
 
 ## [0.9.41] — 2026-11-29
 

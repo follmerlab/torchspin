@@ -78,7 +78,69 @@ class PulseExperiment:
 
 @dataclass
 class SaffronOptions:
-    """Options for saffron simulation."""
+    """Options for saffron simulation.
+
+    Parameters
+    ----------
+    GridSize : int, default 31
+        Knots of the orientation grid (EasySpin ``Opt.GridSize``).
+    GridSymmetry : str, default 'auto'
+        Grid symmetry; ``'auto'`` takes it from the spin system.
+    ProductRule : bool, default False
+        Compute the signal of every nucleus separately and multiply them.
+    TimeDomain : bool, default False
+        How the peaks of the fast (ideal-pulse) algorithm become a time-domain
+        signal (EasySpin ``Opt.TimeDomain``).
+
+        * ``False``: every peak is added to the nearest point of a frequency
+          grid of ``nPoints * 2**Expand`` points per dimension and the grid is
+          inverse Fourier transformed (EasySpin ``sf_peaks``).  The cost does
+          not grow with the number of peaks times the number of points, but
+          each frequency is moved to a grid point, by up to one bin,
+          ``1 / (dt nPoints 2**Expand)``: a phase error that grows along the
+          trace.
+        * ``True``: the signal is evolved at the exact frequencies.  This is
+          the reference, and the only differentiable form: with tensors that
+          require grad in the spin system, saffron uses it whatever this
+          option says.
+
+        The two are different approximations of the same signal, not the same
+        numbers: for a HYSCORE of one 57Fe at Q-band (GridSize 61, ``dt`` =
+        12 ns, default ``Expand`` = 2) they differ by 12 % in mean-centered
+        relative L2 at 350 x 350 points and 18 % at 128 x 128 (mean-centered
+        cosine 0.993 and 0.983; the uncentered cosine, 0.9998, does not see
+        it), and EasySpin's two modes differ from each other in the same way.
+        Compare a simulation only with a reference made in the same mode, and
+        raise ``Expand`` to bring the binned signal closer to the exact one
+        (128 x 128: 18 % at ``Expand`` = 2, 5 % at 4).
+    Expand : int, optional
+        Zero-filling of the frequency grid of the binned mode, ``2**Expand``;
+        default 4 for 1D and 2 for 2D sequences, as in EasySpin.
+    EndorMethod : int, optional
+        Mims ENDOR: 0 population swap, 1 sum over transitions, 2 sweep;
+        default 0 for one nucleus or with ``ProductRule``, else 1.
+    Window : str, default 'ham+'
+        Apodization window for the spectrum in ``info['fd']``.
+    ZeroFillFactor : int, default 2
+        Zero-filling of that spectrum.
+    OriThreshold : float, default 0.005
+        Orientations (or transitions, for S > 1/2) whose excitation weight is
+        below this are skipped (with ``Exp.ExciteWidth``).
+    SimulationMode : str, optional
+        ``'fast'`` (ideal pulses) or ``'thyme'`` (real pulses); ``None`` infers
+        it from the experiment.
+    IntTimeStep, SimFreq : float, optional
+        Real-pulse engine only: propagation time step (µs) and
+        simulation-frame frequency (GHz).
+    Nuclei : list of int, optional
+        1-based indices of the nuclei to include; default all.
+    Transitions : list, optional
+        Not used by the fast algorithm.
+    separate : str, default ''
+        ``'components'`` returns one signal per component.
+    Verbosity : int, default 0
+    device : str, default 'cpu'
+    """
     GridSize: int = 31
     GridSymmetry: str = 'auto'
     ProductRule: bool = False
@@ -1056,7 +1118,7 @@ def saffron(
     # orientation at once (torchspin.saffron_batch) instead of the loop below,
     # which then has nothing left to do.
     batched = (two_manifolds and not is_endor and exp_id in (1, 2, 3, 4)
-               and not opt.ProductRule and not opt.TimeDomain)
+               and not opt.ProductRule)
     from torchspin import saffron_batch
     batched = batched and saffron_batch.ENABLED
     if batched:
@@ -1079,8 +1141,12 @@ def saffron(
             n_skipped = int((~keep).sum())
             zLab_all, quant_all = zLab_all[keep], quant_all[keep]
             weight_all = (weight_all * orisel_all)[keep]
-        saffron_batch.accumulate_peaks(exp_id, inc_scheme_id, exp, pf[0], zLab_all, quant_all,
-                                       weight_all, nuc_subspaces, buff_re, buff_im)
+        if opt.TimeDomain:
+            total_td = saffron_batch.accumulate_td(exp_id, inc_scheme_id, exp, pf[0], zLab_all, quant_all,
+                                                   weight_all, nuc_subspaces, total_td)
+        else:
+            saffron_batch.accumulate_peaks(exp_id, inc_scheme_id, exp, pf[0], zLab_all, quant_all,
+                                           weight_all, nuc_subspaces, buff_re, buff_im)
 
     for i_ori in range(0 if batched else n_orient):
         phi = float(phi_arr[i_ori])
