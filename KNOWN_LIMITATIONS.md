@@ -134,6 +134,42 @@ pure nuclear transitions come back and put intensity in the wrong places.
 `hybrid` and `perturb` hold at 578 because they place all the nuclear intensity
 on the core lines instead.
 
+**With several weakly coupled nuclei the default `Threshold` costs peak
+amplitude, in both codes.** S = 1/2, rhombic g, `HStrain = [40 20 25]` MHz, two
+31P and two 57Fe with tilted A frames (2.5 to 50 MHz), X-band, first harmonic,
+`GridSize=[19,4]` (the system of `benchmarks/python/perturb_strain.py`): `matrix`
+with the default `Threshold = 1e-4` has 92.4 % of the peak-to-peak amplitude of
+`hybrid` (cosine 0.9966), and with a fifth nucleus (1H, 8 to 12 MHz) 81.3 %
+(cosine 0.9931).  With `Threshold = 0` the four-nucleus spectrum equals `hybrid`
+and `perturb` (amplitude ratio 1.0001, cosine 0.999999), at three times the
+cost (12.8 s against 4.0 s; `perturb` 0.2 s).  EasySpin does the same: its
+`matrix` spectrum of the four-nucleus system has 91.7 % of the peak-to-peak
+amplitude of its `hybrid` spectrum with the default threshold and 100.0 % with
+`Threshold = 0`.  So this is parity, not a defect, but it is easy to mistake for
+a line width: the pre-selection keeps the level pairs whose transition rate
+reaches `Threshold` times the largest, and with many nuclear sublevels a large
+part of the intensity sits in pairs that each fall below it.  For systems like
+this use `perturb` or `hybrid` (all the intensity stays on the electron
+transition), or `matrix` with `Threshold = 0` as the reference.
+
+**`Method='perturb'` with strains (after 0.9.41).** `HStrain`, `gStrain` and
+`AStrain` widths are computed in perturbation theory
+(`resfields_perturb.perturb_strain_widths`, EasySpin's `resfields_perturb.m`
+model: `HStrain` and `|(G + gAStrainCorr mI A') n|` with the exact `mI` of the
+first nucleus, converted with `h/(g_eff muB)`).  Up to 0.9.41 any strain sent a
+`perturb` simulation to the matrix solver over every level pair, silently: four
+spin-1/2 nuclei took 12 s instead of 0.2 s, five took minutes.  What
+perturbation theory does not cover is still solved by the matrix solver, now
+with a `UserWarning` that names the reason: S > 1/2 with a zero-field
+splitting, more than one electron spin, `DStrain`, frequency sweeps, crystals
+(`Exp.MolFrame`/`CrystalSymmetry`) and non-equilibrium populations.  The
+differentiable route (`pepper_autograd`) has no perturbative strain widths yet
+and warns the same way.  `'hybrid'` is not a substitute for `'perturb2'`: it
+decouples the electron from the nuclei to first order and then diagonalizes each
+nucleus exactly, so for a large coupling it follows `'perturb1'` (Cu, A = 520
+MHz at 9.5 GHz: cosine 0.99998 to `perturb1`, 0.806 to `perturb2`, which in turn
+is 0.9992 from `matrix`).
+
 **Default `GridSize=[19,4]` is unconverged for narrow lines on a large
 hyperfine.** For this system the default grid leaves the powder average
 dominated by ripple, and the two codes place that ripple differently: the same
@@ -1918,8 +1954,9 @@ torchspin evaluates exactly that, and `|(G + gAStrainCorr·mI·A) z|²` with ASt
 - **Now:** the tilted and the untilted description agree to 1e-14 (widths) and 3e-14 (pepper
   powder spectra, with the strain symmetry now Dinfh/D2h in the g frame instead of Ci);
   `gFrame = 0` and diagonal strain matrices are unchanged bit for bit. The torchspin field-sweep
-  paths with strain all use the matrix path; the perturbation-theory paths compute no strain
-  widths. Frequency sweeps use the linear form `z' G z` and were already covariant.
+  paths with strain used the matrix path only up to 0.9.41; after 0.9.41 `Method='perturb*'`
+  computes its own widths with the same matrix square (`perturb_strain_widths`), so it is
+  covariant too and differs from EasySpin's perturbation widths for tilted frames in the same way. Frequency sweeps use the linear form `z' G z` and were already covariant.
 - **Consequence:** EasySpin reference cases with a tilted g or A frame and g/A strain are strict
   xfails: `test_strain_validation.py` tilted_frame (RMS 0.0996, peak ratio 1.25; before 0.0874,
   0.944), `test_strain_widths_matlab_validation.py` two_spinhalf_gstrain_both (widths up to

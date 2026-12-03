@@ -41,7 +41,7 @@ from torchspin.rotations import erot
 from torchspin.makespec import makespec
 from torchspin.resfields import resfields
 from torchspin.resfields_batch import resfields_batch
-from torchspin.resfields_perturb import resfields_perturb_batch
+from torchspin.resfields_perturb import perturb_strain_widths, resfields_perturb_batch
 from torchspin.resfreqs_matrix import resfreqs_matrix, resfreqs_batch
 from torchspin.sphgrid import sphgrid, _d2h_triangulation, _triangle_areas, grid_triangulation, gridparam
 from torchspin.spinsystem import SpinSystem
@@ -1665,7 +1665,13 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
 
     Notes
     -----
-    * Methods: ``'matrix'`` is exact.  Second-order perturbation theory is
+    * Methods: ``'matrix'`` is exact.  ``'perturb'``/``'perturb1'``/``'perturb2'``
+      cover one electron spin without zero-field splitting, in field sweeps of
+      powders (and ``Exp.Orientations``), with ``HStrain``, ``gStrain`` and
+      ``AStrain`` widths from perturbation theory.  Anything else they are
+      asked for (S > 1/2 with D, several electron spins, ``DStrain``, frequency
+      sweeps, crystals) is solved by the matrix solver over every level pair,
+      with a ``UserWarning`` that says so.  Second-order perturbation theory is
       inaccurate when a hyperfine coupling is a sizable fraction of the
       microwave frequency: for isotropic 91Zr with A = 780 MHz at 9.65 GHz
       (A/nu = 0.08), ``'perturb'`` differs from ``'matrix'`` by 0.18 relative
@@ -2270,6 +2276,51 @@ def _pepper_single(
     # photoselection weights for the (χ-averaged) powder orientations, molecular frame
     photo_w_all = _photo_w(torch.stack([phi_arr, theta_arr], dim=1).detach().cpu().numpy()) if use_photo else None
     _pw = (lambda a, b: None) if photo_w_all is None else (lambda a, b: photo_w_all[a:b])
+
+    # Opt.Method='perturb*': one decision for every path below.  Perturbation
+    # theory covers one electron spin without zero-field splitting, field sweeps
+    # of a powder (or Exp.Orientations), with HStrain/gStrain/AStrain widths
+    # from perturb_strain_widths (EasySpin resfields_perturb.m).  Anything else
+    # is solved by matrix diagonalization on the full Hilbert space, which can
+    # be orders of magnitude slower, so it says so.
+    crystal_sample = (getattr(exp, 'CrystalSymmetry', None) is not None
+                      or getattr(exp, 'MolFrame', None) is not None)
+    use_pt = False
+    if str(opt.Method).startswith('perturb'):
+        if sys.nElectrons != 1:
+            _pt_why = f"it has {sys.nElectrons} electron spins"
+        elif sys.S[0] > 0.5 and sys.D is not None:
+            _pt_why = "it has S > 1/2 with a zero-field splitting"
+        elif freq_sweep:
+            _pt_why = "the experiment is a frequency sweep"
+        elif init_state is not None:
+            _pt_why = "it has non-equilibrium populations"
+        elif sys.DStrain is not None and bool(torch.any(sys.DStrain > 0)):
+            _pt_why = "it has DStrain"
+        elif crystal_sample and user_ori is None:
+            _pt_why = "the sample is a crystal"
+        else:
+            _pt_why = None
+        use_pt = _pt_why is None
+        if not use_pt:
+            warnings.warn(
+                f"pepper: Options.Method='{opt.Method}' is not available for this simulation "
+                f"because {_pt_why}; the matrix solver (full diagonalization, every level "
+                f"pair, as Method='matrix' with Threshold=0) is used instead, which can be "
+                f"much slower. Use Method='matrix' or 'hybrid' to choose explicitly.",
+                stacklevel=3)
+
+    def _pt_lines():
+        """Perturbation line list of the coarse grid: per-orientation lists of
+        fields, intensities and strain widths (``None`` without strain), in a
+        fixed slot order with NaN fields outside the search range."""
+        Bl, Il = resfields_perturb_batch(sys, phi_arr, theta_arr, exp_search, opt, order=pt_order,
+                                         return_full=True, photo_weights=_pw(0, n_orient))
+        Wl = None
+        if has_strain:
+            Wm = perturb_strain_widths(sys, phi_arr, theta_arr, exp_search)
+            Wl = [Wm[m] for m in range(n_orient)]
+        return Bl, Il, Wl
     # ordering: sample orientation R_L2S from Exp.SampleFrame / Exp.SampleRotation (single)
     _ordering = None
     if ordering_fun is not None:
@@ -2300,17 +2351,14 @@ def _pepper_single(
         # rest of Sys.lw is convolved afterwards.  No interpolation/projection.
         # ---------------------------------------------------------------
         _min_fwhm0 = dx / 100.0
-        use_pt = (sys.nElectrons == 1 and not has_strain
-                  and not (sys.S[0] > 0.5 and sys.D is not None)
-                  and _pt_ok and str(opt.Method).startswith('perturb'))
         lines = []          # (B, I, W) per orientation, numpy
         if use_pt:
-            Bl, Il = resfields_perturb_batch(sys, phi_arr, theta_arr, exp_search, opt, order=pt_order,
-                                             return_full=True, photo_weights=_pw(0, n_orient))
+            Bl, Il, Wl = _pt_lines()
             for k in range(n_orient):
                 B0 = Bl[k].detach().cpu().numpy(); I0 = Il[k].detach().cpu().numpy()
                 keep = np.isfinite(B0) & (I0 != 0)
-                lines.append((B0[keep], I0[keep], np.zeros(int(keep.sum()))))
+                W0 = Wl[k].detach().cpu().numpy()[keep] if Wl is not None else np.zeros(int(keep.sum()))
+                lines.append((B0[keep], I0[keep], W0))
         else:
             batch_size = _orientation_batch_size(n_orient)
             for s0 in range(0, n_orient, batch_size):
@@ -2356,8 +2404,6 @@ def _pepper_single(
     # EasySpin p_sampletype: a crystal needs Exp.MolFrame or Exp.CrystalSymmetry;
     # Exp.SampleFrame/SampleRotation alone describe a (rotated) disordered sample,
     # which is orientation-independent and therefore simulated as a plain powder.
-    crystal_sample = (getattr(exp, 'CrystalSymmetry', None) is not None
-                      or getattr(exp, 'MolFrame', None) is not None)
     if crystal_sample:
         if sep_trans:
             raise ValueError("Cannot return separate transitions for crystal spectra (Opt.separate='transitions').")
@@ -2444,14 +2490,12 @@ def _pepper_single(
         # position — Gaussian (strain width, or Sys.lw(1)) or Lorentzian
         # (Sys.lw(2) when there is no Gaussian part) — instead of stick binning.
         _min_fwhm0 = dx / 100.0
-        use_pt = (sys.nElectrons == 1 and not has_strain
-                  and not (sys.S[0] > 0.5 and sys.D is not None)
-                  and _pt_ok and str(opt.Method).startswith('perturb'))
         if use_pt:
-            Bl, Il = resfields_perturb_batch(sys, phi_arr, theta_arr, exp_search, opt, order=pt_order, return_full=True, photo_weights=_pw(0, n_orient))
+            Bl, Il, Wl = _pt_lines()
             B0 = Bl[0].detach().cpu().numpy(); I0 = Il[0].detach().cpu().numpy()
             keep = np.isfinite(B0) & (I0 != 0)
-            B0, I0 = B0[keep], I0[keep]; W0 = np.zeros_like(B0)
+            W0 = Wl[0].detach().cpu().numpy()[keep] if Wl is not None else np.zeros(int(keep.sum()))
+            B0, I0 = B0[keep], I0[keep]
         else:
             Bl, Il, Wl = _resonances(phi_arr, theta_arr, exp, opt, sys, init_state=init_state, photo_weights=_pw(0, n_orient))
             B0 = Bl[0].detach().cpu().numpy(); I0 = Il[0].detach().cpu().numpy()
@@ -2510,20 +2554,25 @@ def _pepper_single(
         all_intens = [None] * n_orient
         all_widths = [None] * n_orient
         all_pairs = [None] * n_orient
-        batch_size = _orientation_batch_size(n_orient)
-        for batch_idx in range((n_orient + batch_size - 1) // batch_size):
-            s = batch_idx * batch_size
-            e = min(s + batch_size, n_orient)
-            B_list, I_list, W_list, P_list = _resonances(phi_arr[s:e], theta_arr[s:e], exp, opt, sys,
-                return_pairs=True, init_state=init_state, photo_weights=_pw(s, e), opt_override=_opt_rf, pairs=_pairs_sel
-            )
-            for j, (B_res, intens, widths, prs) in enumerate(zip(B_list, I_list, W_list, P_list)):
-                all_B_res[s + j] = B_res
-                all_intens[s + j] = intens
-                all_widths[s + j] = widths
-                all_pairs[s + j] = prs
-        all_B_res, all_intens, all_widths, all_pairs = _fill_missing_knots(
-            (all_B_res, all_intens, all_widths, all_pairs))
+        if use_pt:
+            # perturbation theory: fixed slot order (index-matched, no level
+            # pairs), search range Range ± 20 %, widths from perturb_strain_widths
+            all_B_res, all_intens, all_widths = _pt_lines()
+        else:
+            batch_size = _orientation_batch_size(n_orient)
+            for batch_idx in range((n_orient + batch_size - 1) // batch_size):
+                s = batch_idx * batch_size
+                e = min(s + batch_size, n_orient)
+                B_list, I_list, W_list, P_list = _resonances(phi_arr[s:e], theta_arr[s:e], exp, opt, sys,
+                    return_pairs=True, init_state=init_state, photo_weights=_pw(s, e), opt_override=_opt_rf, pairs=_pairs_sel
+                )
+                for j, (B_res, intens, widths, prs) in enumerate(zip(B_list, I_list, W_list, P_list)):
+                    all_B_res[s + j] = B_res
+                    all_intens[s + j] = intens
+                    all_widths[s + j] = widths
+                    all_pairs[s + j] = prs
+            all_B_res, all_intens, all_widths, all_pairs = _fill_missing_knots(
+                (all_B_res, all_intens, all_widths, all_pairs))
         slot_B, slot_I, slot_W = _transition_slots(all_B_res, all_intens, all_widths, all_pairs, n_orient)
         slot_B, slot_I, slot_W = _filter_slots(slot_B, slot_I, slot_W, _post_thr)
         if slot_W is None:
@@ -2608,11 +2657,7 @@ def _pepper_single(
             # of temperature (kT comparison is not the only issue — the ZFS mixes
             # states and shifts resonance fields in ways perturbation theory misses).
             # S=1/2 + temperature is fine: Zeeman-only Boltzmann is exact for S=1/2.
-            _needs_exact_boltz = (sys.S[0] > 0.5 and sys.D is not None)
-            _use_perturb = (sys.nElectrons == 1
-                            and not has_strain
-                            and not _needs_exact_boltz
-                            and _pt_ok and str(opt.Method).startswith('perturb'))
+            _use_perturb = use_pt
             if _use_perturb:
                 B_list, I_list = resfields_perturb_batch(sys, phi_arr, theta_arr, exp_search, opt, order=pt_order, return_full=True, photo_weights=_pw(0, n_orient)
                 )
@@ -2824,11 +2869,7 @@ def _pepper_single(
                 all_B_d = [None] * n_orient
                 all_I_d = [None] * n_orient
                 all_P_d = [None] * n_orient
-                _needs_exact_boltz_d = (sys.S[0] > 0.5 and sys.D is not None)
-                if (sys.nElectrons == 1
-                        and not has_strain
-                        and not _needs_exact_boltz_d
-                        and _pt_ok and str(opt.Method).startswith('perturb')):
+                if use_pt:
                     all_B_d, all_I_d = resfields_perturb_batch(sys, phi_arr, theta_arr, exp_search, opt, order=pt_order, return_full=True, photo_weights=_pw(0, n_orient)
                     )
                 else:
@@ -2874,11 +2915,7 @@ def _pepper_single(
                 # Pre-collect (B_res, intens, widths, w_k) for all orientations.
                 # For single-electron no-strain systems, use perturbation theory
                 # (one vectorized call) instead of batched matrix eigh.
-                _needs_exact_boltz_p = (sys.S[0] > 0.5 and sys.D is not None)
-                _use_perturb_plain = (sys.nElectrons == 1
-                                      and not has_strain
-                                      and not _needs_exact_boltz_p
-                                      and _pt_ok and str(opt.Method).startswith('perturb'))
+                _use_perturb_plain = use_pt
                 if _use_perturb_plain:
                     # Vectorized accumulation: all orientations × transitions in one pass.
                     # resfields_perturb_batch returns (M, n_slots) tensors (return_full=True)
