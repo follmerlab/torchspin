@@ -61,6 +61,7 @@ from torchspin.constants import (BMAGN, BOLTZMANN, CLIGHT, EVOLT, GFREE, NMAGN, 
                                    ANGSTROM, DEGREE, BARN, MOLGAS)
 from torchspin.convspec import convspec
 from torchspin.eprload import eprload, eprload_info
+from torchspin.cwdata import CWData, load_cw
 from torchspin.eprsave import eprsave, eprsave_info
 from torchspin.esfit import esfit, FitOptions, FitResult, reduce_bounds
 from torchspin.fitstats import (profile_likelihood, residual_bootstrap,
@@ -280,6 +281,8 @@ __all__ = [
     # Data I/O
     'eprload',
     'eprload_info',
+    'load_cw',
+    'CWData',
     'orca2torchspin',
     'OrcaData',
     # Pulse EPR

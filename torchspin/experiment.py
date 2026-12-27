@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import warnings
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
@@ -330,6 +331,11 @@ class Experiment:
                 raise ValueError("Experiment.Range[1] must be larger than Range[0].")
             if self.mwFreq is None or self.mwFreq <= 0:
                 raise ValueError("mwFreq must be positive (GHz) for field-swept mode.")
+            if self.mwFreq > 3000:
+                warnings.warn(f"Experiment.mwFreq is in GHz; {float(self.mwFreq):g} looks like MHz or Hz.", stacklevel=3)
+            elif self.Range is not None and 71.44773 * self.mwFreq < 0.3 * self.Range[0]:
+                warnings.warn(f"Experiment.Range is in mT; at {float(self.mwFreq):g} GHz the range starts at g = "
+                              f"{71.44773 * float(self.mwFreq) / float(self.Range[0]):.2g}. Is it in gauss?", stacklevel=3)
         if self.Temperature is not None:
             # B102: pepper and salt used to treat T <= 0 as infinite temperature
             # (no Boltzmann factor) while garlic raised

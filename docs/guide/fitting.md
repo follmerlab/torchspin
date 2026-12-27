@@ -27,6 +27,36 @@ The result, a [`FitResult`](../api/esfit.rst), holds the fitted parameters
 (`pfit`, `pnames`), the fitted curve (`fit`), `residuals`, `rmsd`, and the
 uncertainties `pstd`, `ci95`, `cov` and `corr`.
 
+`print(res)` (or `res.report()`) shows the parameters with units, errors and
+95 % intervals, and notes on what limits the result: parameters at a bound,
+strong correlations, correlated residuals, other minima.
+
+## From a Bruker file to g and A
+
+`load_cw` reads a CW field sweep (`.DSC`/`.DTA`, `.par`/`.spc`) in torchspin's
+units and builds the matching `Experiment`; `print(d)` shows what the file
+says and what had to be assumed.
+
+```python
+from torchspin import SpinSystem, FitOptions, esfit, load_cw, pepper
+
+d = load_cw('cu.DSC', Range=[260, 360], average=3)   # mT; mean of every 3 points
+print(d)
+
+start = SpinSystem(S=0.5, g=[2.05, 2.05, 2.20], Nucs='63Cu', A=[50, 50, 560], lwpp=[2.0, 0.0])
+vary = {'g': [0.03, 0, 0.05], 'A': [40, 0, 80], 'lwpp': [1.5, 0]}
+res = esfit(d.y, pepper, {'Sys': start, 'Exp': d.exp}, vary=vary,
+            options=FitOptions(baseline=1, tie={'Sys.g[0,1]': 'Sys.g[0,0]', 'Sys.A[0,1]': 'Sys.A[0,0]'}))
+print(res)
+```
+
+- Temperature: many files record none. Give it (`Temperature=5`) for spins
+  above 1/2 at low temperature.
+- Modulation: if its amplitude is not small against the line width, load with
+  `modulation=True`, so the simulation includes it.
+- Start values matter more than the method: compare a simulation of `start`
+  with the data first, or use `FitOptions(n_starts=8)`.
+
 ## Fit your own model
 
 Any function of a parameter vector works.  The amplitude never needs to be a
