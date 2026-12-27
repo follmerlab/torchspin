@@ -404,15 +404,33 @@ def _interp_rows_t(vals: torch.Tensor, symmetry: str, N_c: int, N_f: int, mode: 
 # Transition slots on the graph
 # =============================================================================
 
+def _cat_lines(parts: list) -> torch.Tensor:
+    """Concatenate the per-orientation lines.  When they are the consecutive pieces of one
+    tensor (``resfields_batch`` splits its line list by orientation), that tensor itself,
+    which keeps one graph node per orientation out of every backward pass."""
+    parts = [p for p in parts if p is not None and p.numel()]
+    base = parts[0]._base if parts else None
+    if base is not None and base.ndim == 1 and base.dtype == parts[0].dtype:
+        pos = base.storage_offset()
+        for p in parts:
+            if p._base is not base or p.ndim != 1 or p.storage_offset() != pos or (p.numel() > 1 and p.stride(0) != 1):
+                break
+            pos += p.numel()
+        else:
+            if pos == base.storage_offset() + base.numel() and base.is_contiguous():
+                return base
+    return torch.cat(parts)
+
+
 def _slots_t(all_B: list, all_I: list, all_pairs: list, n_orient: int, threshold: float, all_W: Optional[list] = None):
     """Gather per-orientation resonances into ``(n_slots, n_orient)`` tensors of
     positions and intensities (NaN = no resonance), following
     ``pepper._transition_slots`` (slot = level pair + occurrence index) and
     ``pepper._filter_slots`` (EasySpin transition pre-selection)."""
-    B_flat = torch.cat([b for b in all_B if b is not None and b.numel()])
-    I_flat = torch.cat([i for i in all_I if i is not None and i.numel()])
+    B_flat = _cat_lines(all_B)
+    I_flat = _cat_lines(all_I)
     have_W = all_W is not None and any(w is not None and w.numel() for w in all_W)
-    W_flat = torch.cat([w for w in all_W if w is not None and w.numel()]) if have_W else None
+    W_flat = _cat_lines(all_W) if have_W else None
     dev = B_flat.device
     o_idx, f_idx, s_idx, keys, _ = _pep._slot_layout(all_B, all_pairs, n_orient, unpaired='index')
     n_slots = len(keys)

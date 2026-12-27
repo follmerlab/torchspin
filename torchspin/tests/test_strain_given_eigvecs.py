@@ -49,7 +49,8 @@ def test_given_eigenvectors_reproduce_widths(name):
     new = compute_strain_widths_batch(s, H0, muzL, phi, th, B0, None, 9.5, pairs_flat=pairs, mI_levels=mI,
                                       eigvecs_flat=(psi_u * phase[:, None], psi_v))
     assert (ref > 0).sum() >= 2
-    torch.testing.assert_close(new, ref, rtol=1e-10, atol=0.0)   # 1e-12 except near-zero slopes (wide lines)
+    torch.testing.assert_close(new, ref, rtol=1e-9, atol=0.0)    # 1e-12 except near-zero slopes (width 5e5 mT),
+                                                                # which amplify the roundoff between two eigensolvers
 
 
 def test_given_eigenvectors_need_flat_pairs():

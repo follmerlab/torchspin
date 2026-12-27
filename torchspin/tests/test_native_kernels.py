@@ -46,12 +46,12 @@ def test_projection_values_and_gradients(scale, kind):
     tri, areas, pos, amp, w, g, n = _inputs(scale)
     if kind == 'triangles':
         args = (pos, amp, areas)
-        a = lambda p, A, W: proj.projecttriangles_t(tri, W, p, A, 0.7, 1.1, n)          # noqa: E731
-        b = lambda p, A, W: proj._projecttriangles_torch(tri, W, p, A, 0.7, 1.1, n)     # noqa: E731
+        a = lambda p, A, W: proj.projecttriangles_t(tri, W, p, A, 0.7, 1.1, n)
+        b = lambda p, A, W: proj._projecttriangles_torch(tri, W, p, A, 0.7, 1.1, n)
     else:
         args = (pos, amp[:, :1] if kind == 'zones_const' else amp, w)
-        a = lambda p, A, W: proj.projectzones_t(p, A, W, 0.7, 1.1, n)                   # noqa: E731
-        b = lambda p, A, W: proj._projectzones_torch(p, A, W, 0.7, 1.1, n)              # noqa: E731
+        a = lambda p, A, W: proj.projectzones_t(p, A, W, 0.7, 1.1, n)
+        b = lambda p, A, W: proj._projectzones_torch(p, A, W, 0.7, 1.1, n)
     ya, ga = _vjp(a, args, g)
     yb, gb = _vjp(b, args, g)
     assert (ya - yb).abs().max() <= 1e-12 * yb.abs().max()
@@ -73,9 +73,9 @@ def test_gradient_at_bin_boundaries(pos, native, torch_only):
     F = torch.tensor([pos], dtype=F64)
     A, one = torch.ones_like(F), torch.ones(1, dtype=F64)
     if len(pos) == 2:
-        f = lambda p: proj.projectzones_t(p, A, one, 0.0, 1.0, n) @ g                                 # noqa: E731
+        f = lambda p: proj.projectzones_t(p, A, one, 0.0, 1.0, n) @ g
     else:
-        f = lambda p: proj.projecttriangles_t(torch.tensor([[0, 1, 2]]), one, p, A, 0.0, 1.0, n) @ g  # noqa: E731
+        f = lambda p: proj.projecttriangles_t(torch.tensor([[0, 1, 2]]), one, p, A, 0.0, 1.0, n) @ g
     x = F.clone().requires_grad_()
     grad, = torch.autograd.grad(f(x), x)
     for k in range(F.shape[1]):
@@ -91,8 +91,8 @@ def test_gradgradcheck_and_func_transforms():
     pos = torch.tensor([[2.31, 4.77, 7.12, 5.58, 3.94, 8.41]], dtype=F64)
     tri = torch.tensor([[0, 1, 2], [3, 4, 5], [1, 3, 5]])
     areas, amp = areas[:3], amp[:1, :6]
-    ft = lambda p, a, z: proj.projecttriangles_t(tri, z, p, a, 0.0, 1.0, n)   # noqa: E731
-    fz = lambda p, a, z: proj.projectzones_t(p, a, z, 0.0, 1.0, n)            # noqa: E731
+    ft = lambda p, a, z: proj.projecttriangles_t(tri, z, p, a, 0.0, 1.0, n)
+    fz = lambda p, a, z: proj.projectzones_t(p, a, z, 0.0, 1.0, n)
     for f, z in ((ft, areas), (fz, w[:5])):
         args = tuple(t.clone().requires_grad_() for t in (pos, amp, z))
         assert torch.autograd.gradcheck(f, args)
@@ -146,7 +146,7 @@ def _systems():
 @pytest.mark.parametrize('sim', [pepper, pepper_autograd])
 def test_spectra_match_torch_path_at_every_thread_count(name, sim, torch_only):
     s, e, o = _systems()[name]
-    run = lambda: torch.as_tensor(sim(SpinSystem(**s), e, Options(Verbosity=0, **o))[1])   # noqa: E731
+    run = lambda: torch.as_tensor(sim(SpinSystem(**s), e, Options(Verbosity=0, **o))[1])
     prev = torch.get_num_threads()
     try:
         torch.set_num_threads(1)

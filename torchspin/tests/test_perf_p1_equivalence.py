@@ -26,8 +26,10 @@ def test_serial_blas_restores_and_nests():
 
 
 @pytest.mark.parametrize('n,nb', [(6, 64), (12, 64), (36, 40)])
-def test_eigh_paths_unchanged(n, nb):
-    """Pooled, unpooled and BLAS-capped eigh give the plain batched LAPACK result."""
+def test_eigh_paths_unchanged(n, nb, monkeypatch):
+    """Pooled, unpooled and BLAS-capped eigh give the plain batched LAPACK result (the
+    LAPACK route; test_native_kernels.py covers the compiled solver)."""
+    monkeypatch.setattr('torchspin._native.ENABLED', False)
     g = torch.Generator().manual_seed(n)
     A = torch.randn(nb, n, n, dtype=torch.complex128, generator=g)
     H = A + A.mH

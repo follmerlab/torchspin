@@ -31,10 +31,15 @@ class FitOptions:
 
     Parameters
     ----------
-    method : str, default 'simplex'
+    method : str, default 'auto'
         Optimization algorithm. Any other value makes :func:`esfit` raise
         ``ValueError``.
 
+        - ``'auto'``: ``'lm'`` with the exact Jacobian when the model is
+          :func:`~torchspin.pepper` with a spin system as parameters
+          (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of ``Sys``) and its
+          derivatives pass a check against the model at ``p0``; ``'simplex'``
+          for every other model. ``FitResult.algorithm`` names the one used.
         - ``'simplex'``: Nelder-Mead in parameters rescaled to [-1, 1] (local,
           derivative-free; port of EasySpin's ``esfit_simplex``).
         - ``'levmar'``: Levenberg-Marquardt on the residual vector (local;
@@ -43,6 +48,11 @@ class FitOptions:
         - ``'trf'``: bounded trust-region reflective least squares on the
           residual vector (local; SciPy ``least_squares(method='trf')``, see
           the ``trf_*`` fields).
+        - ``'lm'``: Levenberg-Marquardt with parameters held on their bounds
+          (local). Uses the exact Jacobian from the autograd graph under the
+          conditions given for ``'auto'``, finite differences otherwise. A
+          start that is stationary by symmetry (equal g values, a zero width)
+          is displaced by a few percent of the range first.
         - ``'lbfgsb'``: L-BFGS-B on the RMSD (local; finite-difference
           gradient).
         - ``'powell'``: Powell's method (local, derivative-free).
@@ -270,7 +280,7 @@ class FitOptions:
     >>> opt.target, opt.max_iter
     ('fcn', 2000)
     """
-    method: str = 'simplex'
+    method: str = 'auto'
     autoscale: str = 'lsq'
     lsq_negative_scale: str = 'clip'
     baseline: int = -1
@@ -821,6 +831,28 @@ class TorchSpinParameterHandler:
         
         return result
     
+    def to_graph(self, p_active: torch.Tensor) -> dict:
+        """:meth:`to_dict` with the varied fields as functions of the tensor ``p_active``
+        on the autograd graph."""
+        import copy
+        result = copy.deepcopy(self.p0_dict)
+        full = [float(v) for v in self.p0_vec]
+        for k, i in enumerate(np.flatnonzero(self.active_mask)):
+            full[i] = p_active[k]
+        fields: dict = {}
+        for entry, v in zip(self.param_map, full):
+            fields.setdefault((entry['key'], entry['field']), []).append(v)
+        for (key, field), vals in fields.items():      # every element of a field, in C order
+            old = getattr(result[key], field)
+            if isinstance(old, (list, np.ndarray)) and np.ndim(old) == 1:
+                new = vals
+            elif isinstance(old, (list, np.ndarray, torch.Tensor)):
+                new = torch.stack([torch.as_tensor(v, dtype=torch.float64) for v in vals]).reshape(np.shape(old))
+            else:
+                new = vals[0]
+            setattr(result[key], field, new)
+        return result
+
     def to_full(self, pvec_active: np.ndarray) -> np.ndarray:
         """Convert active parameter vector to full parameter vector."""
         pvec_full = self.p0_vec.copy()
@@ -1049,6 +1081,8 @@ class ModelWrapper:
     # models (cardamom without a seed) return the earlier draw at a served repeat.
     _MEMO_SIZE = 8
     serve_memo = False
+    # exact Jacobian from the autograd graph: None = not decided yet (_use_exact_jacobian)
+    exact_jacobian = None
 
     def __getstate__(self):
         state = dict(self.__dict__)
@@ -1123,6 +1157,144 @@ class ModelWrapper:
             )
         
         return output
+
+
+def _exact_model_jacobian(pvec, model_wrapper: ModelWrapper, param_handler):
+    """``(spectrum, d spectrum / d p)`` from the autograd graph, or None where the model has
+    no usable graph: only :func:`torchspin.pepper` called with spin-system parameters
+    (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of ``Sys`` only) on the CPU."""
+    if not model_wrapper.is_torchspin or model_wrapper.exact_jacobian is False:
+        return None
+    from torchspin.pepper import pepper
+    h = param_handler._handler
+    if model_wrapper.model_fn is not pepper or {e['key'] for e in h.param_map} != {'Sys'}:
+        return None
+    from torchspin._jacobian import jacobian
+    key = np.asarray(pvec, dtype=float).tobytes()
+    memo = getattr(model_wrapper, '_jac_memo', None)
+    if memo is not None and memo[0] == key:
+        return memo[1]
+
+    def f(p):
+        d = h.to_graph(p)
+        opt = (d['Opt'],) if d.get('Opt') is not None else ()
+        return model_wrapper.model_fn(d['Sys'], d['Exp'], *opt)[1]
+    try:
+        y, J = jacobian(f, torch.as_tensor(np.asarray(pvec, dtype=float)))
+    except (NotImplementedError, RuntimeError, ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
+        return None
+    y, J = y.numpy(), J.numpy()
+    if y.size != model_wrapper.data_len or not (np.isfinite(y).all() and np.isfinite(J).all()):
+        return None
+    model_wrapper._jac_memo = (key, (y, J))
+    return y, J
+
+
+def _symmetry_broken_starts(pvec, model_wrapper: ModelWrapper, param_handler) -> list:
+    """Start points for a derivative-based fit: ``[pvec]``, or displaced ones where ``pvec``
+    is a stationary point by symmetry.  With g = [2 2 2] the derivatives with respect to
+    g_x, g_y and g_z are equal, and that of a Gaussian width, a strain or a tilt angle is
+    zero at 0, so no derivative-based step can ever separate or move them.  Such parameters
+    show up as parallel or vanishing columns of the Jacobian; they are moved by a few
+    percent of their range, once per inequivalent choice of signs (up to four)."""
+    pvec = np.asarray(pvec, dtype=float)
+    res = _exact_model_jacobian(pvec, model_wrapper, param_handler)
+    if res is None:
+        return [pvec]
+    lb, ub = param_handler.get_bounds()
+    span = np.where(np.isfinite(ub - lb), ub - lb, 0.1 * np.maximum(np.abs(pvec), 1.0))
+    C = res[1] * span
+    norm = np.linalg.norm(C, axis=0)
+    zero = norm <= 1e-6 * norm.max()
+    U = C / np.where(zero, 1.0, norm)
+    parallel = np.abs(U.T @ U) > 1.0 - 1e-7
+    groups, seen = [], set()
+    for i in range(pvec.size):
+        if i in seen:
+            continue
+        g = [i] if zero[i] else [j for j in range(pvec.size) if parallel[i, j] and not zero[j]]
+        seen.update(g)
+        if zero[i] or len(g) > 1:
+            groups.append(g)
+    if not groups:
+        return [pvec]
+    # a width below about two field bins has no effect at all: move on until it has one
+    dead = np.flatnonzero(zero)
+    step = np.full(pvec.size, 0.05)
+    for frac in (0.05, 0.15, 0.4):
+        if not dead.size:
+            break
+        step[dead] = frac
+        p = pvec.copy()
+        d = step[dead] * span[dead]
+        p[dead] += np.where((p[dead] + d <= ub[dead]), d, -d)
+        res = _exact_model_jacobian(np.clip(p, lb, ub), model_wrapper, param_handler)
+        if res is None:
+            break
+        dead = dead[np.linalg.norm(res[1][:, dead], axis=0) * span[dead] <= 1e-6 * norm.max()]
+    starts = []
+    n_split = sum(len(g) > 1 for g in groups)
+    for k in range(min(4, 2 ** max(n_split - 1, 0))):
+        p, split = pvec.copy(), 0
+        for g in groups:
+            if len(g) == 1:
+                shift = step[g]
+            else:
+                sign = -1.0 if split > 0 and (k >> (split - 1)) & 1 else 1.0
+                shift = sign * 0.05 * np.linspace(1.0, -1.0, len(g)) * (1.0 + 0.1 * split)
+                split += 1
+            for i, d in zip(g, shift * span[g]):
+                p[i] += d if lb[i] <= p[i] + d <= ub[i] else -d
+        starts.append(np.clip(p, lb, ub))
+    return starts
+
+
+def _use_exact_jacobian(pvec, model_wrapper: ModelWrapper, param_handler, tol: float = 1e-3) -> bool:
+    """Decide once per fit whether the exact Jacobian is used.  Its derivative along one
+    direction (every parameter moved, inside the bounds) is compared with a central
+    difference of the model itself, so a field that does not reach the graph, or a model
+    that is not smooth, falls back to finite differences instead of giving a wrong fit."""
+    if model_wrapper.exact_jacobian is None:
+        model_wrapper.exact_jacobian = False
+        lb, ub = param_handler.get_bounds()
+        p = np.asarray(pvec, dtype=float)
+        span = np.where(np.isfinite(ub - lb), ub - lb, np.maximum(np.abs(p), 1.0))
+        h = 1e-5 * span * (1.0 + 0.37 * np.cos(np.arange(p.size)))
+        p = np.clip(p, np.where(np.isfinite(lb), lb + h, -np.inf), np.where(np.isfinite(ub), ub - h, np.inf))
+        model_wrapper.exact_jacobian = None
+        res = _exact_model_jacobian(p, model_wrapper, param_handler)
+        ok = False
+        if res is not None:
+            try:
+                fd = 0.5 * (model_wrapper(p + h, param_handler) - model_wrapper(p - h, param_handler))
+                cols = res[1] * h
+                err = np.linalg.norm(cols.sum(axis=1) - fd)
+                # relative to the smallest column too: a missing column must not hide behind large ones
+                size = np.linalg.norm(cols, axis=0)
+                ok = bool((size > 0).all() and err <= tol * np.linalg.norm(fd) and err <= 0.1 * size.min())
+            except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                ok = False
+        model_wrapper.exact_jacobian = ok
+    return bool(model_wrapper.exact_jacobian)
+
+
+def _exact_residual_jacobian(pvec, data, model_wrapper, param_handler, options):
+    """``(residuals, J)`` of the scaled, baseline-corrected, target-transformed residuals,
+    or None.  The model's part is exact; scale and baseline are cheap vector operations and
+    are differentiated by central differences along each model column."""
+    res = _exact_model_jacobian(pvec, model_wrapper, param_handler)
+    if res is None:
+        return None
+    y, Jm = res
+    J = np.zeros_like(Jm)
+    ny = np.linalg.norm(y)
+    for i in range(Jm.shape[1]):
+        nc = np.linalg.norm(Jm[:, i])
+        if nc > 0:
+            h = 1e-6 * (ny if ny > 0 else 1.0) / nc
+            J[:, i] = (_residuals_of_model(y + h * Jm[:, i], data, options)[0]
+                       - _residuals_of_model(y - h * Jm[:, i], data, options)[0]) / (2 * h)
+    return _residuals_of_model(y, data, options)[0], J
 
 
 def _baseline_design(n: int, baseline_order: int) -> np.ndarray:
@@ -1276,9 +1448,11 @@ def compute_residuals(
     info : dict
         Additional info (sim, scale, baseline, fit, etc.)
     """
-    # 1. Evaluate model
-    sim = model_wrapper(pvec_active, param_handler)
-    
+    return _residuals_of_model(model_wrapper(pvec_active, param_handler), data, options)
+
+
+def _residuals_of_model(sim: np.ndarray, data: np.ndarray, options: FitOptions):
+    """:func:`compute_residuals` for a given model output ``sim``."""
     # 2. Apply autoscaling
     negative_scale = False
     if options.autoscale == 'lsq':
@@ -2641,6 +2815,60 @@ def _optimize_levmar(
                           nit=it, success=True, message=message)
 
 
+def _optimize_lm(objective_fn, p0, bounds, options: FitOptions, resid_fn, data, model_wrapper,
+                 param_handler) -> OptimizeResult:
+    """Bounded Levenberg-Marquardt (:func:`torchspin._lm.bounded_lm`) with the exact Jacobian
+    where the model has one, finite differences otherwise."""
+    from dataclasses import replace
+
+    from torchspin._lm import bounded_lm
+    tracker = _tracker_of(objective_fn)
+    lb, ub = bounds
+
+    def residual(x):
+        try:
+            r = _finite_residuals(x, resid_fn)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
+            tracker.record(x, _FailedEval(_FAILED_RMSD, f"{type(e).__name__}: {e}"))
+            return np.full(len(data), 1e10)
+        tracker.record(x, _rms(r))
+        return r
+
+    starts = _symmetry_broken_starts(p0, model_wrapper, param_handler)
+    exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
+    if not exact:
+        starts = [p0]
+
+    def jac(x):
+        res = _exact_residual_jacobian(x, data, model_wrapper, param_handler, options) if exact else None
+        if res is None:
+            return _jacobian_finite_diff(residual, x, lb=lb, ub=ub)
+        # counted, but not a candidate for the best point: at an accidental symmetry
+        # (gx == gy, both varied) the graph uses a lower-symmetry powder grid
+        tracker.n_evaluations += 1
+        tracker.maybe_emit()
+        tracker.check()
+        return res[1]
+
+    def run(x, opts):
+        fit = bounded_lm(residual, x, jac, bounds, max_nfev=int(opts.max_iter), ftol=opts.tol_fun, xtol=opts.tol_x)
+        return OptimizeResult(x=fit.x, fun=_rms(fit.fun), success=bool(fit.success), message=fit.message,
+                              nfev=int(fit.nfev), nit=int(fit.njev), jac=fit.jac)
+    if len(starts) == 1:
+        best = run(starts[0], options)
+    else:
+        # a few steps from every start; the best one is finished, and another one only if
+        # its few steps already got below that result
+        few = replace(options, max_iter=min(6, options.max_iter))
+        pilots = sorted((run(p, few) for p in starts), key=lambda r: r.fun)
+        best = run(pilots[0].x, options)
+        for pilot in pilots[1:]:
+            if pilot.fun < best.fun:
+                best = min(best, run(pilot.x, options), key=lambda r: r.fun)
+    _warn_dead_jacobian_columns(best.jac, 'lm')
+    return best
+
+
 def _optimize_trf(
     objective_fn: Callable,
     p0: np.ndarray,
@@ -2759,8 +2987,10 @@ def _estimate_uncertainties(
     # The probes stay inside the bounds: a parameter on a bound gets a one-sided
     # difference into the interior instead of a probe the model may reject.
     lb, ub = param_handler.get_bounds()
-    J_all = _jacobian_finite_diff(residuals_fn, pfit, n_workers=options.n_workers, workers=options.workers,
-                                  lb=lb, ub=ub)
+    exact = _exact_residual_jacobian(pfit, data, model_wrapper, param_handler, options) \
+        if model_wrapper.exact_jacobian else None
+    J_all = exact[1] if exact is not None else _jacobian_finite_diff(
+        residuals_fn, pfit, n_workers=options.n_workers, workers=options.workers, lb=lb, ub=ub)
     # A parameter the residuals do not depend on would get sigma = 0 from pinv,
     # which reads as perfectly determined. Report it as undetermined (nan)
     # instead and leave it out of the covariance of the others.
@@ -2960,9 +3190,9 @@ def _compute_fit_diagnostics(
     }
 
 
-_METHODS = ('simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
+_METHODS = ('auto', 'lm', 'simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
 # methods that work with infinite bounds (the others normalize to [lb, ub] or sample in it)
-_UNBOUNDED_OK = ('lbfgsb', 'powell', 'trf')
+_UNBOUNDED_OK = ('lm', 'lbfgsb', 'powell', 'trf')
 
 
 def _validate_fit_options(options: 'FitOptions') -> None:
@@ -3199,6 +3429,17 @@ def esfit(
     pvec_0 = param_handler.to_vector(p0)
     lb_vec, ub_vec = param_handler.get_bounds()
     pnames = param_handler.get_names()
+
+    # 3. Wrap model function
+    model_wrapper = ModelWrapper(model_fn, p0, len(data))
+    if options.method == 'auto':
+        from dataclasses import replace
+        starts = _symmetry_broken_starts(pvec_0, model_wrapper, param_handler)
+        exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
+        options = replace(options, method='lm' if exact else 'simplex')
+        if options.verbosity > 0:
+            print(f"  Algorithm (auto): {options.method}")
+
     if options.method not in _UNBOUNDED_OK and not (np.all(np.isfinite(lb_vec)) and np.all(np.isfinite(ub_vec))):
         # B111: these methods returned NaN parameters, raised mid-run, or (grid)
         # returned p0 with success=True
@@ -3208,9 +3449,6 @@ def esfit(
     
     if options.verbosity > 0:
         print(f"  Parameters: {param_handler.n_active} variable, {param_handler.n_params - param_handler.n_active} fixed")
-    
-    # 3. Wrap model function
-    model_wrapper = ModelWrapper(model_fn, p0, len(data))
     
     # 4. Define objective function (a partial of a worker-safe options copy, so it
     #    pickles for the process pool; progress/stop callables stay in this process)
@@ -3259,8 +3497,13 @@ def esfit(
                 resid_fn = functools.partial(_bounded_residuals, lb=lb_vec, ub=ub_vec, data=data,
                                              model_wrapper=model_wrapper, param_handler=param_handler,
                                              options=worker_options)
-                local_solver = _optimize_trf if options.method == 'trf' else _optimize_levmar
-                opt_result = local_solver(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
+                if options.method == 'lm':
+                    opt_result = _optimize_lm(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn,
+                                              data=data, model_wrapper=model_wrapper, param_handler=param_handler)
+                elif options.method == 'trf':
+                    opt_result = _optimize_trf(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
+                else:
+                    opt_result = _optimize_levmar(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
         except KeyboardInterrupt:
             opt_result = tracker.synthesize_result('KeyboardInterrupt')
         except _StopFit as e:

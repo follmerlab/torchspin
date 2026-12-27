@@ -2,7 +2,8 @@
 
 The reference below is the 0.9.38 edge-bin arithmetic, frozen here.  The new kernel must
 agree to roundoff in values and in gradients for every input family the projections feed
-it, including the boundary cases whose derivatives come from zero-length overlaps."""
+it, including zero-length overlaps.  Exception: with an end exactly on an axis point the 0.9.38
+gradient was wrong (B140), so that family is checked against one-sided differences."""
 import pytest
 import torch
 
@@ -88,7 +89,29 @@ def test_values_match_reference(family, seed):
     assert float((new - ref).abs().max()) <= 1e-13 * scale
 
 
-@pytest.mark.parametrize('family', FAMILIES)
+def test_gradients_with_ends_on_axis_points_are_one_sided_derivatives():
+    g = torch.Generator().manual_seed(7)
+    n, m, h = 30, 25, 1e-6
+    base = _family('integer_ends', n, m, g)
+    wts = torch.rand(n, dtype=_F64, generator=g)
+    ins = [x.clone().requires_grad_(True) for x in base]
+    grads = torch.autograd.grad((hat_segments_t(n, *ins) * wts).sum(), ins)
+
+    def value(xs):                                   # the reference values are right, its gradients are not
+        return float((_reference(n, *xs) * wts).sum())
+    f0 = value(base)
+    for k in range(4):
+        for i in range(m):
+            sided = []
+            for s in (1, -1):
+                xs = [x.clone() for x in base]
+                xs[k][i] += s * h
+                if xs[1][i] >= xs[0][i]:
+                    sided.append(s * (value(xs) - f0) / h)
+            assert min(sided) - 1e-5 <= float(grads[k][i]) <= max(sided) + 1e-5
+
+
+@pytest.mark.parametrize('family', [f for f in FAMILIES if f != 'integer_ends'])
 def test_gradients_match_reference(family):
     g = torch.Generator().manual_seed(7)
     n, m = 30, 25
