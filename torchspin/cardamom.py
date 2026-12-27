@@ -56,12 +56,12 @@ class CardamomPar:
     Model: str = 'diffusion'     # 'diffusion', 'jump', 'MD-direct'
     dtSpin: float = 1e-10        # spin propagation time step (s)
     nSteps: int = 2000           # number of spin propagation steps
-    dtSpatial: float | None = None  # spatial dynamics time step (s)
+    dtSpatial: float | None = None  # trajectory time step (s), dtSpin / integer; default dtSpin (MD-direct: MDInput.dt)
     nTraj: int = 100             # number of trajectories
     nOrients: int = 100          # number of powder-average orientations
     Orients: np.ndarray | None = None  # (nOrients, 2) custom (phi, theta) grid
     OriStart: np.ndarray | None = None  # starting orientations for trajectories
-    BlockLength: int = 1         # block averaging length for MD tensors
+    BlockLength: int = 1         # ISTOs only: spin steps averaged into one step of BlockLength*dtSpin
     seed: int | None = None      # RNG seed for the stochastic trajectories (None = fresh ensemble each call)
 
 
@@ -80,7 +80,7 @@ class MDInput:
     """Molecular dynamics trajectory input."""
     FrameTraj: np.ndarray = None         # (3, 3, nSteps, nTraj) rotation matrices
     FrameTrajwrtProt: np.ndarray = None  # protein-frame rotations
-    dt: float = None                     # MD time step (s)
+    dt: float = None                     # MD time step (s), required
     removeGlobal: bool = True
     DiffGlobal: float | None = None
     tauR: float | None = None            # rotational correlation time (s)

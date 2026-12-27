@@ -7,7 +7,9 @@ hyperfine coupling the derivative peak at the perpendicular turning point is
 still moving by 4 % between ``[91, 4]`` and ``[361, 4]`` — in EasySpin equally.
 Nothing in a single spectrum reveals that.
 
-There is no reliable shortcut.  A heuristic on the field step between knots
+``pepper`` warns when the resonance positions are clearly too curved for the knots
+(it leaves out every second knot and interpolates it), but silence is not proof of
+convergence.  A heuristic on the field step between knots
 looks appealing and is wrong: the SOPHE projection integrates analytically over
 each grid segment, so a large step per knot is normal and harmless, and such a
 heuristic flags dozens of simulations that agree with EasySpin to cosine 0.9999.

@@ -178,7 +178,9 @@ Cu + 4×N spectrum agrees with EasySpin to cosine 0.9998 at `[91,4]` but only
 automatic warning, because there is no reliable shortcut: a heuristic on the
 field step between knots flags dozens of simulations that agree with EasySpin to
 cosine 0.9999, since the SOPHE projection integrates analytically over each grid
-segment.  Use `torchspin.grid_convergence(sys, exp, opt)`, which simulates again
+segment.  `pepper` warns when every second knot, interpolated, misses the computed
+positions by more than about 0.3 line widths; it cannot catch every case.
+Use `torchspin.grid_convergence(sys, exp, opt)`, which simulates again
 on a finer grid and reports what changed — the only trustworthy test, and the
 one used to produce the table above.  The two `cupc_grid19_4N_*` cases are kept in the validation suite as
 the record of this.
@@ -2162,3 +2164,14 @@ of findings and synthesis notes) carried out during the port.  The raw audit
 notes are not distributed; everything they established that bears on using
 torchspin is stated here, and the evidence is the test suite plus the stored
 EasySpin references in `tests/data/`.
+
+## cardamom: nuclei and time steps
+
+- One nucleus at most (as EasySpin). `Method='fast'` supports I = 1/2 and I = 1; for other spins
+  use `Method='ISTOs'`. EasySpin's fast method has a propagator for I = 1 only.
+- `dtSpin` must be a multiple of `dtSpatial` (or of `MDInput.dt`). EasySpin requires `Par.dtSpatial` for the
+  stochastic models; torchspin uses `dtSpin` when it is not given.
+- `CardamomPar.BlockLength` is an extra for `Method='ISTOs'`: it lengthens the spin step to
+  `BlockLength * dtSpin`.  EasySpin sets its own `BlockLength` to `dtSpin/dtSpatial`, which torchspin does internally.
+- An MD trajectory is used as given: `FrameTraj` needs one column per `nTraj` and enough steps. EasySpin cuts
+  one long trajectory into overlapping windows (`Opt.LagTime`); torchspin does not.

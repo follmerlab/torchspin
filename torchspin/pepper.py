@@ -983,6 +983,64 @@ def _interp_slot(vals: np.ndarray, symmetry: str, N_c: int, N_f: int,
     return _interp_grid(vals, symmetry, N_c, N_f)
 
 
+_COARSE_GRID_LIMIT = 0.28
+
+
+@functools.lru_cache(maxsize=32)
+def _nested_grid(symmetry: str, N: int):
+    """The grid that keeps every 2nd or 3rd knot of ``sphgrid(symmetry, N)``: its knot count, its
+    unit vectors, those of the full grid, the indices of its knots in the full grid and the step.
+    ``None`` when there is no such grid."""
+    step = next((k for k in (2, 3) if (N - 1) % k == 0), None)
+    if step is None or (N - 1) // step < 3:
+        return None
+    M = (N - 1) // step + 1
+    vc, vf = (torch.as_tensor(v if v.shape[0] == 3 else v.T) for v in (sphgrid(symmetry, n)[3] for n in (M, N)))
+    cosines, idx = (vc.T @ vf).max(dim=1)
+    if float(cosines.min()) < 1 - 1e-10:
+        return None
+    return M, vc, vf, idx.numpy(), step
+
+
+def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm) -> None:
+    """Warn when the resonance positions are too curved for the knots of the powder grid (B144).
+
+    Every slot is interpolated from every 2nd (or 3rd) knot and compared with the knots left out.
+    The largest miss inside the field range, over the peak-to-peak width of the line there and
+    scaled to a step of two knots (cubic interpolation: step**4), is the criterion.  It measures
+    the interpolation error itself, not the field step between knots, which says little (see
+    ``torchspin.gridcheck``).  In a survey of random Cu(II), V(IV), nitroxide, S = 3/2 and S = 5/2
+    simulations no spectrum below the limit was wrong by more than 2.7 % of its maximum.
+
+    The text does not depend on the parameters, so a fit shows it once.
+    """
+    nested = _nested_grid(symmetry, N)
+    if nested is None or not slot_B:
+        return
+    M, vc, vf, idx, step = nested
+    peak = [np.nanmax(np.abs(i)) if np.isfinite(i).any() else 0.0 for i in slot_I]
+    width0 = fwhm[0] / 1.17741 + fwhm[1] / 1.73205
+    limit = _COARSE_GRID_LIMIT * (step / 2) ** 4
+    for k, B in enumerate(slot_B):
+        if peak[k] < 0.05 * max(peak):
+            continue
+        inside = (B >= x_range[0]) & (B <= x_range[1])
+        if not inside.any():
+            continue
+        B_i = _interp_slot(B[idx], symmetry, M, N, vc, vf)
+        if B_i is None:
+            continue
+        width = width0 if slot_W is None else np.hypot(width0, np.nan_to_num(slot_W[k]) / 1.17741)
+        with np.errstate(invalid='ignore'):
+            if np.any(inside & (np.abs(B_i - B) > limit * width)):
+                warnings.warn(
+                    f"pepper: the powder grid (GridSize [{N}, ...]) is probably too coarse for this spin system and "
+                    f"linewidth, and the spectrum may be wrong by several percent or more. Increase the first number of "
+                    f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]) and check with torchspin.grid_convergence.",
+                    stacklevel=4)
+                return
+
+
 def _facets(symmetry: str, N: int, theta_sym: torch.Tensor, ordering=None):
     """(tri_idx or None, facet weights summing to 4π) for projection/summation.
 
@@ -2245,6 +2303,9 @@ def _pepper_single(
     if freq_sweep:
         lw_effective = [float(v) / 1e3 for v in lw_effective]   # Sys.lw in MHz → GHz axis
         mw_phase = -mw_phase                                      # EasySpin: mwPhase negated for frequency sweeps
+    # line width for the check of the powder grid: Sys.lw, field modulation, at least two points
+    _grid_fwhm = (max(float(lw_effective[0]) + float(getattr(exp, 'ModAmp', 0.0) or 0.0),
+                      2.0 * abs(exp.Range[1] - exp.Range[0]) / max(exp.nPoints - 1, 1)), float(lw_effective[1]))
 
     def _strain_bins(x_, pos, fwhm, amp, min_fwhm):
         """Per-line strain template: Gaussian (EasySpin strains) or, with
@@ -2580,6 +2641,8 @@ def _pepper_single(
 
         do_interp_s = (N_interp > 1) and (nfKnots != N_coarse) and (n_orient > 1)
         if do_interp_s:
+            if not zero_field:
+                _warn_coarse_grid(slot_B, slot_I, slot_W, grid_sym, N_coarse, exp.Range, _grid_fwhm)
             _, theta_fine_s, _, vecs_fine_s = sphgrid(grid_sym, nfKnots)
             vecs_sym_f_s = vecs_fine_s if vecs_fine_s.shape[0] == 3 else vecs_fine_s.T
             theta_final = theta_fine_s
@@ -2743,6 +2806,8 @@ def _pepper_single(
                     all_B_res, all_intens, all_widths, all_pairs, n_orient
                 )
                 slot_B, slot_I, slot_W = _filter_slots(slot_B, slot_I, slot_W, _post_thr)
+                if not zero_field:
+                    _warn_coarse_grid(slot_B, slot_I, slot_W, grid_sym, N_coarse, exp.Range, _grid_fwhm)
                 if use_proj:
                     # SOPHE triangle/zone projection: each facet contributes a
                     # tent/rect density → smooth spectrum without quantization noise.
