@@ -53,7 +53,8 @@ parameter.
 
 | `FitOptions(method=...)` | Kind | Use when |
 |---|---|---|
-| `'auto'` (default) | local | `'trf'` with exact derivatives for `pepper` fits of a spin system (`p0={'Sys': ..., 'Exp': ...}`), `'simplex'` otherwise |
+| `'auto'` (default) | local | `'lm'` with exact derivatives for `pepper` fits of a spin system (`p0={'Sys': ..., 'Exp': ...}`), `'simplex'` otherwise |
+| `'lm'` | local, Levenberg–Marquardt with active bounds | smooth models; exact derivatives where available, finite differences otherwise |
 | `'simplex'` | local, derivative-free (Nelder–Mead) | models that are not smooth in their parameters |
 | `'levmar'` | local, Levenberg–Marquardt | smooth models, fast convergence near the minimum |
 | `'trf'` | local, trust-region least squares (SciPy) | bounded problems, many data points |

@@ -21,7 +21,7 @@ import numpy as np
 
 from torchspin.esfit import FitOptions, FitResult, ParameterHandler, esfit, _fit_scale_baseline_lsq
 
-_METHODS = ['global', 'auto', 'simplex', 'trf', 'levmar', 'lbfgsb', 'powell', 'swarm', 'genetic', 'montecarlo', 'grid']
+_METHODS = ['global', 'auto', 'lm', 'simplex', 'trf', 'levmar', 'lbfgsb', 'powell', 'swarm', 'genetic', 'montecarlo', 'grid']
 
 
 def _require(module: str, purpose: str, extra: str = 'gui'):

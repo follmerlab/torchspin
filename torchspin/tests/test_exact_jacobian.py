@@ -74,9 +74,9 @@ def test_default_fit_uses_it_and_matches_finite_difference_fit(monkeypatch):
     y = wrap(h.p0_active + 0.3 * (h.ub_active - h.p0_active), h)
     y = y + np.random.default_rng(1).normal(0, 0.01 * np.abs(y).max(), y.size)
     fit = esfit(y, pepper, p0, vary={'Sys': vary})
-    assert fit.algorithm == 'trf' and fit.success
+    assert fit.algorithm == 'lm' and fit.success
     monkeypatch.setattr(E, '_use_exact_jacobian', lambda *a, **k: False)
-    ref = esfit(y, pepper, p0, vary={'Sys': vary}, options=FitOptions(method='trf'))
+    ref = esfit(y, pepper, p0, vary={'Sys': vary}, options=FitOptions(method='lm'))
     assert fit.rmsd <= ref.rmsd * (1 + 1e-6)
     assert fit.n_evaluations < 0.5 * ref.n_evaluations
     assert (np.abs(fit.pfit - ref.pfit) <= 0.02 * ref.pstd).all()
@@ -89,7 +89,7 @@ def test_fit_started_at_an_accidental_symmetry(g0):
     _, y = pepper(SpinSystem(S=0.5, g=[2.012, 2.007, 2.003], lw=[0.8, 0]), X, OPT)
     p0 = {'Sys': SpinSystem(S=0.5, g=g0, lw=[0.9, 0]), 'Exp': X, 'Opt': OPT}
     fit = esfit(y, pepper, p0, vary={'Sys': {'g': [[.01] * 3], 'lw': [.4, 0]}})
-    assert fit.algorithm == 'trf'
+    assert fit.algorithm == 'lm'
     np.testing.assert_allclose(np.sort(fit.pfit[:3]), [2.003, 2.007, 2.012], atol=1e-5)
 
 
@@ -147,3 +147,21 @@ def test_second_derivatives_still_available():
     jacobian(f, p)                                       # must not switch second derivatives off afterwards
     g, = torch.autograd.grad((f(q) * w).sum(), q, create_graph=True)
     assert torch.isfinite(torch.autograd.grad(g.sum(), q)[0]).all()
+
+
+def test_bounded_lm_on_active_bounds_and_plain_models():
+    from scipy.optimize import least_squares
+
+    from torchspin._lm import bounded_lm
+    t = np.linspace(0, 3, 60)
+    y = 2.0 * np.exp(-1.3 * t) + 0.4
+    f = lambda p: p[0] * np.exp(-p[1] * t) + p[2] - y
+    J = lambda p: np.column_stack([np.exp(-p[1] * t), -p[0] * t * np.exp(-p[1] * t), np.ones_like(t)])
+    for lb, ub in (([0, 0, 0], [5, 5, 5]), ([0, 0, 0], [1.7, 5, 5]), ([0, 0, .5], [1.7, 5, 5])):
+        fit = bounded_lm(f, [1., 1., 1.], J, (lb, ub))
+        ref = least_squares(f, np.clip([1., 1., 1.], lb, ub), J, bounds=(lb, ub), ftol=1e-15, xtol=1e-15, gtol=1e-15)
+        assert fit.success and fit.nfev < 25
+        assert fit.cost <= ref.cost * (1 + 1e-6) + 1e-16
+        assert (fit.x >= lb).all() and (fit.x <= ub).all()
+    fit = esfit(y, lambda p: np.exp(-p[0] * t), p0=[1.0], vary=[1.0], options=FitOptions(method='lm', baseline=0))
+    assert fit.success and abs(fit.pfit[0] - 1.3) < 1e-5

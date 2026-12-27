@@ -35,7 +35,7 @@ class FitOptions:
         Optimization algorithm. Any other value makes :func:`esfit` raise
         ``ValueError``.
 
-        - ``'auto'``: ``'trf'`` with the exact Jacobian when the model is
+        - ``'auto'``: ``'lm'`` with the exact Jacobian when the model is
           :func:`~torchspin.pepper` with a spin system as parameters
           (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of ``Sys``) and its
           derivatives pass a check against the model at ``p0``; ``'simplex'``
@@ -47,9 +47,12 @@ class FitOptions:
           ``esfit_levmar``).
         - ``'trf'``: bounded trust-region reflective least squares on the
           residual vector (local; SciPy ``least_squares(method='trf')``, see
-          the ``trf_*`` fields). Uses the exact Jacobian from the autograd
-          graph under the conditions given for ``'auto'``, finite differences
-          otherwise.
+          the ``trf_*`` fields).
+        - ``'lm'``: Levenberg-Marquardt with parameters held on their bounds
+          (local). Uses the exact Jacobian from the autograd graph under the
+          conditions given for ``'auto'``, finite differences otherwise. A
+          start that is stationary by symmetry (equal g values, a zero width)
+          is displaced by a few percent of the range first.
         - ``'lbfgsb'``: L-BFGS-B on the RMSD (local; finite-difference
           gradient).
         - ``'powell'``: Powell's method (local, derivative-free).
@@ -2812,13 +2815,66 @@ def _optimize_levmar(
                           nit=it, success=True, message=message)
 
 
+def _optimize_lm(objective_fn, p0, bounds, options: FitOptions, resid_fn, data, model_wrapper,
+                 param_handler) -> OptimizeResult:
+    """Bounded Levenberg-Marquardt (:func:`torchspin._lm.bounded_lm`) with the exact Jacobian
+    where the model has one, finite differences otherwise."""
+    from dataclasses import replace
+
+    from torchspin._lm import bounded_lm
+    tracker = _tracker_of(objective_fn)
+    lb, ub = bounds
+
+    def residual(x):
+        try:
+            r = _finite_residuals(x, resid_fn)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
+            tracker.record(x, _FailedEval(_FAILED_RMSD, f"{type(e).__name__}: {e}"))
+            return np.full(len(data), 1e10)
+        tracker.record(x, _rms(r))
+        return r
+
+    starts = _symmetry_broken_starts(p0, model_wrapper, param_handler)
+    exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
+    if not exact:
+        starts = [p0]
+
+    def jac(x):
+        res = _exact_residual_jacobian(x, data, model_wrapper, param_handler, options) if exact else None
+        if res is None:
+            return _jacobian_finite_diff(residual, x, lb=lb, ub=ub)
+        # counted, but not a candidate for the best point: at an accidental symmetry
+        # (gx == gy, both varied) the graph uses a lower-symmetry powder grid
+        tracker.n_evaluations += 1
+        tracker.maybe_emit()
+        tracker.check()
+        return res[1]
+
+    def run(x, opts):
+        fit = bounded_lm(residual, x, jac, bounds, max_nfev=int(opts.max_iter), ftol=opts.tol_fun, xtol=opts.tol_x)
+        return OptimizeResult(x=fit.x, fun=_rms(fit.fun), success=bool(fit.success), message=fit.message,
+                              nfev=int(fit.nfev), nit=int(fit.njev), jac=fit.jac)
+    if len(starts) == 1:
+        best = run(starts[0], options)
+    else:
+        # a few steps from every start; the best one is finished, and another one only if
+        # its few steps already got below that result
+        few = replace(options, max_iter=min(6, options.max_iter))
+        pilots = sorted((run(p, few) for p in starts), key=lambda r: r.fun)
+        best = run(pilots[0].x, options)
+        for pilot in pilots[1:]:
+            if pilot.fun < best.fun:
+                best = min(best, run(pilot.x, options), key=lambda r: r.fun)
+    _warn_dead_jacobian_columns(best.jac, 'lm')
+    return best
+
+
 def _optimize_trf(
     objective_fn: Callable,
     p0: np.ndarray,
     bounds: tuple[np.ndarray, np.ndarray],
     options: FitOptions,
     resid_fn: Optional[Callable] = None,
-    jac_fn: Optional[Callable] = None,
 ) -> OptimizeResult:
     """Bounded trust-region reflective least squares (SciPy ``least_squares``).
 
@@ -2831,8 +2887,7 @@ def _optimize_trf(
     so far).  ``options.max_iter`` is SciPy's ``max_nfev`` (step evaluations;
     Jacobian probes are not counted against it).  SciPy's success flag is kept,
     so an exhausted budget reports ``success=False``.  ``objective_fn`` only
-    supplies the tracker.  ``jac_fn(p)`` returns ``(residuals, Jacobian)`` or None; where it
-    is given and succeeds it replaces the finite-difference probes (one evaluation each).
+    supplies the tracker.
     """
     if resid_fn is None:
         raise ValueError("_optimize_trf needs resid_fn (residual vector).")
@@ -2850,18 +2905,6 @@ def _optimize_trf(
         else:
             warnings.warn("esfit: parallel trf Jacobians need SciPy >= 1.16; evaluating them sequentially")
     x0 = np.clip(np.asarray(p0, dtype=float), lb, ub)
-    if jac_fn is not None:
-        def jac(x):
-            res = jac_fn(x)
-            if res is not None:
-                # counted, but not a candidate for the best point: at an accidental symmetry
-                # (gx == gy, both varied) the graph uses a lower-symmetry powder grid
-                tracker.n_evaluations += 1
-                tracker.maybe_emit()
-                tracker.check()
-                return res[1]
-            return _jacobian_finite_diff(residual, x, n_workers=1, lb=lb, ub=ub)
-        kw = {'jac': jac}
     fit = least_squares(residual, x0, bounds=(lb, ub), method='trf',
                         x_scale=options.trf_x_scale, diff_step=options.trf_diff_step,
                         max_nfev=int(options.max_iter), ftol=options.tol_fun, xtol=options.tol_x,
@@ -3147,9 +3190,9 @@ def _compute_fit_diagnostics(
     }
 
 
-_METHODS = ('auto', 'simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
+_METHODS = ('auto', 'lm', 'simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
 # methods that work with infinite bounds (the others normalize to [lb, ub] or sample in it)
-_UNBOUNDED_OK = ('lbfgsb', 'powell', 'trf')
+_UNBOUNDED_OK = ('lm', 'lbfgsb', 'powell', 'trf')
 
 
 def _validate_fit_options(options: 'FitOptions') -> None:
@@ -3393,7 +3436,7 @@ def esfit(
         from dataclasses import replace
         starts = _symmetry_broken_starts(pvec_0, model_wrapper, param_handler)
         exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
-        options = replace(options, method='trf' if exact else 'simplex')
+        options = replace(options, method='lm' if exact else 'simplex')
         if options.verbosity > 0:
             print(f"  Algorithm (auto): {options.method}")
 
@@ -3454,28 +3497,11 @@ def esfit(
                 resid_fn = functools.partial(_bounded_residuals, lb=lb_vec, ub=ub_vec, data=data,
                                              model_wrapper=model_wrapper, param_handler=param_handler,
                                              options=worker_options)
-                if options.method == 'trf':
-                    jac_fn = None
-                    starts = _symmetry_broken_starts(pvec_0, model_wrapper, param_handler)
-                    if not _use_exact_jacobian(starts[0], model_wrapper, param_handler):
-                        starts = [pvec_0]
-                    else:
-                        jac_fn = functools.partial(_exact_residual_jacobian, data=data, model_wrapper=model_wrapper,
-                                                   param_handler=param_handler, options=worker_options)
-                    trf = functools.partial(_optimize_trf, tracked, bounds=(lb_vec, ub_vec), resid_fn=resid_fn,
-                                            jac_fn=jac_fn)
-                    if len(starts) == 1:
-                        opt_result = trf(starts[0], options=options)
-                    else:
-                        # a few steps from every start; the best one is finished, and another
-                        # one only if its few steps already got below that result
-                        few = _replace(options, max_iter=min(6, options.max_iter))
-                        pilots = sorted((trf(p, options=few) for p in starts), key=lambda r: r.fun)
-                        opt_result = trf(pilots[0].x, options=options)
-                        for pilot in pilots[1:]:
-                            if pilot.fun < opt_result.fun:
-                                run = trf(pilot.x, options=options)
-                                opt_result = min(opt_result, run, key=lambda r: r.fun)
+                if options.method == 'lm':
+                    opt_result = _optimize_lm(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn,
+                                              data=data, model_wrapper=model_wrapper, param_handler=param_handler)
+                elif options.method == 'trf':
+                    opt_result = _optimize_trf(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
                 else:
                     opt_result = _optimize_levmar(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
         except KeyboardInterrupt:

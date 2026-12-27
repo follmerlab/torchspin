@@ -23,7 +23,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **`esfit` fits of a spin system use exact derivatives by default.** `FitOptions.method` is now
   `'auto'`: for `pepper` with `p0 = {'Sys': ..., 'Exp': ...}` and varied fields of `Sys` it selects
-  `'trf'` with the exact Jacobian of the spectrum (about 2-5 simulations for all parameters
+  the new `'lm'` (Levenberg-Marquardt with bounds) with the exact Jacobian of the spectrum (about 2-5 simulations for all parameters
   together), for every other model `'simplex'` as before. The Jacobian is compared with the model at
   `p0` first, and finite differences or the simplex are used where it does not apply. Uncertainties
   use it too. `method='simplex'` restores the previous default.
