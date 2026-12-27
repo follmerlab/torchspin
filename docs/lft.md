@@ -123,6 +123,8 @@ fit.fit(["bands"]).null_directions    # what bands alone cannot determine (here:
 
 - Bands are numbered as DDNFIT does: 1-based over all states in ascending order, relative to
   state 1. A degenerate level is fitted through its mean.
+- `Spectrum(..., system=lambda p: dict(Nucs='63Cu', A=..., lw=...))` makes hyperfine couplings and widths fit parameters;
+  `spin='ground'` simulates the ground multiplet with its g and D (S ≥ 1) instead of the lowest doublet.
 - Jacobians are exact: forward-mode AD for bands, g, χ and M. For `Spectrum`, which goes through
   `pepper_autograd` (no forward mode yet), the exact chain rule d(spectrum)/dg · dg/dx is used, with
   a double-backward product through pepper for the six g components. The spectrum amplitude is

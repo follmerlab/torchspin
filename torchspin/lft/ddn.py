@@ -26,8 +26,10 @@ projector onto the doublet, which is exact at the Kramers degeneracy.
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
+import numpy as np
 import torch
 
 from torchspin.constants import BMAGN, BOLTZMANN, CLIGHT, GFREE, PLANCK
@@ -37,7 +39,7 @@ from ._linalg import eigvalsh_gauge, ground_manifold, sqrtm_psd
 from ._operators import DnOperators, dn_operators
 
 __all__ = ["Constants", "TORCHSPIN_CONSTANTS", "DnSystem", "GTensor", "g_tensor", "hamiltonian", "levels",
-           "zeeman_operators"]
+           "SpinHamiltonian", "spin_hamiltonian", "zeeman_operators"]
 
 _F64, _C128 = torch.float64, torch.complex128
 
@@ -325,6 +327,138 @@ def g_tensor(n, *, k=(1.0, 1.0, 1.0), units: str = "MHz", constants: Constants =
         raise TypeError(f"unexpected keywords: {sorted(kw)}")
     ggT, principal, g, gap = _g_from(H, zeeman_operators(ops, k, constants))
     return GTensor(ggT, principal, g, gap / f)
+
+
+class SpinHamiltonian(NamedTuple):
+    """Spin Hamiltonian ``mu_B B.g.S + S.D.S`` of the ground multiplet (returned by :func:`spin_hamiltonian`).
+
+    Attributes
+    ----------
+    S : float
+        Spin of the ground term.
+    g : torch.Tensor, shape (3, 3)
+        g matrix in the molecular frame (rows: field, columns: spin); not symmetric in general.
+    D : torch.Tensor, shape (3, 3)
+        Traceless symmetric zero-field splitting tensor in the ``units`` of the call.
+    gap : torch.Tensor
+        Energy from the multiplet to the next state (``units``).
+    purity : float
+        Smallest weight of the ground term in the 2S+1 lowest states (1: a pure spin multiplet).
+        Well below 1, a spin Hamiltonian of this size describes the ion poorly.
+    residual : float
+        Size of the zero-field terms that ``S.D.S`` leaves out (``units``; fourth order, S >= 2 only): no
+        level is off by more because of them, at any field.
+    """
+
+    S: float
+    g: torch.Tensor
+    D: torch.Tensor
+    gap: torch.Tensor
+    purity: float
+    residual: float
+
+
+def spin_hamiltonian(n, *, k=(1.0, 1.0, 1.0), units: str = "MHz", constants: Constants = TORCHSPIN_CONSTANTS,
+                     device="cpu", **kw) -> SpinHamiltonian:
+    """g and D of the ground spin multiplet of d^n, all orders in the spin-orbit coupling.
+
+    The 2S+1 lowest states with spin-orbit coupling are mapped onto the spin functions of the ground
+    term without it (des Cloizeaux effective Hamiltonian, as in ORCA and other multireference
+    programs), and the Hamiltonian and the magnetic moment ``k L + g_e S`` are expressed by
+    ``S.D.S`` and ``B.g.S``.  Differentiable with respect to every parameter.
+
+    Parameters
+    ----------
+    n, k, units, constants, device
+        As in :func:`g_tensor`.
+    **kw
+        Hamiltonian keywords of :func:`hamiltonian` except ``field``; unbatched.
+
+    Returns
+    -------
+    SpinHamiltonian
+
+    Raises
+    ------
+    ValueError
+        If ``field`` is given, the parameters are batched, the ground term is orbitally degenerate,
+        or the lowest states are not its spin components (then use the full model: ``lft.ddnpow``).
+
+    See Also
+    --------
+    g_tensor : the g tensor of the lowest Kramers doublet as an effective spin 1/2.
+
+    Examples
+    --------
+    Ni(II), tetragonal, energies in cm^-1:
+
+    >>> from torchspin import lft
+    >>> V = lft.crystal_field(850.0, 200.0, 30.0)       # Dq, Ds, Dt
+    >>> sh = lft.ddn.spin_hamiltonian(8, B=900.0, C=3600.0, zeta=550.0, V=V, units='cm^-1')
+    >>> sh.S, sh.purity > 0.95
+    (1.0, True)
+    """
+    if kw.get("field") is not None:
+        raise ValueError("spin_hamiltonian describes zero field and the terms linear in it; do not pass field")
+    ops = _ops(n, device)
+    f = _u.energy_factor(units, "cm^-1")
+    zeta = kw.pop("zeta", 0.0)
+    H0 = _hamiltonian_cm(ops, f, kw.pop("B", 0.0), kw.pop("C", 0.0), kw.pop("A", 0.0), 0.0, kw.pop("V", None), k,
+                         kw.pop("alpha", 0.0), kw.pop("slater", None), None, constants)
+    if kw:
+        raise TypeError(f"unexpected keywords: {sorted(kw)}")
+    H = H0 + f * _scal(zeta, ops.device) * ops.so.to(_C128)
+    if H.ndim != 2:
+        raise ValueError("spin_hamiltonian takes one parameter set; pass unbatched parameters")
+    with torch.no_grad():
+        E0, U0 = torch.linalg.eigh(H0)
+        m = int((E0 - E0[0] < 1e-6 * max(1.0, float(E0[-1] - E0[0]))).sum())
+        W = U0[:, :m]
+        S = (math.sqrt(1.0 + 4.0 * float((W.conj().T @ ops.S2.to(_C128) @ W).diagonal().real.mean())) - 1.0) / 2.0
+        S = round(2.0 * S) / 2.0
+        if m != round(2 * S + 1):
+            raise ValueError("the ground term is orbitally degenerate: its lowest states are not one spin multiplet")
+        if m == 1:
+            raise ValueError("the ground term is a singlet: it has no g or D")
+        if m == ops.size:
+            raise ValueError("the ground term is the only term of this configuration")
+        # |S, M>, M = S..-S, with the phases of the standard spin matrices
+        ms, R = torch.linalg.eigh(W.conj().T @ ops.S[2] @ W)
+        ref = [W @ R[:, -1]]
+        lower = ops.S[0] - 1j * ops.S[1]
+        for M in np.arange(S, -S, -1.0):
+            ref.append(lower @ ref[-1] / math.sqrt(S * (S + 1) - M * (M - 1)))
+        ref = torch.stack(ref, 1)
+    # the projection commutes with the total spin, so it keeps the |S, M> pattern; only the norm changes
+    model = ground_manifold(H0, m).projector @ ref
+    model = model / torch.sqrt((model.conj() * model).sum().real / m)
+    man = ground_manifold(H, m)
+    X = man.projector @ model
+    K = X.conj().T @ X
+    purity = float(torch.linalg.eigvalsh(K.detach())[0])
+    if purity < 0.05:
+        raise ValueError(f"the {m} lowest states are not the spin components of the ground term (weight {purity:.2g})")
+    X = X @ sqrtm_psd(torch.linalg.inv(K))
+    M = np.arange(S, -S - 1, -1.0)
+    up = np.diag(np.sqrt(S * (S + 1) - M[1:] * (M[1:] + 1)), 1)
+    s = torch.as_tensor(np.array([(up + up.T) / 2, (up - up.T) / 2j, np.diag(M)]), dtype=_C128, device=ops.device)
+    mu = X.conj().T @ zeeman_operators(ops, k, constants) @ X
+    g = torch.einsum("aij,bji->ab", mu, s).real / (S * (S + 1) * (2 * S + 1) / 3)
+    eff = X.conj().T @ H @ X
+    eff = 0.5 * (eff + eff.conj().T)
+    eff = eff - torch.eye(m, dtype=_C128, device=ops.device) * eff.diagonal().mean()
+    D, residual = torch.zeros(3, 3, dtype=torch.float64, device=ops.device), 0.0
+    if S >= 1:
+        # Q_ab = (S_a S_b + S_b S_a)/2 - S(S+1)/3 delta_ab;  tr(Q_ab S.D.S) = norm * D_ab for traceless D
+        q = torch.einsum("aij,bjk->abik", s, s)
+        q = 0.5 * (q + q.transpose(0, 1))
+        norm = S * (S + 1) * (2 * S - 1) * (2 * S + 1) * (2 * S + 3) / 30
+        D = torch.einsum("abij,ji->ab", q, eff).real / norm
+        D = D - torch.eye(3, dtype=D.dtype, device=D.device) * D.diagonal().mean()
+        with torch.no_grad():
+            fit = torch.einsum("ab,abij->ij", D.to(_C128), q)
+            residual = float(torch.linalg.eigvalsh(eff - fit).abs().max())
+    return SpinHamiltonian(S, g, D / f, man.gap / f, purity, residual / f)
 
 
 class DnSystem:

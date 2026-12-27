@@ -62,6 +62,33 @@ torch.Size([1024])
 `min_gap` raises an error if the ground doublet is too close to the next
 state for an effective spin 1/2.
 
+For S ≥ 1, `spin="ground"` gives the true spin with its g and D instead
+(here Ni(II), D in MHz in `sys.D`):
+
+```pycon
+>>> ni = dict(B=900.0, C=3600.0, zeta=550.0, V=lft.crystal_field(850.0, 200.0, 30.0))
+>>> sys, sh = lft.dn2sys(8, ni, units="cm^-1", spin="ground", lw=[0.0, 5.0])
+>>> sh.S, sh.purity > 0.95
+(1.0, True)
+```
+
+`sh.purity` well below 1 means that other terms mix in strongly; then compute
+spectra from the full model with `lft.ddnpow`.
+
+### Start from an ORCA calculation
+
+A CASSCF or CASSCF/NEVPT2 calculation with `actorbs dorbs` prints ligand-field
+parameters (AILFT).  `lft.read_ailft` reads them:
+
+```python
+lf = lft.read_ailft("complex.out")          # NEVPT2 values if present
+sys, sh = lft.dn2sys(lf.n, lf.params, units="cm^-1", spin="ground")
+```
+
+The axes are those of the ORCA geometry.  Such parameters are good starting
+values for a fit rather than final ones: B, C and the ligand field usually come
+out somewhat too ionic.
+
 ## Magnetometry and fits
 
 ```pycon

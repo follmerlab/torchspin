@@ -198,3 +198,64 @@ def test_spectrum_fit_recovers_ligand_field():
     fit.parameters[0] = FitParameter("es", 6000.0, 4000.0, 8000.0, fixed=True)
     out = fit.fit()
     np.testing.assert_allclose(out.result.values[1:], truth[1:], rtol=1e-5)
+
+
+# ------------------------------------------------------------------------------ spectra in which more than g varies
+def _cu_hyperfine(p):
+    zero = 0.0 * p["Apar"]
+    return dict(Nucs="63Cu", A=torch.stack([60.0 + zero, 60.0 + zero, p["Apar"]]), lw=torch.stack([p["width"], zero]))
+
+
+def _cu_hyperfine_fit(values, spectrum, scale="auto"):
+    params = [FitParameter("es", 6000.0, fixed=True), FitParameter("ep", values[0], 200.0, 2000.0),
+              FitParameter("tilt", 0.15, fixed=True), FitParameter("Apar", values[1], 300.0, 700.0),
+              FitParameter("width", values[2], 0.5, 10.0)]
+    blk = Spectrum(Experiment(**_EXP), Options(**_OPT), spectrum, 1.0, system=_cu_hyperfine, scale=scale)
+    return JointFit(9, params, _cu_model, [blk], units="cm^-1")
+
+
+@pytest.mark.parametrize("scale", ["auto", 2.0])
+def test_hyperfine_and_width_jacobian(scale):
+    f = _cu_hyperfine_fit([1000.0, 520.0, 3.0], np.zeros(_EXP["nPoints"]), 1.0)
+    obs = f.calculate(f.x0())["spectrum"]
+    fit = _cu_hyperfine_fit([950.0, 500.0, 3.5], 1.3 * obs, scale)
+    x, free = fit.x0(), fit.free_mask()
+    J = fit.jacobian(x)
+    assert J.shape[1] == 3 and np.all(np.abs(J).max(axis=0) > 0)
+    _assert_jac(J, _fd_best(fit.residuals, x, free, rels=(1e-4, 1e-5, 1e-6)), 1e-4)
+
+
+def test_hyperfine_width_and_ligand_field_are_recovered_together():
+    truth = [1000.0, 520.0, 3.0]
+    f = _cu_hyperfine_fit(truth, np.zeros(_EXP["nPoints"]), 1.0)
+    obs = 3.7 * f.calculate(f.x0())["spectrum"]
+    out = _cu_hyperfine_fit([930.0, 495.0, 3.8], obs).fit()
+    np.testing.assert_allclose(out.result.values[[1, 3, 4]], truth, rtol=1e-4)
+
+
+def _cr_fit(values, spectrum, scale="auto"):
+    params = [FitParameter("zeta", values[0], 50.0, 500.0), FitParameter("Ds", values[1], -2000.0, 2000.0)]
+    blk = Spectrum(Experiment(mwFreq=34.0, Range=[700.0, 1700.0], nPoints=400), Options(GridSize=[15, 4], GridSymmetry="D2h"),
+                   spectrum, 1.0, system=dict(lw=[8.0, 0.0]), scale=scale, spin="ground")
+    return JointFit(3, params, lambda p: dict(B=800.0, C=3200.0, zeta=p["zeta"], V=lft.crystal_field(1700.0, p["Ds"], 50.0)),
+                    [blk], units="cm^-1")
+
+
+def test_quartet_spectrum_jacobian_and_fit():
+    """d3, S = 3/2: zeta and Ds reach the spectrum through D and g."""
+    f = _cr_fit([230.0, 400.0], np.zeros(400), 1.0)
+    obs = f.calculate(f.x0())["spectrum"]
+    fit = _cr_fit([225.0, 390.0], 1.7 * obs)
+    J = fit.jacobian(fit.x0())
+    _assert_jac(J, _fd_best(fit.residuals, fit.x0(), np.ones(2, bool), rels=(1e-4, 1e-5, 1e-6)), 1e-4)
+    out = fit.fit()
+    np.testing.assert_allclose(out.result.values, [230.0, 400.0], rtol=1e-3)
+
+
+def test_spectrum_field_errors():
+    with pytest.raises(ValueError, match="'doublet' or 'ground'"):
+        Spectrum(None, None, np.zeros(3), spin="triplet")
+    fit = _cr_fit([230.0, 400.0], np.zeros(400), 1.0)
+    fit.datasets[0].system = dict(D=100.0)
+    with pytest.raises(ValueError, match="must not set S, g or D"):
+        fit.calculate(fit.x0())

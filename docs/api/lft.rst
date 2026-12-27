@@ -32,5 +32,6 @@ module reference.
    lft.grids
    lft.ligand_field
    lft.bridge
+   lft.ailft
    lft.telser2torchspin
    lft.units
