@@ -66,9 +66,13 @@ def test_default_close_to_exact_with_fewer_diagonalizations(name, monkeypatch):
 def test_degenerate_levels_are_diagonalized():
     """Symmetric biradical (2 equivalent 14N): many transition levels are exactly degenerate,
     and each knot's eigh returns its own basis of the subspace.  Those resonances must be
-    diagonalized; interpolating them gave 5e-6 relative here (grouped intensities 2e-4)."""
+    diagonalized; interpolating them gave 5e-6 relative here (grouped intensities 2e-4).
+
+    The limit leaves room for roundoff: at a few knots two levels are degenerate to about 1e-9, and
+    roundoff decides how the intensity is split between their transitions (2e-9 with torch 2.16 and
+    the compiled kernels, 3e-12 with torch 2.10; positions agree to 1e-12 mT)."""
     assert np.abs(_run('nitroxide_birad', 0.999) - _run('nitroxide_birad', 1.0)).max() \
-        <= 1e-9 * np.abs(_run('nitroxide_birad', 1.0)).max()
+        <= 1e-7 * np.abs(_run('nitroxide_birad', 1.0)).max()
 
 
 def test_isolated_levels():
