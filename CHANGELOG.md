@@ -34,6 +34,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   a zone (axial grids), or two coincident vertices of a triangle, fell exactly on a point of the
   field axis, the derivative with respect to that position was wrong (its overlap term was counted 1.5 times).
   Spectra were not affected.
+- **`cardamom` used the wrong nucleus, trajectory or time step without saying so.**
+  `Method='fast'` treated every nucleus as I = 1: 15N gave the 14N spectrum. It now handles I = 1/2
+  and I = 1; other spins need `Method='ISTOs'`, and more than one nucleus raises, as in EasySpin (B141).
+  `Model='MD-direct'` with `Method='ISTOs'` ignored the trajectory (B142). `MDInput.dt` was never
+  read; it is now required, and `dtSpin` must be a multiple of it (B143). With `dtSpatial < dtSpin`
+  only the first trajectory steps were used, one per spin step, so the motion came out slower by
+  `dtSpin/dtSpatial`; the tensors are now averaged over the trajectory steps of each spin step, as in
+  EasySpin (B146). `BlockLength > 1` averaged the steps but advanced the spins by one step
+  only (B147).
+- **`eprload(..., scaling=...)` follows EasySpin** (B145). For BES3T (.DSC) files 'G' divided by the
+  gain in dB instead of the linear gain, 'P' used watts instead of milliwatts, and 'n' read
+  the wrong field. **Scaled intensities change**; unscaled data and fits with a free scale do not.
+  A missing header field, a scan average already applied by the spectrometer (`SctNorm`), and
+  unknown letters now raise. New: 'c' (conversion time).
+
+### Added
+
+- **`pepper` warns when the powder grid is clearly too coarse** (B144), as for an axial Cu(II) with a
+  small A_perp, a large A_par and narrow lines, where the default `GridSize` can be wrong by tens of
+  percent. The default grid is unchanged. No warning is not a proof of convergence: use
+  `torchspin.grid_convergence`.
 
 ## [1.0.0] — 2026-12-03
 

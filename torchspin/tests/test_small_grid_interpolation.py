@@ -40,6 +40,7 @@ AXIAL = {
 def _spec(sk, ek, grid, nPoints=1024, **ok):
     with warnings.catch_warnings():
         warnings.simplefilter('error')          # no warning either: a plain, valid run
+        warnings.filterwarnings('ignore', message='pepper: the powder grid')   # Cu + N: level crossings (B135)
         y = pepper(SpinSystem(**sk), Experiment(nPoints=nPoints, Harmonic=0, **ek),
                    Options(Verbosity=0, GridSize=grid, **ok))[1]
     return np.asarray(y, dtype=float)

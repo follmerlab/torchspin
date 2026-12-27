@@ -55,10 +55,11 @@ class TestEprload:
             f.write("IKKF\tREAL\n")
             f.write("IRFMT\tF\n")  # Float32 format
             f.write("MWFQ\t9.5e9\n")  # 9.5 GHz
-            f.write("MWPW\t2.0\n")  # 2 mW
+            f.write("EXPT\tCW\n")
+            f.write("MWPW\t0.002\n")  # 2 mW, stored in W
             f.write("RCAG\t60.0\n")  # Receiver gain 60 dB
             f.write("STMP\t298.0\n")  # 298 K
-            f.write("JSD\t10\n")  # 10 scans
+            f.write("AVGS\t10\n")  # 10 scans
         
         return dta_file, dsc_file, x, y  # native units (Gauss), as EasySpin
     
@@ -86,9 +87,9 @@ class TestEprload:
             f.write(f"RES {npts}\n")     # Resolution
             f.write("MF 9.5e9\n")        # Microwave frequency (Hz)
             f.write("MP 2.0\n")          # Microwave power (mW)
-            f.write("RRG 60.0\n")        # Receiver gain (dB)
+            f.write("RRG 60.0\n")        # Receiver gain (linear)
             f.write("TE 298.0\n")        # Temperature (K)
-            f.write("NbScansDone 10\n")  # Number of scans
+            f.write("JSD 10\n")          # Number of scans
 
         # y_expected uses float32 precision (round-trip through binary)
         y_expected = y.astype(np.float32).astype(np.float64)
@@ -175,8 +176,8 @@ class TestEprload:
         
         x, y, params = eprload(dta_file, scaling='G')
         
-        # Should be divided by 60.0 dB gain
-        np.testing.assert_allclose(y, y_expected / 60.0, rtol=1e-5)
+        # 60 dB is a factor 1000
+        np.testing.assert_allclose(y, y_expected / 1000.0, rtol=1e-5)
     
     def test_scaling_T(self):
         """Test scaling by temperature."""
@@ -194,9 +195,34 @@ class TestEprload:
         x, y, params = eprload(dta_file, scaling='nPG')
         
         # Should be divided by (10 scans * sqrt(2.0 mW) * 60 dB)
-        expected = y_expected / 10 / np.sqrt(2.0) / 60.0
+        expected = y_expected / 10 / np.sqrt(2.0) / 1000.0
         np.testing.assert_allclose(y, expected, rtol=1e-5)
     
+    def test_scaling_esp(self):
+        """ESP .par: power in mW, linear gain, JSD scans."""
+        spc_file, _, _, y_expected = self.create_bruker_esp_files()
+        _, y, _ = eprload(spc_file, scaling='nPGT')
+        np.testing.assert_allclose(y, y_expected / 10 / np.sqrt(2.0) / 60.0 * 298.0, rtol=1e-5)
+
+    @pytest.mark.parametrize('line, scaling, match', [
+        ('RCAG', 'G', 'RCAG'), ('STMP', 'T', 'STMP'), ('AVGS', 'n', 'AVGS'), ('MWPW', 'P', 'MWPW'), ('', 'c', 'SPTP')])
+    def test_scaling_missing_field_raises(self, line, scaling, match):
+        dta_file, dsc_file, _, _ = self.create_bruker_bes3t_files()
+        if line:
+            dsc_file.write_text(''.join(ln for ln in dsc_file.read_text().splitlines(True) if not ln.startswith(line)))
+        eprload(dta_file)
+        with pytest.raises(ValueError, match=match):
+            eprload(dta_file, scaling=scaling)
+
+    def test_scaling_already_averaged_and_unknown(self):
+        dta_file, dsc_file, _, _ = self.create_bruker_bes3t_files()
+        with pytest.raises(ValueError, match='unknown'):
+            eprload(dta_file, scaling='x')
+        dsc_file.write_text(dsc_file.read_text() + "SctNorm\tTrue\n")
+        with pytest.raises(ValueError, match='already'):
+            eprload(dta_file, scaling='n')
+        eprload(dta_file, scaling='PG')
+
     def test_file_not_found(self):
         """Test error handling for missing file."""
         with pytest.raises(FileNotFoundError):
@@ -243,25 +269,24 @@ class TestHelperFunctions:
         y = np.array([1.0, 2.0, 3.0])
         params = {'JSD': 10, 'MWPW': 2.0}
         
-        y_scaled = _apply_scaling(y, params, '')
+        y_scaled = _apply_scaling(y, params, '', bes3t=True)
         np.testing.assert_array_equal(y_scaled, y)
     
     def test_apply_scaling_n(self):
         """Test scan number scaling."""
         y = np.array([10.0, 20.0, 30.0])
-        params = {'JSD': 5}
-        
-        y_scaled = _apply_scaling(y, params, 'n')
-        np.testing.assert_array_equal(y_scaled, [2.0, 4.0, 6.0])
+        for bes3t, params in ((True, {'AVGS': 5}), (False, {'JSD': 5})):
+            y_scaled = _apply_scaling(y, params, 'n', bes3t=bes3t)
+            np.testing.assert_allclose(y_scaled, [2.0, 4.0, 6.0])
     
     def test_apply_scaling_multiple(self):
         """Test multiple scaling factors."""
         y = np.array([100.0])
-        params = {'JSD': 10, 'MWPW': 4.0, 'STMP': 200.0}
+        params = {'AVGS': 10, 'MWPW': 0.004, 'STMP': 200.0}
         
-        # nPT: divide by 10, divide by sqrt(4)=2, multiply by 200
+        # nPT: divide by 10, divide by sqrt(4 mW)=2, multiply by 200
         # 100 / 10 / 2 * 200 = 1000
-        y_scaled = _apply_scaling(y, params, 'nPT')
+        y_scaled = _apply_scaling(y, params, 'nPT', bes3t=True)
         np.testing.assert_allclose(y_scaled, [1000.0])
 
 
