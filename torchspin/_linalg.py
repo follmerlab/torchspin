@@ -226,7 +226,7 @@ class _EighDegenerateSafe(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, H):
-        L, V = _native_eigh(H) or _safe_eigh(H)
+        L, V = eigh(H.detach())                        # same routes as off the graph: pool, CUDA limits
         ctx.save_for_backward(L, V)
         return L, V
 
