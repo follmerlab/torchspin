@@ -8,7 +8,16 @@ Supported file formats (auto-detected):
 
 * Main text output (``.out`` or any text) — all ORCA versions
 * Binary property file (``.prop``) — ORCA versions < 5
-* Text property file (``_property.txt``) — ORCA versions >= 5
+* Text property file (``_property.txt``) — ORCA 5
+* Text property file (``.property.txt``) — ORCA 6
+
+Which tensors are used
+----------------------
+A file can hold several g and D tensors.  The last level of theory wins (relaxed MP2 density
+after SCF in a double-hybrid run, NEVPT2 after CASSCF).  From a multireference run come the
+g and D of the *effective Hamiltonian*, which belong to the true spin; the g matrices of single
+Kramers doublets belong to an effective spin 1/2 and are listed in ``OrcaData.kramers_g``.
+``OrcaData.g_source`` and ``D_source`` say what was used.
 
 Usage
 -----
@@ -186,9 +195,11 @@ def _reference_q_isotope(element: str) -> Optional[tuple]:
 # ---------------------------------------------------------------------------
 # Tensor processing utilities
 # ---------------------------------------------------------------------------
-def _symmetrize_g(g_raw: np.ndarray) -> np.ndarray:
-    """Symmetrize raw g-matrix: g_sym = sqrt(g_raw^T @ g_raw), then average."""
-    g2 = g_raw.T @ g_raw
+def _symmetrize_g(g_raw: np.ndarray, field_first: bool = False) -> np.ndarray:
+    """Symmetrize a raw g-matrix: ``sqrt(g^T g)``, or ``sqrt(g g^T)`` with ``field_first``
+    (ORCA >= 5, ``B g S`` convention).  Both have the same principal values; the axes in the
+    molecular frame differ when g is not symmetric, strongly so for a Kramers doublet."""
+    g2 = g_raw @ g_raw.T if field_first else g_raw.T @ g_raw
     g_sym = np.real(sqrtm(g2))
     return (g_sym + g_sym.T) / 2
 
@@ -213,12 +224,70 @@ def _diag_and_frame(M: np.ndarray) -> tuple:
     return vals, angles
 
 
-def _efg_to_qtensor(efg_au: np.ndarray, element: str) -> Optional[tuple]:
+def _use_g(d: dict, g_raw: np.ndarray, field_first: bool) -> None:
+    """Store a g-matrix with its principal values and frame in the result dict."""
+    g_sym = _symmetrize_g(g_raw, field_first)
+    d['g_raw'], d['g_sym'] = g_raw, g_sym
+    d['g_vals'], d['g_frame'] = _diag_and_frame(g_sym)
+
+
+def _use_D(d: dict, D_cm1: np.ndarray) -> None:
+    """Store a D-matrix (cm^-1) with its principal values and frame (MHz) in the result dict."""
+    vals, d['D_frame'] = _diag_and_frame(D_cm1)
+    d['D_raw'], d['D_vals'] = D_cm1 * _CM1_TO_MHZ, vals * _CM1_TO_MHZ
+
+
+def _select_tensors(d: dict, g_list: list, D_list: list, notes: dict) -> None:
+    """Choose g and D among all those of one structure (see the module docstring).
+
+    ``g_list`` entries: ``kind`` ('density', 'heff', 'kramers'), ``source``, ``matrix``,
+    ``field_first``, ``mult``, ``pair``.  ``D_list`` entries: ``kind`` ('density', 'heff',
+    '2nd'), ``source``, ``matrix`` (cm^-1).
+    """
+    d['kramers_g'] = [{'source': g['source'], 'pair': g['pair'], 'g_raw': g['matrix'],
+                       'g': _diag_and_frame(_symmetrize_g(g['matrix'], g['field_first']))[0]}
+                      for g in g_list if g['kind'] == 'kramers']
+    last = {k: next((t for t in reversed(g_list) if t['kind'] == k), None) for k in ('heff', 'density')}
+    g = last['heff'] or last['density']
+    if g is not None and g['kind'] == 'heff' and g.get('mult'):
+        d['multiplicity'] = g['mult']
+        d['S'] = (g['mult'] - 1) / 2.0
+    if g is None and d['S'] == 0.5:
+        g = next((t for t in reversed(g_list) if t['kind'] == 'kramers' and t['pair'] == 1), None)
+    if g is not None:
+        _use_g(d, g['matrix'], g['field_first'])
+        d['g_source'] = g['source']
+    elif d['kramers_g']:
+        warnings.warn(
+            f"orca2torchspin: the file gives g only for single Kramers doublets (effective spin 1/2), not for S = "
+            f"{d['S']:g}, so g is left at the free-electron value. The doublet values are in OrcaData.kramers_g.",
+            stacklevel=5)
+    if d['S'] >= 1 and D_list:
+        by_kind = {k: next((t for t in reversed(D_list) if t['kind'] == k), None) for k in ('heff', 'density', '2nd')}
+        D = by_kind['heff'] or by_kind['density'] or by_kind['2nd']
+        M = np.array(D['matrix'], dtype=float)
+        _use_D(d, M)
+        if D['kind'] != 'density':                           # the trace only shifts all levels together
+            d['D_vals'] = d['D_vals'] - d['D_vals'].mean()
+        d['D_source'] = D['source']
+    if notes.get('degenerate') and not (d.get('D_vals') is not None):
+        warnings.warn("orca2torchspin: ORCA reports an orbitally degenerate ground state and gives no D tensor; a spin "
+                      "Hamiltonian of the ground multiplet does not describe this molecule.", stacklevel=5)
+    norm = notes.get('norm')
+    if norm is not None and norm < 0.8 and d.get('D_source', d.get('g_source', '')).endswith('effective Hamiltonian'):
+        warnings.warn(f"orca2torchspin: the effective Hamiltonian describes the ground multiplet poorly (smallest norm of a "
+                      f"projected state {norm:.2f}, ideally 1); treat g and D with care.", stacklevel=5)
+
+
+def _efg_to_qtensor(efg_au: np.ndarray, element: str, isotope: Optional[str] = None) -> Optional[tuple]:
     """Convert 3×3 EFG matrix (atomic units) → Q principal values (MHz) + Euler angles.
 
-    Returns None if the element has no quadrupole reference isotope.
+    Uses ``isotope`` when it has a quadrupole moment, otherwise the reference isotope of the
+    element.  Returns None if there is neither.
     """
     qref = _reference_q_isotope(element)
+    if isotope is not None and float(nucspin(isotope)) >= 1:
+        qref = (isotope, float(nucspin(isotope)), float(nucqmom(isotope)))
     if qref is None:
         return None
 
@@ -302,18 +371,30 @@ def _findheader(header: str, lines: list, krange: range) -> Optional[int]:
     return None
 
 
+def _version_in(lines) -> str:
+    """``x.y.z`` from the "Program Version" line, wherever a batch system put its own output."""
+    for line in lines:
+        m = re.search(r'Program Version\s+(\d+(?:\.\d+)+)', line)
+        if m:
+            return '.'.join(m.group(1).split('.')[:3])
+    return ''
+
+
+def _known_isotope(mass, element: str) -> Optional[str]:
+    """``'63Cu'`` for (63, 'Cu') if it is a magnetic isotope in the database, else None."""
+    label = f"{int(round(float(mass)))}{element}"
+    try:
+        return label if float(nucspin(label)) > 0 else None
+    except (ValueError, KeyError):
+        return None
+
+
 def _get_orca_version(filepath: Path) -> str:
-    """Extract ORCA version string from first 50 lines of main output file."""
+    """Extract the ORCA version string from the head of a main output file."""
     if not filepath.exists():
         return ''
     with open(filepath, 'r', errors='replace') as f:
-        for i, line in enumerate(f):
-            if i >= 50:
-                break
-            m = re.search(r'\d+\.\d+\.\d+', line)
-            if m:
-                return m.group()
-    return ''
+        return _version_in(line for _, line in zip(range(500), f))
 
 
 # ---------------------------------------------------------------------------
@@ -337,11 +418,75 @@ class OrcaData:
     orca_version: str = ''
     input_file: str = ''
     nucs_idx: Optional[list] = None
+    g_source: str = ''                       # level of theory of g and D
+    D_source: str = ''
+    kramers_g: Optional[list] = None         # g of single Kramers doublets (effective spin 1/2)
 
 
 # ---------------------------------------------------------------------------
 # Main output parser
 # ---------------------------------------------------------------------------
+def _scan_g_and_D(lines: list, krange: range) -> tuple:
+    """All g and D tensors of one structure in a main output, in file order, and remarks:
+    ``(g_list, D_list, notes)`` for :func:`_select_tensors`."""
+    g_list, D_list, notes = [], [], {}
+    level, pair, density = '', None, ''
+    end = krange.stop
+
+    def matrix_after(k, pattern, span):
+        for j in range(k + 1, min(k + span, end - 3)):
+            if re.match(pattern, lines[j]):
+                j += 1
+                if '.' not in lines[j]:                      # column numbers (ORCA >= 6.1)
+                    j += 1
+                return _readmatrix(lines[j: j + 3]), j
+        return None, k
+
+    for k in krange:
+        text = lines[k].strip()
+        m = re.match(r'QDPT WITH (\S+) DIAGONAL ENERGIES', text)
+        if m:
+            level, pair = m.group(1), None
+            notes.pop('norm', None)
+        elif re.match(r'KRAMERS PAIR\s+\d+', text):
+            pair = int(text.split()[-1])
+        elif text.startswith(('Method   ', 'Type of density')):
+            value = text.split(':', 1)[-1].strip()
+            density = value if text.startswith('M') else f'{density}, {value}'
+        elif text in ('ELECTRONIC G-MATRIX', 'ELECTRONIC G-MATRIX FROM EFFECTIVE HAMILTONIAN'):
+            M, j = matrix_after(k, r'\s*(The |total )?g-matrix\s*:', 20)
+            if M is None:
+                continue
+            kind = 'heff' if text.endswith('HAMILTONIAN') else 'kramers' if level and pair else 'density'
+            mult = next((int(l.split('=')[1]) for l in lines[k:j] if l.strip().startswith('Spin multiplicity =')), None)
+            note = ' '.join(lines[j + 3: min(j + 45, end)])
+            pos = {c: note.find(f'eigenvalues of {c}') for c in ('g*gT', 'gT*g')}
+            first = min((c for c in pos if pos[c] >= 0), key=pos.get, default='gT*g')
+            g_list.append(dict(kind=kind, matrix=M, mult=mult, pair=pair if kind == 'kramers' else None,
+                               field_first=first == 'g*gT',
+                               source={'heff': f'{level} effective Hamiltonian', 'kramers': f'{level} Kramers pair {pair}',
+                                       'density': density or 'SCF'}[kind]))
+        elif text == 'ZERO-FIELD-SPLITTING TENSOR':
+            M, _ = matrix_after(k, r'\s*raw-matrix', 10)
+            if M is not None:
+                D_list.append(dict(kind='density', matrix=M, source=density or 'SCF'))
+        elif text == 'ZERO-FIELD SPLITTING' and k + 1 < end:
+            head = lines[k + 1].strip(' (')
+            kind = 'heff' if head.startswith('EFFECTIVE HAMILTONIAN') else '2nd' if head.startswith('2ND ORDER') else None
+            if kind:
+                stop = next((j for j in range(k + 1, min(k + 120, end)) if lines[j].strip() == 'ZERO-FIELD SPLITTING'),
+                            min(k + 120, end))
+                M, _ = matrix_after(k, r'Raw matrix \(cm-1\)', stop - k)
+                if M is not None:
+                    name = 'effective Hamiltonian' if kind == 'heff' else 'second-order perturbation theory'
+                    D_list.append(dict(kind=kind, matrix=M, source=f'{level} {name}'))
+        elif text.startswith('# The ground state is orbitally degenerate'):
+            notes['degenerate'] = True
+        elif text.startswith('Norm of projected state'):
+            notes['norm'] = min(notes.get('norm', 1.0), float(text.split(':')[-1]))
+    return g_list, D_list, notes
+
+
 def _parse_mainoutput(filepath: Path) -> list:
     """Parse main ORCA text output file (.out).
 
@@ -360,17 +505,12 @@ def _parse_mainoutput(filepath: Path) -> list:
     nLines = len(lines)
 
     # Assert ORCA output
-    is_orca = any('O   R   C   A' in lines[i] for i in range(min(5, nLines)))
+    is_orca = any('O   R   C   A' in l for l in lines[:500])
     if not is_orca:
         raise ValueError("This is not an ORCA output file.")
 
     # ORCA version
-    orca_version = ''
-    for l in lines[:50]:
-        m = re.search(r'\d+\.\d+\.\d+', l)
-        if m:
-            orca_version = m.group()
-            break
+    orca_version = _version_in(lines[:500])
 
     # Extract input file contents
     input_file = ''
@@ -387,6 +527,8 @@ def _parse_mainoutput(filepath: Path) -> list:
     # Determine run type (single vs multi-structure)
     run_types = [
         ('* Single Point Calculation *', ''),
+        ('* Geometry Optimization Run *', ''),
+        ('* Energy+Gradient Calculation *', ''),
         ('* Multiple XYZ Scan Calculation *', 'MULTIPLE XYZ STEP'),
         ('* Parameter Scan Calculation *', 'TRAJECTORY STEP'),
         ('*    Relaxed Surface Scan    *', 'RELAXED SURFACE SCAN STEP'),
@@ -405,7 +547,7 @@ def _parse_mainoutput(filepath: Path) -> list:
 
     # Find structure boundaries
     _step_marker = run_types[run_type][1]
-    if run_type == 0:  # single point
+    if not _step_marker:  # one structure (the last geometry of an optimization)
         start_indices = [k]
     else:
         start_indices = [i for i in range(nLines) if _step_marker in lines[i]]
@@ -424,7 +566,7 @@ def _parse_mainoutput(filepath: Path) -> list:
         }
 
         # --- Cartesian coordinates ---
-        k = _findheader('CARTESIAN COORDINATES (ANGSTROEM)', lines, krange)
+        k = _findheader('CARTESIAN COORDINATES (ANGSTROEM)', lines, range(k_end - 1, k_start - 1, -1))
         if k is not None:
             k += 2  # skip header and dash line
             xyz_list = []
@@ -451,7 +593,7 @@ def _parse_mainoutput(filepath: Path) -> list:
         d['charge'] = 0
         for ki in krange:
             if re.match(r'^\s*Total Charge', lines[ki]):
-                m = re.search(r'(\d+)\s*$', lines[ki])
+                m = re.search(r'([-+]?\d+)\s*$', lines[ki])
                 if m:
                     d['charge'] = int(m.group(1))
                 break
@@ -472,7 +614,7 @@ def _parse_mainoutput(filepath: Path) -> list:
             'MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS',
         ]
         mulliken_k = None
-        for ki in krange:
+        for ki in reversed(krange):
             for title in mulliken_titles:
                 if lines[ki].strip() == title:
                     mulliken_k = ki
@@ -499,52 +641,10 @@ def _parse_mainoutput(filepath: Path) -> list:
             d['mulliken_charge'] = np.zeros(0)
             d['mulliken_spin'] = np.zeros(0)
 
-        # --- g-matrix ---
-        k = _findheader('ELECTRONIC G-MATRIX', lines, krange)
-        if k is not None:
-            # Find "The g-matrix" line
-            while k < k_end and 'The g-matrix' not in lines[k]:
-                k += 1
-            g_raw = _readmatrix(lines[k + 1: k + 4])
-            g_sym = _symmetrize_g(g_raw)
-            g_vals, g_vecs = np.linalg.eigh(g_sym)
-            g_vecs = _ensure_righthanded(g_vecs)
-            g_frame = eulang(g_vecs.T)
-            d['g_raw'] = g_raw
-            d['g_sym'] = g_sym
-            d['g_vals'] = g_vals
-            d['g_frame'] = g_frame
-        else:
-            d['g_raw'] = None
-            d['g_sym'] = None
-            d['g_vals'] = None
-            d['g_frame'] = None
-
-        # --- Zero-field splitting ---
-        k = _findheader('ZERO-FIELD-SPLITTING TENSOR', lines, krange)
-        if k is not None:
-            # raw-matrix is at k+3..k+5 (after header, blank, "raw-matrix :" line)
-            # Find the "raw-matrix" line
-            ki = k
-            while ki < k_end and 'raw-matrix' not in lines[ki]:
-                ki += 1
-            D_raw_cm1 = _readmatrix(lines[ki + 1: ki + 4])
-
-            # Diagonalize (recalcVecs = true in MATLAB)
-            D_vals_cm1, D_vecs = np.linalg.eigh(D_raw_cm1)
-            D_vecs = _ensure_righthanded(D_vecs)
-
-            D_raw_mhz = D_raw_cm1 * _CM1_TO_MHZ
-            D_vals_mhz = D_vals_cm1 * _CM1_TO_MHZ
-            D_frame = eulang(D_vecs.T)
-
-            d['D_raw'] = D_raw_mhz
-            d['D_vals'] = D_vals_mhz
-            d['D_frame'] = D_frame
-        else:
-            d['D_raw'] = None
-            d['D_vals'] = None
-            d['D_frame'] = None
+        # --- g-matrix and zero-field splitting ---
+        for key in ('g_raw', 'g_sym', 'g_vals', 'g_frame', 'D_raw', 'D_vals', 'D_frame'):
+            d[key] = None
+        _select_tensors(d, *_scan_g_and_D(lines, krange))
 
         # --- Hyperfine and EFG ---
         A_data = [None] * nAtoms     # per-atom A principal values
@@ -553,6 +653,7 @@ def _parse_mainoutput(filepath: Path) -> list:
         efg_data = [None] * nAtoms   # per-atom raw EFG matrix (au)
         Q_data = [None] * nAtoms
         QFrame_data = [None] * nAtoms
+        iso_data = [None] * nAtoms
 
         k = _findheader('ELECTRIC AND MAGNETIC HYPERFINE STRUCTURE', lines, krange)
         if k is not None:
@@ -569,6 +670,9 @@ def _parse_mainoutput(filepath: Path) -> list:
                     if m:
                         current_atom = int(m.group(1))  # 0-based
                         current_element = d['elements'][current_atom] if current_atom < nAtoms else ''
+                        m = re.search(r'A\s*:\s*(?:ISTP|Isotope)=\s*(\d+)', line)
+                        if m and current_atom < nAtoms:
+                            iso_data[current_atom] = _known_isotope(m.group(1), current_element)
 
                 # Raw HFC matrix
                 elif re.match(r'^\s*(Raw HFC matrix|Total HFC matrix)', line):
@@ -613,7 +717,7 @@ def _parse_mainoutput(filepath: Path) -> list:
                     efg_data[current_atom] = efg_matrix
 
                     # Convert to Q tensor
-                    result = _efg_to_qtensor(efg_matrix, current_element)
+                    result = _efg_to_qtensor(efg_matrix, current_element, iso_data[current_atom])
                     if result is not None:
                         Q_data[current_atom] = result[0]
                         QFrame_data[current_atom] = result[1]
@@ -626,6 +730,7 @@ def _parse_mainoutput(filepath: Path) -> list:
         d['efg'] = efg_data
         d['Q'] = Q_data
         d['QFrame'] = QFrame_data
+        d['isotopes'] = iso_data
 
         results.append(d)
 
@@ -842,6 +947,8 @@ def _parse_proptxt(filepath: Path) -> list:
         all_lines = f.readlines()
     lines = [l.rstrip('\n').rstrip('\r') for l in all_lines]
 
+    if len(lines) >= 3 and re.search(r'\*\s*ORCA\s+\d', lines[1]):
+        return _parse_proptxt6(lines)
     if len(lines) < 3 or '!PROPERTIES!' not in lines[1]:
         raise ValueError("This is not a valid ORCA text property file.")
 
@@ -926,23 +1033,10 @@ def _parse_proptxt(filepath: Path) -> list:
                 d['charge'] = int(float(charge_val))
 
         elif title == '$ EPRNMR_GTensor':
-            g_raw = _readmatrix_proptxt(lines[si + 8: si + 11])
-            g_sym = _symmetrize_g(g_raw)
-            g_sym = (g_sym + g_sym.T) / 2
-            g_vals, g_vecs = np.linalg.eigh(g_sym)
-            g_vecs = _ensure_righthanded(g_vecs)
-            d['g_raw'] = g_raw
-            d['g_sym'] = g_sym
-            d['g_vals'] = g_vals
-            d['g_frame'] = eulang(g_vecs.T)
+            _use_g(d, _readmatrix_proptxt(lines[si + 8: si + 11]), field_first=True)
 
         elif title == '$ EPRNMR_DTensor':
-            D_raw_cm1 = _readmatrix_proptxt(lines[si + 8: si + 11])
-            D_vals_cm1, D_vecs = np.linalg.eigh(D_raw_cm1)
-            D_vecs = _ensure_righthanded(D_vecs)
-            d['D_raw'] = D_raw_cm1 * _CM1_TO_MHZ
-            d['D_vals'] = D_vals_cm1 * _CM1_TO_MHZ
-            d['D_frame'] = eulang(D_vecs.T)
+            _use_D(d, _readmatrix_proptxt(lines[si + 8: si + 11]))
 
         elif title == '$ EPRNMR_ATensor':
             # Number of stored nuclei
@@ -992,15 +1086,11 @@ def _parse_proptxt(filepath: Path) -> list:
                     break
                 atom_idx = int(m.group(1))
 
-                Q_raw = _readmatrix_proptxt(lines[i + 6: i + 9])
-                Q_vecs = _readmatrix_proptxt(lines[i + 11: i + 14])
-                # Q vals from line i+16 (after "V(El+Nuc)  ")
-                q_text = lines[i + 16][11:] if i + 16 < len(lines) else ''
-                q_vals = [float(x) for x in q_text.split()][:3]
-
-                d['efg'][atom_idx] = Q_raw
-                d['Q'][atom_idx] = np.array(q_vals) if len(q_vals) == 3 else None
-                d['QFrame'][atom_idx] = eulang(Q_vecs.T)
+                efg = _readmatrix_proptxt(lines[i + 6: i + 9])
+                d['efg'][atom_idx] = efg
+                q = _efg_to_qtensor(efg, d['elements'][atom_idx])
+                if q is not None:
+                    d['Q'][atom_idx], d['QFrame'][atom_idx] = q
 
                 i += step
 
@@ -1012,6 +1102,131 @@ def _parse_proptxt(filepath: Path) -> list:
             )
 
     return data_list
+
+
+def _read_property_blocks(lines: list) -> list:
+    """ORCA 6 property file -> ``[(block name, {component: [values]}), ...]``.  A component
+    that occurs once per nucleus has one value per occurrence; arrays are NumPy arrays."""
+    blocks, k, n = [], 0, len(lines)
+    while k < n:
+        if not lines[k].startswith('$') or lines[k].startswith('$End'):
+            k += 1
+            continue
+        name, comp = lines[k][1:].strip(), {}
+        k += 1
+        while k < n and not lines[k].startswith('$End'):
+            m = re.match(r'\s*&(\w+)\s*(?:\[(.*?)\])?\s*(.*)$', lines[k])
+            k += 1
+            if not m:
+                continue
+            key, info, rest = m.group(1), m.group(2) or '', m.group(3)
+            kind = re.search(r'&Type\s+"(\w+)"', info)
+            kind = kind.group(1) if kind else 'Integer'
+            body = []
+            while k < n and not re.match(r'\s*&\w|\$', lines[k]):
+                body.append(lines[k])
+                k += 1
+            if kind == 'Coordinates':
+                value = [ln.split() for ln in body if ln.strip()]
+                units = re.search(r'&Units\s+"(.*?)"', info)
+                comp.setdefault(key + 'Units', []).append(units.group(1) if units else 'Bohr')
+            elif kind == 'String':
+                value = rest.strip().strip('"')
+            elif kind in ('ArrayOfDoubles', 'ArrayOfIntegers'):
+                dim = re.search(r'&Dim\s*\((\d+)\s*,\s*(\d+)\)', info)
+                value, cols = np.zeros((int(dim.group(1)), int(dim.group(2)))), []
+                for ln in body:
+                    tok = ln.split()
+                    if tok and ln.lstrip() != ln and all(t.isdigit() for t in tok):
+                        cols = [int(t) for t in tok]
+                    elif tok:
+                        value[int(tok[0]), cols] = [float(t) for t in tok[1:]]
+            elif kind in ('Integer', 'Double') and rest:
+                value = float(rest.split()[0]) if kind == 'Double' else int(rest.split()[0])
+            else:
+                continue
+            comp.setdefault(key, []).append(value)
+        blocks.append((name, comp))
+    return blocks
+
+
+def _parse_proptxt6(lines: list) -> list:
+    """Parse an ORCA 6 property file (``name.property.txt``): one dict per geometry."""
+    blocks = _read_property_blocks(lines)
+    version = ''
+    m = re.search(r'ORCA\s+(\d+(?:\.\d+)+)', '\n'.join(lines[:3]))
+    for name, c in blocks:
+        if name == 'Calculation_Status' and 'version' in c:
+            version = c['version'][0]
+    version = version or (m.group(1) if m else '')
+    general = next((c for name, c in blocks if name == 'Calculation_Info'), {})
+    mult, charge = general.get('Mult', [1])[0], general.get('Charge', [0])[0]
+
+    results = []
+    for index in [c['GeometryIndex'][0] for name, c in blocks if name == 'Geometry']:
+        mine = [(name, c) for name, c in blocks if c.get('GeometryIndex', [None])[0] == index]
+        geom = next(c for name, c in mine if name == 'Geometry')
+        rows = geom['CartesianCoordinates'][0]
+        scale = _BOHR_TO_ANGSTROM if geom['CartesianCoordinatesUnits'][0].lower() == 'bohr' else 1.0
+        nAtoms = len(rows)
+        d = {'orca_version': version, 'input_file': '', 'nAtoms': nAtoms, 'charge': charge, 'multiplicity': mult,
+             'S': (mult - 1) / 2.0, 'elements': [r[0] for r in rows],
+             'xyz': np.array([[float(v) for v in r[1:4]] for r in rows]).reshape(-1, 3) * scale,
+             'mulliken_charge': np.zeros(0), 'mulliken_spin': np.zeros(0)}
+        d['atom_numbers'] = [_element_to_number(e) for e in d['elements']]
+        for key in ('g_raw', 'g_sym', 'g_vals', 'g_frame', 'D_raw', 'D_vals', 'D_frame'):
+            d[key] = None
+        for key in ('A', 'AFrame', 'Araw', 'efg', 'Q', 'QFrame', 'isotopes'):
+            d[key] = [None] * nAtoms
+
+        g_list, D_list, n_multiref = [], [], {}
+        for name, c in mine:
+            if name.endswith('G_Tensor') and 'g_matrix' in c:
+                method = name[:-len('_G_Tensor')]
+                source = f"{c.get('Method', [method])[0]}, {c.get('Level', [''])[0]}"
+                kind = 'density'
+                if method in ('CASSCF', 'CASPT2'):
+                    n_multiref[method] = n_multiref.get(method, 0) + 1
+                    kind, source = 'multireference', method.replace('CASPT2', 'NEVPT2')
+                g_list.append(dict(kind=kind, matrix=c['g_matrix'][0], mult=None, pair=None, field_first=True,
+                                   source=source, method=method, mult_=c.get('Mult', [mult])[0]))
+            elif name.startswith('D_Tensor_') and 'd_raw' in c:
+                _, _, level, kind = name.split('_', 3)
+                heff = kind.lower() == 'heff'
+                D_list.append(dict(kind='heff' if heff else '2nd', matrix=c['d_raw'][0],
+                                   source=f"{level} {'effective Hamiltonian' if heff else 'second-order perturbation theory'}"))
+            elif name.endswith('D_Tensor') and 'd_raw' in c:
+                D_list.append(dict(kind='density', matrix=c['d_raw'][0],
+                                   source=f"{c.get('Method', [''])[0]}, {c.get('Level', [''])[0]}"))
+            elif name.endswith('A_Tensor') and 'ARaw' in c:
+                for i, atom in enumerate(c['NUC']):
+                    d['Araw'][atom] = c['ARaw'][i]
+                    d['A'][atom] = c['AEigenvalues'][i].ravel()
+                    d['AFrame'][atom] = eulang(c['Orientation' if 'Orientation' in c else 'orientation'][i].T)
+                    d['isotopes'][atom] = _known_isotope(c['Isotope'][i], d['elements'][atom])
+            elif name.endswith('EFG_Tensor') and 'V' in c:
+                for i, atom in enumerate(c['NUC']):
+                    d['efg'][atom] = c['V'][i]
+        # one entry of a multireference method is the effective Hamiltonian's, the others are
+        # Kramers doublets in order: it comes first in ORCA >= 6.1 and last before
+        first = tuple(int(v) for v in version.split('.')[:2]) >= (6, 1) if version else True
+        seen = {}
+        for g in g_list:
+            if g['kind'] == 'multireference':
+                i = seen[g['method']] = seen.get(g['method'], 0) + 1
+                if i == (1 if first else n_multiref[g['method']]):
+                    g.update(kind='heff', mult=g['mult_'], source=g['source'] + ' effective Hamiltonian')
+                else:
+                    g.update(kind='kramers', pair=i - 1 if first else i)
+                    g['source'] += f" Kramers pair {g['pair']}"
+        _select_tensors(d, g_list, D_list, {})
+        for atom, efg in enumerate(d['efg']):
+            if efg is not None:
+                q = _efg_to_qtensor(efg, d['elements'][atom], d['isotopes'][atom])
+                if q is not None:
+                    d['Q'][atom], d['QFrame'][atom] = q
+        results.append(d)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1043,7 +1258,7 @@ def _build_spinsystem(d: dict, hf_cutoff: float = 0.0) -> tuple:
         has_Q = d['Q'][iAtom] is not None
         if has_A or has_Q:
             element = d['elements'][iAtom]
-            ref_iso = _reference_isotope(element)
+            ref_iso = (d.get('isotopes') or [None] * nAtoms)[iAtom] or _reference_isotope(element)
             if ref_iso is None:
                 ref_iso = element  # fallback
             nuc_symbols.append(ref_iso)
@@ -1116,6 +1331,9 @@ def _build_spinsystem(d: dict, hf_cutoff: float = 0.0) -> tuple:
         orca_version=d.get('orca_version', ''),
         input_file=d.get('input_file', ''),
         nucs_idx=nuc_indices,
+        g_source=d.get('g_source', ''),
+        D_source=d.get('D_source', ''),
+        kramers_g=d.get('kramers_g', []),
     )
 
     return sys, metadata
@@ -1133,7 +1351,8 @@ def orca2torchspin(
     Parameters
     ----------
     filename : str or Path
-        Path to ORCA output file (``.out``, ``.prop``, or ``_property.txt``).
+        Path to ORCA output file (``.out``, ``.prop``, ``_property.txt``, or
+        ``.property.txt``).
     hf_cutoff : float, optional
         Hyperfine coupling cutoff in MHz. Nuclei with ``max(|A|) <= cutoff``
         are excluded.  Default: 0 (include all nuclei with non-zero HFC).
@@ -1153,7 +1372,7 @@ def orca2torchspin(
 
     if ext == '.prop':
         readmode = 'propbin'
-    elif name.endswith('_property.txt'):
+    elif name.endswith(('_property.txt', '.property.txt')):
         readmode = 'proptxt'
     else:
         readmode = 'mainout'
@@ -1161,7 +1380,7 @@ def orca2torchspin(
     # Version guard for buggy ORCA 5.0.0-5.0.3 property files
     if readmode == 'proptxt':
         # Try to find the main output file to check version
-        main_path = filepath.parent / filepath.name.replace('_property.txt', '')
+        main_path = filepath.parent / re.sub(r'[._]property\.txt$', '', filepath.name)
         # Try common extensions
         for ext_try in ['', '.out', '.log']:
             candidate = Path(str(main_path) + ext_try)
