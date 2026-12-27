@@ -38,7 +38,7 @@ class FitOptions:
         - ``'auto'``: ``'lm'`` with the exact Jacobian when the model has
           exact derivatives that pass a check against the model at ``p0``;
           ``'simplex'`` otherwise. Exact derivatives exist for
-          :func:`~torchspin.pepper` with a spin system or a mixture as
+          :func:`~torchspin.pepper` and :func:`~torchspin.chili` with a spin system or a mixture as
           parameters (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of
           ``Sys``), and for a model function that computes its output from
           its parameters with torch operations or torchspin simulators and
@@ -1500,14 +1500,15 @@ class ModelWrapper:
 def _graph_model(model_wrapper: ModelWrapper, param_handler):
     """``f(p)``: the model output on the autograd graph for the tensor ``p`` of (physical)
     active parameters, or None where the model cannot have a usable graph.  Of torchspin's
-    simulators only :func:`torchspin.pepper` with varied fields of ``Sys`` is supported; a
-    user's model may work if it computes with torch operations, which only trying shows."""
+    simulators :func:`torchspin.pepper` and :func:`torchspin.chili` with varied fields of ``Sys``
+    are supported; a user's model may work if it computes with torch operations, which only trying shows."""
     handler = getattr(param_handler, 'inner', param_handler)
     fn = model_wrapper.model_fn
     if not model_wrapper.is_torchspin:
         return lambda p: fn(handler.to_graph(p))
+    from torchspin.chili import chili
     from torchspin.pepper import pepper
-    if fn is not pepper or any(e['key'].split('[')[0] != 'Sys' for e in handler._handler.param_map):
+    if fn not in (pepper, chili) or any(e['key'].split('[')[0] != 'Sys' for e in handler._handler.param_map):
         return None
 
     def f(p):
