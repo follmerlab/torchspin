@@ -35,6 +35,8 @@ def propagate_fast(
     A: np.ndarray | None = None,
     RLab: np.ndarray | None = None,
     groups: int = 1,
+    substeps: int = 1,
+    nuc_spin: float = 1.0,
 ) -> np.ndarray:
     """Propagate density matrix using the fast m_S=-1/2 subspace method.
 
@@ -59,10 +61,15 @@ def propagate_fast(
         Number of trajectories.
     A:
         Optional hyperfine tensor principal values (MHz), shape ``(3,)``.
-        If provided, includes nuclear spin dynamics (I=1 for 14N).
+        If provided, includes nuclear spin dynamics (spin ``nuc_spin``).
     RLab:
         Optional lab-frame rotation matrices, shape ``(3, 3, nSteps, nTraj)``.
         Used to combine local and global dynamics.
+    substeps:
+        Trajectory steps per spin step: the tensors are averaged over each block of
+        ``substeps`` (EasySpin's block averaging for ``dtSpatial < dtSpin``).
+    nuc_spin:
+        Nuclear spin, 1/2 or 1.
 
     Returns
     -------
@@ -74,14 +81,17 @@ def propagate_fast(
 
     # --- Compute tensor trajectories ---
     g_t = torch.tensor(g, dtype=torch.float64)
-    RTraj_t = torch.tensor(RTraj[:, :, :nSteps, :], dtype=torch.float64)
+    RTraj_t = torch.tensor(RTraj[:, :, :nSteps * substeps, :], dtype=torch.float64)
 
-    gTensor = tensor_traj(g_t, RTraj_t).numpy()  # (3,3,nSteps,nTraj)
+    def block_mean(T):                                   # (3, 3, nSteps*substeps, nTraj) -> (3, 3, nSteps, nTraj)
+        return T if substeps == 1 else T.reshape(3, 3, nSteps, substeps, -1).mean(dim=3)
+
+    gTensor = block_mean(tensor_traj(g_t, RTraj_t)).numpy()  # (3,3,nSteps,nTraj)
 
     includeHF = A is not None
     if includeHF:
         A_t = torch.tensor(A, dtype=torch.float64)
-        ATensor = tensor_traj(A_t, RTraj_t).numpy()
+        ATensor = block_mean(tensor_traj(A_t, RTraj_t)).numpy()
         # MHz → rad/s
         ATensor = ATensor * 1e6 * 2.0 * np.pi
 
@@ -100,16 +110,16 @@ def propagate_fast(
     # --- Propagate density matrix (torch: multi-threaded elementwise ops and
     #     batched 3×3 matmuls; the recursion is sequential in time only) ---
     if includeHF:
-        U = _build_hf_propagator(ATensor, phase, dtSpin)                     # (nSteps, nTraj, 3, 3) complex
-        rho = torch.zeros(nTraj, 3, 3, dtype=torch.complex128)
-        rho[:, 0, 0] = rho[:, 1, 1] = rho[:, 2, 2] = 0.5
+        U = _build_hf_propagator(ATensor, phase, dtSpin, nuc_spin)           # (nSteps, nTraj, 2I+1, 2I+1) complex
+        n = U.shape[-1]
+        rho = 0.5 * torch.eye(n, dtype=torch.complex128).expand(nTraj, n, n)
         tr = torch.empty(nSteps, nTraj, dtype=torch.complex128)
-        tr[0] = 1.5
+        tr[0] = 0.5 * n
         for iStep in range(1, nSteps):
             U_prev = U[iStep - 1]
             # rho(t+1) = U @ rho(t) @ U  (not U†, per Sezer fast method)
             rho = U_prev @ rho @ U_prev
-            tr[iStep] = rho[:, 0, 0] + rho[:, 1, 1] + rho[:, 2, 2]
+            tr[iStep] = sum(rho[:, k, k] for k in range(n))
         signal = tr.reshape(nSteps, groups, -1).mean(dim=2).T.numpy()        # (groups, nSteps)
     else:
         # rho is scalar: rho(t) = 0.5 * prod_{k<t} U_k^2
@@ -121,8 +131,9 @@ def propagate_fast(
     return signal if groups > 1 else signal[0]
 
 
-def _build_hf_propagator(ATensor: np.ndarray, phase, dtSpin: float):
-    """Build the I=1 hyperfine propagator (Eqs. 35, 37, A1-A2 in Sezer 2008).
+def _build_hf_propagator(ATensor: np.ndarray, phase, dtSpin: float, nuc_spin: float = 1.0):
+    """Build the hyperfine propagator ``exp(-i theta n.I)`` for I = 1 (Eqs. 35, 37, A1-A2 in
+    Sezer 2008) or I = 1/2.
 
     Parameters
     ----------
@@ -136,7 +147,7 @@ def _build_hf_propagator(ATensor: np.ndarray, phase, dtSpin: float):
     Returns
     -------
     U:
-        Propagator, torch complex128 ``(nSteps, nTraj, 3, 3)``.
+        Propagator, torch complex128 ``(nSteps, nTraj, 2I+1, 2I+1)``.
     """
     import torch
     Az = torch.from_numpy(np.ascontiguousarray(ATensor[:, 2, :, :]))        # (3, nSteps, nTraj): A-tensor z column
@@ -144,6 +155,16 @@ def _build_hf_propagator(ATensor: np.ndarray, phase, dtSpin: float):
     theta = dtSpin * 0.5 * a
     a_safe = torch.where(a < 1e-30, torch.full_like(a, 1e-30), a)
     nx, ny, nz = Az[0] / a_safe, Az[1] / a_safe, Az[2] / a_safe
+    if nuc_spin == 0.5:
+        c, s = torch.cos(0.5 * theta), torch.sin(0.5 * theta)
+        U = torch.empty(a.shape + (2, 2), dtype=torch.complex128)
+        U[..., 0, 0] = torch.complex(c, -s * nz)
+        U[..., 0, 1] = torch.complex(-s * ny, -s * nx)
+        U[..., 1, 0] = torch.complex(s * ny, -s * nx)
+        U[..., 1, 1] = torch.complex(c, s * nz)
+        return U * phase[..., None, None]
+    if nuc_spin != 1:
+        raise ValueError("the fast propagator supports nuclear spins 1/2 and 1 only.")
     ct = torch.cos(theta) - 1.0
     st = -torch.sin(theta)
     s2 = math.sqrt(0.5)
@@ -259,6 +280,7 @@ def propagate_istos(
     nuc_spins: list[float] | None = None,
     qLab: np.ndarray | None = None,
     block_length: int = 1,
+    substeps: int = 1,
     d2_cache: dict | None = None,
     detect_Sz: bool = False,
 ) -> np.ndarray:
@@ -296,6 +318,11 @@ def propagate_istos(
         Nuclear spin quantum numbers.
     qLab:
         Lab-frame quaternion trajectory, shape ``(4, nSteps, nTraj)``.
+    substeps:
+        Trajectory steps per spin step (averaged).
+    block_length:
+        Additional averaging: ``block_length`` spin steps become one step of length
+        ``block_length * dtSpin``.
 
     Returns
     -------
@@ -344,7 +371,7 @@ def propagate_istos(
     if d2_cache is not None and cache_key in d2_cache:
         D2Traj = d2_cache[cache_key]
     else:
-        D2Traj = wigD(qTraj[:, :nSteps, :])  # (5, 5, nSteps, nTraj)
+        D2Traj = _block_average_d2(wigD(qTraj[:, :nSteps * substeps, :]), substeps)  # (5, 5, nSteps, nTraj)
         if d2_cache is not None:
             d2_cache[cache_key] = D2Traj
 
@@ -352,6 +379,9 @@ def propagate_istos(
     if block_length > 1:
         D2Traj = _block_average_d2(D2Traj, block_length)
         nSteps = D2Traj.shape[2]  # update after averaging
+        dtSpin = dtSpin * block_length
+        if qLab is not None:
+            qLab = qLab[:, ::block_length, :]
 
     # --- Combine local and global dynamics ---
     if qLab is not None:
