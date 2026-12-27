@@ -94,6 +94,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   6, d shells), ready for the `lft` functions.
 - **g and D for S >= 1 from a ligand-field model**: `lft.ddn.spin_hamiltonian`, and `lft.dn2sys(..., spin='ground')` for a
   `SpinSystem`; differentiable. For orbitally degenerate ground terms it raises an error.
+- **`lft.fit.Spectrum` can vary hyperfine couplings, widths and other fields** together with the ligand field (`system` as a
+  function of the parameters), and simulate S >= 1 (`spin='ground'`), with exact Jacobians.
 
 - **`chili` is differentiable, and `esfit` fits slow-motion spectra with exact derivatives.** Spin-system fields
   that require grad (g, A, D, ee and their frames, `lw`/`lwpp`, `tcorr`/`Diff` or their logarithms, `weight`) give a
