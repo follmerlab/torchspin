@@ -28,8 +28,32 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `p0` first, and finite differences or the simplex are used where it does not apply. Uncertainties
   use it too. `method='simplex'` restores the previous default.
 
+- **`esfit` error bars allow for correlated noise by default.** `pstd`, `cov` and `ci95` are now
+  scaled for noise that is correlated between neighboring points (covariance times N/N_eff,
+  per data block), so reported uncertainties generally grow; fitted values do not change. On synthetic
+  data with strongly correlated noise (AR(1), rho = 0.8) the nominal 95 % intervals contained the true
+  value in about 50-65 % of the fits before and about 90 % or more now; with white noise they hardly change. `FitOptions(correlated_noise=False)` gives the previous numbers;
+  `FitResult.n_eff` is the effective number of points used.
+
 ### Fixed
 
+- **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
+  and non-equilibrium populations of the core levels were not divided by the number of
+  sublevels of the perturbational nuclei, while the Mims amplitudes of each core line sum to
+  that number, so every perturbational nucleus multiplied the spectrum by 2I+1 (an uncoupled
+  14N by 3, two by 9). Hybrid now agrees with `Method='matrix'` in absolute amplitude and is
+  unchanged by uncoupled spectator nuclei (`resfields_batch.py`; regression tests in
+  `test_pepper_hybrid.py`). The infinite-temperature path was already correct. EasySpin 6.0.x
+  divides by the nuclear count of the *whole* system in these branches, which by reading the
+  code should leave its hybrid (2I_core+1)-fold weaker than its matrix result (not yet confirmed
+  in MATLAB); torchspin does not reproduce that (see
+  KNOWN_LIMITATIONS.md).
+- **`ham_nz(sys, B)` sign.** The field-valued form now returns `-mu.B`, like `ham_ez`,
+  `ham_oz` and `ham`, so `ham(sys, B) - ham(sys, 0) == ham_ez(sys, B) + ham_nz(sys, B)`. The
+  moment operators (`ham_nz(sys)`) and therefore every simulator are unchanged; only direct
+  callers of the field-valued helper see the sign flip. EasySpin's `ham_nz.m` documents
+  `-mu.B` but computes `+mu.B`; the MATLAB parity test now compares against the negated
+  reference.
 - **`orca2torchspin` reads ORCA 6**, main outputs and the new `.property.txt` files, and picks
   the right tensors. Multireference outputs raised an error; they now give g and D of the
   effective Hamiltonian at the highest level (NEVPT2 before CASSCF), and the g values of single
@@ -61,6 +85,41 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Parameter transforms in `esfit`:** `FitOptions.transforms={'Sys.tcorr': 'log', ...}`
+  (`'linear'`, `'log'` = log10, `'softplus'`, the same definitions as `ml.ParamSpec`). The
+  optimizer and the uncertainty Jacobian work in transformed coordinates; the model always
+  sees physical values. `pfit`, `pstd` and `cov` are reported in physical units (delta method);
+  `ci95` is mapped back from the transformed interval, so it is asymmetric for `'log'` and never
+  crosses zero. `'log'`/`'softplus'` require a finite lower bound > 0. Without transforms the
+  results are bit-identical to before. The exact Jacobian works with transforms too. New `torchspin/_fit_transforms.py`.
+- **Fit persistence:** `FitResult.to_dict()/from_dict()/save(path)/load(path)` (one JSON file,
+  no pickling, bit-exact round trip); `FitOptions.keep_history` records every evaluated point
+  as `FitResult.history`; `esfit(..., resume=result)` restarts from a saved fit;
+  `reduce_bounds(result, k=3.0)` returns `lb`/`ub` narrowed to `pfit ± k·pstd`.
+  `FitResult` also carries `p_full`, `pnames_full`, `lb`, `ub` and `transforms`.
+- **EasySpin `.mat` interoperability:** `save_easyspin(path, Sys, Exp, Opt)` /
+  `load_easyspin(path)` (new `torchspin/easyspin_io.py`) write and read MATLAB structs with
+  EasySpin field names and units; torchspin-only fields travel in a separate `torchspin_extra`
+  struct, and EasySpin fields torchspin does not model are kept in a `passthrough` dict with a
+  warning. `SpinSystem.to_dict()/from_dict()` and `Experiment.to_dict()/from_dict()` give
+  JSON-safe round trips. Checked against a MATLAB-generated reference (`ref_pepper_ext.mat`).
+
+- **Global (multi-dataset) fits:** `esfit` accepts a list of data blocks (any shapes, e.g.
+  multifrequency spectra or a 2-D field×time map) with a model returning a matching list. Each
+  block gets its own scale and baseline; `FitOptions.weights` multiplies block residuals (w² in
+  χ²); `FitResult.rmsd_blocks` gives per-block RMSD. Single-array fits are bit-identical.
+- **Alternative minima:** `FitOptions.n_starts` runs the local method from `p0` plus scrambled
+  Sobol starts within the bounds and clusters the endpoints (`FitOptions.cluster_tol`, default
+  1e-2 in bounds scaled to [-1, 1]); the best minimum is the result and the others are in
+  `FitResult.alternatives` (`pfit`, `rmsd`, `delta_ssr`, `delta_chi2`, `n_hits`). Cost ≈
+  `n_starts` × one fit.
+- **Post-fit uncertainty, `torchspin.fitstats`:** `profile_likelihood` (refits with one
+  parameter pinned; asymmetric and open intervals reported as such), `residual_bootstrap`
+  (moving-block, Künsch 1989, Politis–White block length; `block_length=1` is the iid
+  bootstrap), `effective_sample_size` (Geyer initial positive sequence) and
+  `correlation_corrected` (another N_eff for an existing result), plus optional `fitstats.mcmc` (emcee).
+  A slow coverage study (`-m slow`) measures 95 % coverage on correlated noise; see
+  KNOWN_LIMITATIONS.md.
 - **`pepper` warns when the powder grid is clearly too coarse** (B144), as for an axial Cu(II) with a
   small A_perp, a large A_par and narrow lines, where the default `GridSize` can be wrong by tens of
   percent. The default grid is unchanged. No warning is not a proof of convergence: use

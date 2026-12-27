@@ -80,3 +80,25 @@ def test_nz_zero_field_gives_zero():
     sys = SpinSystem(S=[0.5], Nucs=['1H'], A=[[20.0, 20.0, 20.0]])
     H = ham_nz(sys, B0=[0.0, 0.0, 0.0])
     assert H.abs().max().item() < 1e-14
+
+
+def test_nz_sign_matches_assembled_hamiltonian():
+    """ham(sys, B) - ham(sys, 0) must equal ham_ez(sys, B) + ham_nz(sys, B):
+    every Zeeman helper returns -mu.B, the form ham() assembles."""
+    from torchspin import ham
+    from torchspin.ham_ez import ham_ez
+    sys = SpinSystem(S=[0.5], g=[2.0, 2.05, 2.2], Nucs=['1H', '14N'],
+                     A=[[10.0, 12.0, 30.0], [5.0, 5.0, 20.0]])
+    B = [30.0, -40.0, 320.0]
+    dH = ham(sys, B) - ham(sys, [0.0, 0.0, 0.0])
+    parts = ham_ez(sys, B) + ham_nz(sys, B)
+    assert (dH - parts).abs().max().item() < 1e-9
+
+
+def test_nz_1H_lower_level_is_m_plus_half():
+    """For gn > 0 the nuclear moment is parallel to I, so mI = +1/2 is lower in
+    energy along +z (H = -gn*muN*B*Iz)."""
+    sys = SpinSystem(S=[0.5], Nucs=['1H'], A=[[0.0, 0.0, 0.0]])
+    H = ham_nz(sys, B0=[0.0, 0.0, 300.0]).real
+    # Basis (descending m): |+1/2,+1/2>, |+1/2,-1/2>, |-1/2,+1/2>, |-1/2,-1/2>
+    assert H[0, 0].item() < 0 < H[1, 1].item()

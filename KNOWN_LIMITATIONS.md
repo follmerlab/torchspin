@@ -297,6 +297,59 @@ dimensions 56, 40, 24 and 8 in place of 216).
   default one by the amounts above.
 - The steps of the section above (B135) remain inside the blocks.
 
+## `esfit` uncertainties with correlated residuals (measured, Unreleased)
+
+The Jacobian + HC1 sandwich behind `esfit`'s `pstd`/`ci95` assumes independent residuals. EPR residuals
+are usually correlated (filtering, oversampling, baseline drift, model error), and then those
+intervals are too narrow. `esfit` therefore multiplies the covariance by N/N_eff by default
+(`FitOptions.correlated_noise=True`, `FitResult.n_eff`); EasySpin does not, so its error bars are
+smaller for the same fit. The factor is approximate: it is too large for parameters whose effect on
+the spectrum oscillates within the correlation length. Coverage study in `torchspin/tests/test_fitstats.py` (`-m slow`;
+Gaussian line, N = 400, AR(1) noise with ρ = 0.8; fraction of nominal 95 % intervals that
+contain the true center / width):
+
+| Method | Datasets | Center | Width |
+|---|---|---|---|
+| `esfit` `ci95`, `correlated_noise=False` | 200 | 0.480 | 0.495 |
+| `esfit` `ci95`, default (N_eff) | 200 | 0.890 | 0.925 |
+| `fitstats.profile_likelihood` | 200 | 0.495 | 0.530 |
+| profile with `n_eff` | 200 | 0.925 | 0.945 |
+| `fitstats.residual_bootstrap` (moving block) | 100 | 0.850 | 0.900 |
+
+These are one synthetic case, not a general calibration. `profile_likelihood` is corrected only
+when `n_eff` is passed (`n_eff=result.n_eff`). The
+block bootstrap still under-covers somewhat at this correlation (fitting removes the
+low-frequency noise that drives the parameter variance); its test floor is 0.70.
+
+---
+
+## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (Unreleased)
+
+**Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
+stands for d_pert = prod(2I+1) levels of the perturbational nuclei, and the Mims amplitudes
+of one core line sum to d_pert, so torchspin divides the core Boltzmann (or `initState`)
+polarization by d_pert. EasySpin 6.0.x (`resfields.m`, Boltzmann and `initState` branches)
+divides by prod(2I+1) over *all* nuclei, core nuclei included, although those are already
+part of the normalized core populations; from the code, its hybrid spectrum should then be
+(2I_core+1)-fold weaker than its own matrix spectrum (4x for a 63Cu core). This is read from
+`resfields.m`, not yet confirmed by a MATLAB run. torchspin's hybrid matches its matrix
+result and is unchanged by uncoupled spectator nuclei. Shapes are unaffected; only absolute
+amplitude differs. At infinite temperature (no `Exp.Temperature`) both packages agree.
+
+**`ham_nz(sys, B)`.** torchspin returns `H = -(mux*B[0] + muy*B[1] + muz*B[2])`, as EasySpin's
+help text states and as `ham_ez`, `ham_oz` and `ham` do. EasySpin's code returns `+mu.B` for
+this call. The moment operators, `ham(sys, B)`, and all simulators agree with EasySpin.
+
+**Open: exactly degenerate nuclear sublevels in `Method='matrix'`.** Nuclei with *exactly*
+zero hyperfine coupling (or other exact degeneracies between nuclear sublevels) can lose or
+misdistribute up to ~15 % of single-crystal line intensity (~2 % powder) for two such 14N,
+because each resonance is evaluated with its own eigendecomposition and the basis inside a
+degenerate block is arbitrary. Physically coupled nuclei (degeneracy lifted at second order)
+are not affected in the validated cases. Workaround: remove uncoupled nuclei
+(`nucspinrmv`) or use `Method='hybrid'`.
+
+---
+
 ## `SpinSystem` input shapes follow EasySpin (0.9.15)
 
 The constructor accepts the short forms EasySpin's `validatespinsys.m` expands and expands

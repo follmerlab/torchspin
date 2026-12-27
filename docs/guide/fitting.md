@@ -85,8 +85,8 @@ at a noise level of 0.0097 in the documented example) but does not remove the st
 ## Uncertainties
 
 After a successful fit, esfit takes the Jacobian of the (target-transformed)
-residuals with respect to the varied parameters by central differences and
-computes the HC1 sandwich covariance,
+residuals with respect to the varied parameters (exact where the model has
+exact derivatives, central differences otherwise) and computes the HC1 sandwich covariance,
 `(J'J)^-1 J' diag(r^2) J (J'J)^-1 · n_data / (n_data - n_active)`, with `r`
 the residuals before the target transformation `T`.  For `'int'` and
 `'diff'` the middle term is `J' T diag(r^2) T' J`, which accounts for the
@@ -98,8 +98,31 @@ parameter that ends on a bound: the curvature does not define an error bar
 there, so it is held fixed in the covariance of the others.  The probes stay
 inside the bounds (one-sided differences at a bound), so a model is never
 evaluated at a value it may reject.
-`FitOptions(compute_uncertainties=False)` skips this (it costs
+`FitOptions(compute_uncertainties=False)` skips this (it costs up to
 2 × n_active extra simulations).
+
+Noise in EPR spectra is usually correlated between neighboring points
+(filtering, oversampling, baseline drift), so a spectrum holds less
+information than its number of points suggests.  esfit estimates the number of
+independent points, `FitResult.n_eff`, from the residuals and multiplies the
+covariance by `n_data / n_eff`.  A small `n_eff` can also mean that the model
+does not describe the data: look at the residuals.
+`FitOptions(correlated_noise=False)` treats all points as independent.
+
+For a closer look at one parameter use `profile_likelihood` (pass
+`n_eff=result.n_eff`; the interval can be asymmetric) or
+`residual_bootstrap`.
+
+## Several data sets, several minima, saved fits
+
+- **Global fit:** pass `data` as a list of arrays and return a list of the same
+  shapes from the model.  Every block gets its own scale and baseline;
+  `FitOptions.weights` weights them.
+- **Other minima:** `FitOptions(n_starts=8, seed=0)` repeats the fit from points
+  spread over the bounds and lists the other minima in `FitResult.alternatives`.
+- **Quantities that span decades:** `FitOptions(transforms={'Sys.tcorr': 'log'})`.
+- **Save and resume:** `result.save('fit.json')`, `FitResult.load('fit.json')`,
+  `esfit(..., resume=result)`; `reduce_bounds(result)` narrows the bounds.
 
 ## Budgets and stopping
 

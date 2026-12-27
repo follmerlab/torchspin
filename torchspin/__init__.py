@@ -62,7 +62,9 @@ from torchspin.constants import (BMAGN, BOLTZMANN, CLIGHT, EVOLT, GFREE, NMAGN, 
 from torchspin.convspec import convspec
 from torchspin.eprload import eprload, eprload_info
 from torchspin.eprsave import eprsave, eprsave_info
-from torchspin.esfit import esfit, FitOptions, FitResult
+from torchspin.esfit import esfit, FitOptions, FitResult, reduce_bounds
+from torchspin.fitstats import (profile_likelihood, residual_bootstrap,
+                                 effective_sample_size, correlation_corrected)
 from torchspin.experiment import Experiment, Options
 from torchspin.curry import curry
 from torchspin.fastmotion import fastmotion
@@ -116,6 +118,7 @@ from torchspin.spinsystem import SpinSystem, nucspinrmv, nucspinkeep, nucspinadd
 # B104: the public isotopologues is the EasySpin port (all isotope combinations,
 # natural or custom abundances); spinsystem.isotopologues is a legacy helper
 from torchspin.isotopologues import isotopologues
+from torchspin.easyspin_io import save_easyspin, load_easyspin
 from torchspin.sigeq import sigeq
 from torchspin.fdaxis import fdaxis
 from torchspin.plegendre import plegendre
@@ -143,6 +146,8 @@ __all__ = [
     'pepper_autograd',
     # Core
     'SpinSystem',
+    'save_easyspin',
+    'load_easyspin',
     'nucspinrmv',
     'nucspinkeep',
     'nucspinadd',
@@ -291,6 +296,11 @@ __all__ = [
     'esfit',
     'FitOptions',
     'FitResult',
+    'reduce_bounds',
+    'profile_likelihood',
+    'residual_bootstrap',
+    'effective_sample_size',
+    'correlation_corrected',
     # Batch simulation
     'batch_pepper',
     'batch_simulate',

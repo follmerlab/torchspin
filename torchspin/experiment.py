@@ -229,6 +229,52 @@ class Experiment:
     Orientations: Optional[object] = None        # (N, 2) [phi, theta] (rad), molecular frame; pepper, orisel
     OrientationWeights: Optional[object] = None  # (N,) weights, fraction of the sphere (default 1/N); pepper only
 
+    def to_dict(self) -> dict:
+        """Plain, JSON-serializable dict of the fields.
+
+        ``Experiment.from_dict(exp.to_dict())`` rebuilds an equal experiment.
+        ``None`` fields are omitted; ``Range``/``mwRange`` are omitted when
+        they were derived from ``CenterSweep``/``mwCenterSweep``.  Arrays
+        become nested lists, tuples ``{"__tuple__": [...]}``.
+
+        Returns
+        -------
+        dict
+
+        Raises
+        ------
+        TypeError
+            For a callable ``Ordering``, which has no plain representation.
+        """
+        from dataclasses import fields as _fields
+        from torchspin.easyspin_io import _jsonify
+        d = {}
+        for f in _fields(self):
+            v = getattr(self, f.name)
+            if v is None:
+                continue
+            if f.name == 'Range' and self.CenterSweep is not None:
+                continue
+            if f.name == 'mwRange' and self.mwCenterSweep is not None:
+                continue
+            d[f.name] = _jsonify(v)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'Experiment':
+        """Build an experiment from a dict made by :meth:`to_dict`.
+
+        Parameters
+        ----------
+        d : dict
+
+        Returns
+        -------
+        Experiment
+        """
+        from torchspin.easyspin_io import _unjsonify
+        return cls(**{k: _unjsonify(v) for k, v in d.items()})
+
     @property
     def is_freq_swept(self) -> bool:
         """True when Field and mwRange are both set (frequency-swept mode)."""

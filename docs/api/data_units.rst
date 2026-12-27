@@ -15,6 +15,8 @@ Data files
 
    eprload
    eprload_info
+   save_easyspin
+   load_easyspin
    eprsave
    eprsave_info
 
