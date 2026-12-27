@@ -8,6 +8,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **Eigendecompositions with gradients of matrices above 48x48 are 5-8 times faster at 8 threads** (200 matrices, 56x56 and 72x72): they now
+  use the thread pool with single-threaded BLAS, and on CUDA the size and memory limits, like those without gradients.
+  `differentiable_spectrum` uses the same routine. Results are unchanged.
 - **Compiled kernels for the powder projection and for small Hermitian eigenproblems**
   (`torchspin/_ckernels.c`, `torchspin._native`). The triangle and zone projections and the
   diagonalization of matrices up to 48 x 48 (energies and slopes at the field knots without
