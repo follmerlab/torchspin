@@ -209,8 +209,10 @@ def cardamom(
             f"The spin time step dtSpin ({dtSpin:g} s) must be a multiple of the trajectory time step "
             f"({'MDInput.dt' if par.Model == 'MD-direct' else 'dtSpatial'} = {dtSpatial:g} s).")
     dtSpatial = dtSpin / substeps
-    nStepsSpatial = nStepsSpin * substeps
+    # (the rounding of the quotient can draw one step more; kept, so that seeded results stay the same)
+    nStepsSpatial = max(nStepsSpin * substeps, int(np.ceil(nStepsSpin * dtSpin / dtSpatial)))
     if par.Model == 'MD-direct':
+        nStepsSpatial = nStepsSpin * substeps
         shape = np.shape(md.FrameTraj)
         if len(shape) != 4 or shape[2] < nStepsSpatial or shape[3] != par.nTraj:
             raise ValueError(

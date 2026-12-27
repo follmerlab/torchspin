@@ -1037,7 +1037,8 @@ def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fw
                 warnings.warn(
                     f"pepper: the powder grid (GridSize [{N}, ...]) is probably too coarse for this spin system and "
                     f"linewidth, and the spectrum may be wrong by several percent or more. Increase the first number of "
-                    f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]) and check with torchspin.grid_convergence.",
+                    f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]) and check with torchspin.grid_convergence. "
+                    "If refining does not help, energy levels cross between knots: see KNOWN_LIMITATIONS.md, B135.",
                     stacklevel=4)
                 return
 
