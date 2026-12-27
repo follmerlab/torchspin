@@ -553,6 +553,8 @@ class FitResult:
         Effective number of independent residuals used for the
         uncertainties (summed over the blocks of a global fit); ``n_data``
         with ``FitOptions.correlated_noise=False``. ``None`` as for ``pstd``.
+    punits : list of str or None
+        Units of the active parameters (``''`` if none or unknown).
     r_squared : float
         Coefficient of determination ``1 - SS_res / SS_tot`` of the
         untransformed residuals, ``SS_tot`` taken about the mean of the data
@@ -676,9 +678,20 @@ class FitResult:
     alternatives: Optional[list] = None      # other minima of a multi-start fit
     tie: Optional[dict] = None               # FitOptions.tie of the fit
     n_eff: Optional[float] = None            # effective number of independent residuals
+    punits: Optional[list] = None            # units of the active parameters ('' if none or unknown)
 
     _FORMAT = 'torchspin.FitResult'
     _FORMAT_VERSION = 1
+
+    def report(self) -> str:
+        """The fit as text: parameters with units, errors and 95 % intervals, fit quality, and
+        notes on what limits the result (parameters at a bound, strong correlations, correlated
+        residuals, other minima).  ``print(res)`` shows the same."""
+        from torchspin._fit_report import report
+        return report(self)
+
+    def __str__(self) -> str:
+        return self.report()
 
     def to_dict(self) -> dict:
         """A JSON-serializable dict of every field.
@@ -4580,6 +4593,8 @@ def esfit(
             n_failed_evals=tracker.n_failed_evals,
         )
         _finalize_result(result, param_handler, base_handler, tracker, options)
+        from torchspin._fit_report import parameter_units
+        result.punits = parameter_units(result.pnames, p0)
         if blocks is not None:
             # global fit: per-block arrays in the data blocks' shapes
             result.fit, result.fit_raw = blocks.split(result.fit), blocks.split(result.fit_raw)

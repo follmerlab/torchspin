@@ -20,7 +20,7 @@ default) and compares the two.
 >>> check.converged
 False
 >>> print(check)
-GridSize=[19, 4] vs [76, 4]: NOT converged (cosine 0.98957, amplitude ratio 0.9980)
+GridSize=[19, 4] vs [76, 4]: NOT converged (cosine 0.98954, amplitude ratio 1.0011)
 ```
 
 The default grid is not enough here.  Use the grid it suggests, and check

@@ -85,6 +85,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`load_cw`: from a Bruker CW file to data and `Experiment` in one call**, in mT and GHz, with cropping, averaging,
+  and a list of what the file does not say (temperature, harmonic, modulation). `eprload` is unchanged.
+- **`FitResult.report()`** (also `print(res)`): parameters with units, errors and 95 % intervals, and notes on what limits
+  the fit. New field `FitResult.punits`.
+- `Experiment` warns when `Range` looks like gauss or `mwFreq` like MHz or Hz.
+
 - **`chili` is differentiable, and `esfit` fits slow-motion spectra with exact derivatives.** Spin-system fields
   that require grad (g, A, D, ee and their frames, `lw`/`lwpp`, `tcorr`/`Diff` or their logarithms, `weight`) give a
   spectrum on the autograd graph; before, they raised an error. All derivatives come from one Lanczos run and agree
