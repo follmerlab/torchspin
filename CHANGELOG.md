@@ -6,6 +6,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **Compiled kernels for the powder projection and for small Hermitian eigenproblems**
+  (`torchspin/_ckernels.c`, `torchspin._native`). The triangle and zone projections and the
+  diagonalization of matrices up to 48 x 48 (energies and slopes at the field knots without
+  building the eigenvector batch) run in C, split over the cores by a thread pool that small
+  LAPACK calls could not use. On an 8-core laptop budget: nitroxide powder 67 -> 23 ms, Cu(II)
+  61 -> 18 ms, second-order perturbation 24 -> 5 ms, nitroxide gradient 130 -> 35 ms, levmar fit
+  522 -> 230 ms (1 thread: 2.3x, 2.4x, 2.8x, 2.8x, 2.2x). Spectra and gradients equal the previous ones
+  to 1.4e-10 of the maximum and do not depend on the thread count. **Differentiability is
+  unchanged:** the projection has a compiled backward, and `create_graph=True`, forward-mode AD
+  and `torch.func` transforms use the torch implementation, which stays as fallback and
+  reference. Without a C compiler torchspin installs and runs on that fallback;
+  `TORCHSPIN_NATIVE=0` selects it. Wheels are now platform-specific (one per platform, CPython >= 3.10).
+
+### Fixed
+
+- **Gradient of the projection with a vertex exactly on an axis point** (B140). When the edge of
+  a zone (axial grids), or two coincident vertices of a triangle, fell exactly on a point of the
+  field axis, the derivative with respect to that position was wrong (its overlap term was counted 1.5 times).
+  Spectra were not affected.
+
 ## [1.0.0] — 2026-12-03
 
 ### Changed

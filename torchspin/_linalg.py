@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
+from torchspin import _native
 from torchspin.parallel import inner_threads
 
 _MIN_BATCH = 32            # below this the pool overhead is not worth it
@@ -173,6 +174,17 @@ def _safe(fn, np_fn):
 
 
 _safe_eigh = _safe(torch.linalg.eigh, np.linalg.eigh)
+
+
+def _native_eigh(H: torch.Tensor):
+    """Compiled solver for batches of small complex matrices (its own thread pool scales
+    with the cores, which LAPACK calls on small matrices do not); None: use LAPACK."""
+    if (H.dtype == torch.complex128 and H.ndim >= 3 and 2 <= H.shape[-1] <= _native.EIGH_MAX_DIM
+            and H.numel() > 0 and _native.usable(H)):
+        return _native.eigh(H)
+    return None
+
+
 _safe_eigvalsh = _safe(torch.linalg.eigvalsh, np.linalg.eigvalsh)
 
 
@@ -214,7 +226,7 @@ class _EighDegenerateSafe(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, H):
-        L, V = _safe_eigh(H)
+        L, V = _native_eigh(H) or _safe_eigh(H)
         ctx.save_for_backward(L, V)
         return L, V
 
@@ -272,6 +284,9 @@ def eigh(H: torch.Tensor):
             return _cuda_chunked(_safe_eigh, H)
         E, V = eigh(H.cpu())
         return E.to(H.device), V.to(H.device)
+    res = _native_eigh(H)
+    if res is not None:
+        return res
     res = _pooled(_safe_eigh, H)
     if isinstance(res, tuple):
         return res

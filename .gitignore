@@ -27,3 +27,7 @@ scratch/
 docs/_build/
 docs/api/generated/
 docs/tutorials/*.ipynb
+
+# compiled kernels, built in place
+torchspin/_ckernels*.so
+torchspin/_ckernels*.pyd

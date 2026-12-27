@@ -24,6 +24,7 @@ from typing import Optional
 
 import torch
 
+from torchspin import _native
 from torchspin._linalg import eigh
 from torchspin.experiment import Experiment, Options
 from torchspin.spinsystem import SpinSystem
@@ -316,6 +317,11 @@ def resfields_batch(
     def _diag_at(Bk: torch.Tensor):
         """Energies (M, nB, n), slopes dE/dB (M, nB, n) and, when resonance eigenvectors
         are interpolated, eigenvectors (M, nB, n, n) at fields Bk (nB,)."""
+        if not has_ho and not interp and 2 <= dim <= _native.EIGH_MAX_DIM and _native.usable(H0_s, muzL_s, Bk):
+            res = _native.levels(H0_s, torch.stack([op.detach().to(_cdt) for op in (mux, muy, muz)]),
+                                 torch.stack([n_x.view(M), n_y.view(M), n_z.view(M)], dim=1), Bk)
+            if res is not None:
+                return res[0], res[1], None
         per = max(1, int(_chunk_elems // (M * dim * dim)))
         Es, Ds, Vs = [], [], []
         for b0 in range(0, Bk.numel(), per):
