@@ -19,6 +19,7 @@ input requires grad.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import math
 import threading
@@ -1002,26 +1003,26 @@ def _nested_grid(symmetry: str, N: int):
     return M, vc, vf, idx.numpy(), step
 
 
-def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm) -> None:
-    """Warn when the resonance positions are too curved for the knots of the powder grid (B144).
+def _grid_miss(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm, stop_at: float = np.inf) -> float:
+    """How far the resonance positions are from what the knots of the powder grid resolve (B144);
+    above 1 the grid is probably too coarse.
 
     Every slot is interpolated from every 2nd (or 3rd) knot and compared with the knots left out.
     The largest miss inside the field range, over the peak-to-peak width of the line there and
     scaled to a step of two knots (cubic interpolation: step**4), is the criterion.  It measures
     the interpolation error itself, not the field step between knots, which says little (see
     ``torchspin.gridcheck``).  Over 423 random systems (S = 1/2 to 5/2, with and without strain) on the
-    default grid, one warning was for a spectrum less than 1 % wrong, and three spectra more than
-    3 % wrong (at most 7.3 % of the maximum) went without one.
-
-    The text does not depend on the parameters, so a fit shows it once.
+    default grid, one value above 1 was for a spectrum less than 1 % wrong, and three spectra more than
+    3 % wrong (at most 7.3 % of the maximum) stayed below 1.
     """
     nested = _nested_grid(symmetry, N)
     if nested is None or not slot_B:
-        return
+        return 0.0
     M, vc, vf, idx, step = nested
     peak = [np.nanmax(np.abs(i)) if np.isfinite(i).any() else 0.0 for i in slot_I]
     width0 = fwhm[0] / 1.17741 + fwhm[1] / 1.73205
     limit = _COARSE_GRID_LIMIT * (step / 2) ** 4
+    worst = 0.0
     for k, B in enumerate(slot_B):
         if peak[k] < 0.05 * max(peak):
             continue
@@ -1032,15 +1033,141 @@ def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fw
         if B_i is None:
             continue
         width = width0 if slot_W is None else np.hypot(width0, np.nan_to_num(slot_W[k]) / 1.17741)
-        with np.errstate(invalid='ignore'):
-            if np.any(inside & (np.abs(B_i - B) > limit * width)):
+        miss = np.where(inside, np.abs(B_i - B) / (limit * width), 0.0)
+        worst = max(worst, float(np.nanmax(miss, initial=0.0)))
+        if worst > stop_at:
+            break
+    return worst
+
+
+# While pepper looks for the grid of GridSize='adaptive': list that collects _grid_miss values
+_GRID_PROBE: contextvars.ContextVar = contextvars.ContextVar('torchspin_grid_probe', default=None)
+
+
+def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm) -> None:
+    """Warn when :func:`_grid_miss` finds the powder grid too coarse (B144).  The text does not
+    depend on the parameters, so a fit shows it once."""
+    probe = _GRID_PROBE.get()
+    if probe is not None:
+        probe.append((_grid_miss(slot_B, slot_I, slot_W, symmetry, N, x_range, fwhm), symmetry))
+        return
+    if _grid_miss(slot_B, slot_I, slot_W, symmetry, N, x_range, fwhm, stop_at=1.0) > 1.0:
+        warnings.warn(
+            f"pepper: the powder grid (GridSize [{N}, ...]) is probably too coarse for this spin system and "
+            f"linewidth, and the spectrum may be wrong by several percent or more. Increase the first number of "
+            f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]), or use GridSize='adaptive', and check with "
+            "torchspin.grid_convergence. "
+            "If refining does not help, energy levels cross between knots: see KNOWN_LIMITATIONS.md, B135.",
+            stacklevel=4)
+
+
+# GridSize='adaptive': coarse knots tried in turn, the largest number of orientations, the
+# _grid_miss below which a grid is accepted at once, and the change of the spectrum from one grid
+# to the next (relative to its maximum) below which the finer one is accepted
+_ADAPTIVE_KNOTS = (19, 31, 61, 91, 121, 181)
+_ADAPTIVE_MAX_ORIENTATIONS = 8000
+_ADAPTIVE_MISS = 0.2
+_ADAPTIVE_CHANGE = 0.01
+# list that collects the grids chosen (adaptive_grid_size)
+_GRID_CHOICES: contextvars.ContextVar = contextvars.ContextVar('torchspin_grid_choices', default=None)
+
+
+def _pepper_adaptive(sys: SpinSystem, exp: Experiment, opt: Options) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`_pepper_single` with ``GridSize='adaptive'``.
+
+    Starts from the default grid. A grid whose knots resolve the resonance positions
+    (:func:`_grid_miss`) is accepted without a second simulation; otherwise the grid is refined
+    until the spectrum stops changing."""
+    from dataclasses import replace
+    previous, change = None, None
+    for k, N in enumerate(_ADAPTIVE_KNOTS):
+        token = _GRID_PROBE.set([])
+        try:
+            B, spec = _pepper_single(sys, exp, replace(opt, GridSize=[N, 4]))
+            probe = _GRID_PROBE.get()
+        finally:
+            _GRID_PROBE.reset(token)
+        done = not probe or max(m for m, _ in probe) <= _ADAPTIVE_MISS      # no probe: no powder grid
+        if not done and previous is not None and previous[1].shape == spec.shape and torch.equal(previous[0], B):
+            change = float((spec - previous[1]).abs().max() / spec.abs().max().clamp_min(1e-300))
+            done = change <= _ADAPTIVE_CHANGE
+        if done:
+            break
+        if k + 1 == len(_ADAPTIVE_KNOTS) or \
+                len(sphgrid(probe[0][1], _ADAPTIVE_KNOTS[k + 1])[0]) > _ADAPTIVE_MAX_ORIENTATIONS:
+            if change is None or change > 3 * _ADAPTIVE_CHANGE:
                 warnings.warn(
-                    f"pepper: the powder grid (GridSize [{N}, ...]) is probably too coarse for this spin system and "
-                    f"linewidth, and the spectrum may be wrong by several percent or more. Increase the first number of "
-                    f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]) and check with torchspin.grid_convergence. "
-                    "If refining does not help, energy levels cross between knots: see KNOWN_LIMITATIONS.md, B135.",
-                    stacklevel=4)
-                return
+                    "pepper: GridSize='adaptive' stopped at its finest grid before the spectrum had settled; it may "
+                    "be wrong by several percent. Check with torchspin.grid_convergence and an explicit GridSize. "
+                    "Where energy levels cross between knots, refining helps only slowly: see KNOWN_LIMITATIONS.md, "
+                    "B135.", stacklevel=3)
+            break
+        previous = (B, spec)
+    choices = _GRID_CHOICES.get()
+    if choices is not None:
+        choices.append(N)
+    return B, spec
+
+
+def _detached(obj):
+    """Copy of a spin system or experiment (or a list of them) with its tensors off the graph."""
+    import copy
+
+    def strip(v):
+        if torch.is_tensor(v):
+            return v.detach()
+        if isinstance(v, dict):
+            return {k: strip(u) for k, u in v.items()}
+        if type(v) in (list, tuple):
+            return type(v)(strip(u) for u in v)
+        return v
+    if isinstance(obj, (list, tuple)):
+        return [_detached(o) for o in obj]
+    out = copy.copy(obj)
+    for name, v in vars(obj).items():
+        object.__setattr__(out, name, strip(v))
+    return out
+
+
+def adaptive_grid_size(sys, exp: Experiment, opt: Optional[Options] = None) -> list:
+    """The powder grid ``GridSize='adaptive'`` chooses for a simulation, as ``[N, 4]``.
+
+    Use it to keep the grid fixed over several simulations, for example inside a model function
+    for :func:`~torchspin.esfit`: a grid that changes from one evaluation to the next makes the
+    spectrum jump. (A fit of ``pepper`` with ``p0['Opt'] = Options(GridSize='adaptive')`` does this
+    by itself.)
+
+    Parameters
+    ----------
+    sys : SpinSystem or list of SpinSystem
+        As for :func:`pepper`; for several components or isotopologues the finest grid any of them needs.
+    exp : Experiment
+        As for :func:`pepper`.
+    opt : Options, optional
+        Options of the simulation; ``GridSize`` is ignored.
+
+    Returns
+    -------
+    list of int
+        ``[N, 4]``, at least ``[19, 4]``.
+
+    Examples
+    --------
+    >>> from torchspin import SpinSystem, Experiment, adaptive_grid_size
+    >>> exp = Experiment(mwFreq=9.5, Range=[250, 360], nPoints=1024)
+    >>> adaptive_grid_size(SpinSystem(S=0.5, g=[2.05, 2.05, 2.25], lwpp=2.0), exp)
+    [19, 4]
+    >>> adaptive_grid_size(SpinSystem(S=0.5, g=[2.05, 2.05, 2.25], Nucs='63Cu',
+    ...                               A=[50, 50, 600], lwpp=0.4), exp)[0] > 19
+    True
+    """
+    from dataclasses import replace
+    token = _GRID_CHOICES.set([])
+    try:
+        pepper(_detached(sys), _detached(exp), replace(opt if opt is not None else Options(), GridSize='adaptive'))
+        return [max(_GRID_CHOICES.get(), default=_ADAPTIVE_KNOTS[0]), 4]
+    finally:
+        _GRID_CHOICES.reset(token)
 
 
 def _facets(symmetry: str, N: int, theta_sym: torch.Tensor, ordering=None):
@@ -1811,7 +1938,11 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
     # Inputs on the autograd graph: run the differentiable forward path, as
     # garlic does, instead of returning a silently detached spectrum.
     from torchspin.autograd import inputs_require_grad
+    adaptive = opt_.GridSize == 'adaptive'
     if inputs_require_grad(sys_or_list, exp):
+        if adaptive:                                 # the grid is chosen off the graph
+            from dataclasses import replace
+            opt_ = replace(opt_, GridSize=adaptive_grid_size(sys_or_list, exp, opt_))
         from torchspin.pepper_autograd import pepper_autograd
         try:
             return pepper_autograd(sys_or_list, exp, opt_)
@@ -1846,7 +1977,7 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
             )
         spec = None
         for wb, sys_b in blocks:
-            B_out, sb = _pepper_single(sys_b, exp, opt_)
+            B_out, sb = (_pepper_adaptive if adaptive else _pepper_single)(sys_b, exp, opt_)
             spec = wb * sb if spec is None else spec + wb * sb
         rows.append(w * spec)
     if str(getattr(opt_, 'separate', '')) in ('components', 'transitions', 'orientations', 'sites'):

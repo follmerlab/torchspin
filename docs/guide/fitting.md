@@ -126,6 +126,10 @@ For a closer look at one parameter use `profile_likelihood` (pass
   `{'Sys[1].lwpp': 'Sys[0].lwpp'}` gives two components one line width;
   `{'p2': ('p0', 1.5)}` keeps a ratio.  The number of free parameters, the
   fit time and the uncertainties all follow.
+- **Powder grid:** with `p0['Opt'] = Options(GridSize='adaptive')` esfit chooses
+  a grid that resolves the spectrum, keeps it during the fit and checks it at
+  the result.  In your own model use a fixed grid; `adaptive_grid_size(sys, exp)`
+  finds one.
 - **Your own model:** if it computes with torch operations (or calls `pepper`)
   and returns a tensor, esfit uses exact derivatives for it as well.
 - **Quantities that span decades:** `FitOptions(transforms={'Sys.tcorr': 'log'})`.
