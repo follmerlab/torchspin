@@ -187,7 +187,7 @@ the record of this.
 
 ## Pepper matrix method: spectra with several nuclei are not smooth in the parameters (B135, reduced)
 
-**Unreleased: most of this is fixed.** The largest part came from the transition pre-selection, which followed
+**Since 1.1.0 most of this is fixed.** The largest part came from the transition pre-selection, which followed
 EasySpin (level pairs tested at a few fixed orientations, at the center field). `pepper` and its differentiable
 route now test them at every knot of the powder grid and at 1/6, 1/2 and 5/6 of the field range, so the intensity
 is no longer lost. Deliberate deviation from EasySpin; `Options(TransitionGrid='easyspin')` gives its selection.
@@ -308,7 +308,7 @@ dimensions 56, 40, 24 and 8 in place of 216).
   default one by the amounts above.
 - The steps of the section above (B135) remain inside the blocks.
 
-## `esfit` uncertainties with correlated residuals (measured, Unreleased)
+## `esfit` uncertainties with correlated residuals (measured, 1.1.0)
 
 The Jacobian + HC1 sandwich behind `esfit`'s `pstd`/`ci95` assumes independent residuals. EPR residuals
 are usually correlated (filtering, oversampling, baseline drift, model error), and then those
@@ -334,7 +334,7 @@ low-frequency noise that drives the parameter variance); its test floor is 0.70.
 
 ---
 
-## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (Unreleased)
+## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (1.1.0)
 
 **Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
 stands for d_pert = prod(2I+1) levels of the perturbational nuclei, and the Mims amplitudes
