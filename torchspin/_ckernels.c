@@ -168,6 +168,78 @@ API void ts_triangles_vjp(i64 T, const i64 *tri, const double *areas, i64 S, i64
     }
 }
 
+/* Forward derivative of a segment: the density changes linearly in between and mass enters
+ * at a (density va moving by da) and leaves at b. */
+static void segment_jvp(double *spec, i64 n, double a, double b, double va, double vb,
+                        double da, double db, double dva, double dvb)
+{
+    double w = b - a, r;
+    if (!(w > 0.0)) { point(spec, n, a, 0.5 * (va + vb) * (db - da)); return; }
+    r = (vb - va) / w;
+    segment(spec, n, a, b, dva - r * da, dvb - r * db);
+    point(spec, n, a, -va * da);
+    point(spec, n, b, vb * db);
+}
+
+static inline void point_jvp(double *spec, i64 n, double u, double m, double du, double dm)
+{
+    double f = floor(u);
+    point(spec, n, u, dm);
+    if (f >= 0.0 && f < (double)n) spec[(i64)f] -= m * du;
+    if (f + 1.0 >= 0.0 && f + 1.0 < (double)n) spec[(i64)f + 1] += m * du;
+}
+
+/* Jacobian-vector product: tangents dfun, damp (S, K), dareas (T,); adds to dspec (n,). */
+API void ts_triangles_jvp(i64 T, const i64 *tri, const double *areas, i64 S, i64 K, const double *fun,
+                          const double *amp, double x0, double delta, i64 n, const double *dfun,
+                          const double *damp, const double *dareas, double *dspec)
+{
+    i64 s, t;
+    for (s = 0; s < S; s++) {
+        const double *F = fun + s * K, *A = amp + s * K, *dF = dfun + s * K, *dA = damp + s * K;
+        for (t = 0; t < T; t++) {
+            const i64 *v = tri + 3 * t;
+            double p[3], d0, d1, d2, m, dm, am, W, h, dh; int o[3] = {0, 1, 2};
+            p[0] = F[v[0]]; p[1] = F[v[1]]; p[2] = F[v[2]];
+            if (p[0] != p[0] || p[1] != p[1] || p[2] != p[2]) continue;
+            am = (A[v[0]] + A[v[1]] + A[v[2]]) / 3.0;
+            m = am * areas[t] / delta;
+            dm = ((dA[v[0]] + dA[v[1]] + dA[v[2]]) / 3.0 * areas[t] + am * dareas[t]) / delta;
+            p[0] = (p[0] - x0) / delta; p[1] = (p[1] - x0) / delta; p[2] = (p[2] - x0) / delta;
+            sort3(p, o);
+            d0 = dF[v[o[0]]] / delta; d1 = dF[v[o[1]]] / delta; d2 = dF[v[o[2]]] / delta;
+            if (floor(p[0]) == floor(p[2])) {
+                point_jvp(dspec, n, (p[0] + p[1] + p[2]) / 3.0, m, (d0 + d1 + d2) / 3.0, dm);
+                continue;
+            }
+            W = p[2] - p[0]; h = 2.0 * m / W; dh = (2.0 * dm - h * (d2 - d0)) / W;
+            segment_jvp(dspec, n, p[0], p[1], 0.0, h, d0, d1, 0.0, dh);
+            segment_jvp(dspec, n, p[1], p[2], h, 0.0, d1, d2, dh, 0.0);
+        }
+    }
+}
+
+API void ts_zones_jvp(i64 S, i64 K, i64 KA, i64 Z, const double *pos, const double *amp, const double *w,
+                      double x0, double delta, i64 n, const double *dpos, const double *damp, const double *dw,
+                      double *dspec)
+{
+    i64 s, z;
+    for (s = 0; s < S; s++) for (z = 0; z < Z; z++) {
+        i64 ip = s * K + z, iq = ip + 1, t;
+        double p = pos[ip], q = pos[iq], am, dam, m, dm, a, b, da, db, h, dh;
+        if (p != p || q != q) continue;
+        if (p > q) { t = ip; ip = iq; iq = t; }
+        am = KA == 1 ? amp[s] : (amp[s * K + z] + amp[s * K + z + 1]) / 2.0;
+        dam = KA == 1 ? damp[s] : (damp[s * K + z] + damp[s * K + z + 1]) / 2.0;
+        m = am * w[z] / delta; dm = (dam * w[z] + am * dw[z]) / delta;
+        a = (pos[ip] - x0) / delta; b = (pos[iq] - x0) / delta;
+        da = dpos[ip] / delta; db = dpos[iq] / delta;
+        if (floor(a) == floor(b)) { point_jvp(dspec, n, 0.5 * (a + b), m, 0.5 * (da + db), dm); continue; }
+        h = m / (b - a); dh = (dm - h * (db - da)) / (b - a);
+        segment_jvp(dspec, n, a, b, h, h, da, db, dh, dh);
+    }
+}
+
 /* pos: (S, K); amp: (S, K) or (S, 1) (KA = 1); w: (Z,), Z <= K - 1. */
 API void ts_zones(i64 S, i64 K, i64 KA, i64 Z, const double *pos, const double *amp, const double *w,
                   double x0, double delta, i64 n, double *spec)

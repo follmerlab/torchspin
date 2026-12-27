@@ -4,8 +4,8 @@ Every kernel has a torch implementation that remains the reference and the fallb
 the extension was not built, on CUDA, for other dtypes, or with ``ENABLED = False``
 (environment ``TORCHSPIN_NATIVE=0``), the callers run the torch code.
 
-Differentiability: a kernel that can sit on the autograd graph has a compiled backward.  A
-backward that must itself be differentiable (``create_graph=True``), forward-mode AD and
+Differentiability: a kernel that can sit on the autograd graph has a compiled backward, and
+a compiled forward derivative for Jacobians.  True second derivatives, forward-mode AD and
 ``torch.func`` transforms use the torch implementation, so every derivative the torch code
 offers stays available.
 
@@ -14,8 +14,10 @@ handled on its own, so results do not depend on the number of threads.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -45,6 +47,8 @@ def _load():
                 ('ts_triangles_vjp', [_I, _P, _P, _I, _I, _P, _P, _D, _D, _I, _P, _P, _P, _P], None),
                 ('ts_zones', [_I, _I, _I, _I, _P, _P, _P, _D, _D, _I, _P], None),
                 ('ts_zones_vjp', [_I, _I, _I, _I, _P, _P, _P, _D, _D, _I, _P, _P, _P, _P], None),
+                ('ts_triangles_jvp', [_I, _P, _P, _I, _I, _P, _P, _D, _D, _I, _P, _P, _P, _P], None),
+                ('ts_zones_jvp', [_I, _I, _I, _I, _P, _P, _P, _D, _D, _I, _P, _P, _P, _P], None),
                 ('ts_eigh', [_I, _I, _P, _P, _P], _I),
                 ('ts_levels', [_I, _I, _I, _P, _P, _P, _P, _P, _P], _I)):
             f = getattr(lib, name)
@@ -125,73 +129,131 @@ def _dense(*ts):
     return tuple(t.detach().contiguous() for t in ts)
 
 
-def _torch_vjp(ref, inputs, needs, g):
-    """Differentiable backward: the VJP of the torch reference, kept on the graph."""
-    act = [t for t, k in zip(inputs, needs) if k]
-    with torch.enable_grad():
-        out = ref(*inputs)
-        gr = iter(torch.autograd.grad(out, act, g, create_graph=True, allow_unused=True))
-    return tuple(next(gr) if k else None for k in needs)
+def _any(t, like):
+    return torch.zeros_like(like) if t is None else t.detach().contiguous()
 
 
-class _Triangles(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, fun, amp, areas, tri, x0, delta, n):
-        ctx.save_for_backward(fun, amp, areas, tri)
-        ctx.par = (x0, delta, n)
-        f, a, w, t = _dense(fun, amp, areas, tri)
-        spec = torch.zeros(n, dtype=_F64)
-        _lib.ts_triangles(t.shape[0], t.data_ptr(), w.data_ptr(), f.shape[0], f.shape[1], f.data_ptr(),
-                          a.data_ptr(), x0, delta, n, spec.data_ptr())
+class _Kernel:
+    """One projection: its compiled value, VJP and JVP, and the torch reference.
+
+    ``x`` = (positions, amplitudes, weights) are the differentiable inputs, ``c`` =
+    (tri or None, x0, delta, n) the constants."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def _head(self, x, c):
+        p, a, w = x
+        if self.name == 'triangles':
+            return (c[0].shape[0], c[0].data_ptr(), w.data_ptr(), p.shape[0], p.shape[1], p.data_ptr(),
+                    a.data_ptr(), *c[1:])
+        return (p.shape[0], p.shape[1], a.shape[1], w.shape[0], p.data_ptr(), a.data_ptr(), w.data_ptr(), *c[1:])
+
+    def value(self, x, c):
+        x = _dense(*x)
+        spec = torch.zeros(c[3], dtype=_F64)
+        getattr(_lib, f'ts_{self.name}')(*self._head(x, c), spec.data_ptr())
         return spec
+
+    def vjp(self, x, g, c):
+        x = _dense(*x)
+        g = g.detach().contiguous()
+        out = tuple(torch.zeros_like(t) for t in x)
+        getattr(_lib, f'ts_{self.name}_vjp')(*self._head(x, c), g.data_ptr(), *(t.data_ptr() for t in out))
+        return out
+
+    def jvp(self, x, dx, c):
+        x = _dense(*x)
+        dx = [_any(d, t) for d, t in zip(dx, x)]
+        spec = torch.zeros(c[3], dtype=_F64)
+        getattr(_lib, f'ts_{self.name}_jvp')(*self._head(x, c), *(d.data_ptr() for d in dx), spec.data_ptr())
+        return spec
+
+    def reference(self, x, c):
+        from torchspin import _projection as pj
+        if self.name == 'triangles':
+            return pj._projecttriangles_torch(c[0], x[2], x[0], x[1], *c[1:])
+        return pj._projectzones_torch(*x, *c[1:])
+
+
+_KERNELS = {k: _Kernel(k) for k in ('triangles', 'zones')}
+
+
+_mode = threading.local()
+
+
+@contextlib.contextmanager
+def cotangent_only():
+    """Inside, a double backward differentiates the projection's VJP with respect to the
+    cotangent only (:func:`torchspin._jacobian.jacobian`, which asks for nothing else).
+    torch marks every input of a custom function as needed whatever ``inputs=`` says, so
+    the second derivatives would otherwise be computed and thrown away."""
+    prev = getattr(_mode, 'cotangent_only', False)
+    _mode.cotangent_only = True
+    try:
+        yield
+    finally:
+        _mode.cotangent_only = prev
+
+
+class _Project(torch.autograd.Function):
+    """Projection on the graph.  Backward: :class:`_ProjectVJP`, itself differentiable."""
+
+    @staticmethod
+    def forward(ctx, p, a, w, kernel, tri, x0, delta, n):
+        ctx.save_for_backward(p, a, w, tri)
+        ctx.par = (kernel, x0, delta, n)
+        return kernel.value((p, a, w), (tri, x0, delta, n))
 
     @staticmethod
     def backward(ctx, g):
-        fun, amp, areas, tri = ctx.saved_tensors
-        x0, delta, n = ctx.par
-        if torch.is_grad_enabled():
-            from torchspin._projection import _projecttriangles_torch as ref
-            return _torch_vjp(lambda f, a, w: ref(tri, w, f, a, x0, delta, n), (fun, amp, areas),
-                              ctx.needs_input_grad[:3], g) + (None,) * 4
-        f, a, w, t, g = _dense(fun, amp, areas, tri, g)
-        gf, ga, gw = torch.zeros_like(f), torch.zeros_like(a), torch.zeros_like(w)
-        _lib.ts_triangles_vjp(t.shape[0], t.data_ptr(), w.data_ptr(), f.shape[0], f.shape[1], f.data_ptr(),
-                              a.data_ptr(), x0, delta, n, g.data_ptr(), gf.data_ptr(), ga.data_ptr(),
-                              gw.data_ptr())
-        return gf, ga, gw, None, None, None, None
+        p, a, w, tri = ctx.saved_tensors
+        kernel, *c = ctx.par
+        return (*_ProjectVJP.apply(p, a, w, g, kernel, tri, *c), None, None, None, None, None)
 
 
-class _Zones(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, pos, amp, w, x0, delta, n):
-        ctx.save_for_backward(pos, amp, w)
-        ctx.par = (x0, delta, n)
-        p, a, z = _dense(pos, amp, w)
-        spec = torch.zeros(n, dtype=_F64)
-        _lib.ts_zones(p.shape[0], p.shape[1], a.shape[1], z.shape[0], p.data_ptr(), a.data_ptr(), z.data_ptr(),
-                      x0, delta, n, spec.data_ptr())
-        return spec
+class _ProjectVJP(torch.autograd.Function):
+    """The compiled VJP as a function of the inputs and the cotangent ``g``.  Its derivative
+    with respect to ``g`` is the compiled JVP (Jacobians by double backward,
+    :mod:`torchspin._jacobian`); second derivatives with respect to the positions,
+    amplitudes and weights, and everything beyond, go through the torch reference."""
 
     @staticmethod
-    def backward(ctx, g):
-        pos, amp, w = ctx.saved_tensors
-        x0, delta, n = ctx.par
-        if torch.is_grad_enabled():
-            from torchspin._projection import _projectzones_torch as ref
-            return _torch_vjp(lambda p, a, z: ref(p, a, z, x0, delta, n), (pos, amp, w),
-                              ctx.needs_input_grad[:3], g) + (None,) * 3
-        p, a, z, g = _dense(pos, amp, w, g)
-        gp, ga, gz = torch.zeros_like(p), torch.zeros_like(a), torch.zeros_like(z)
-        _lib.ts_zones_vjp(p.shape[0], p.shape[1], a.shape[1], z.shape[0], p.data_ptr(), a.data_ptr(),
-                          z.data_ptr(), x0, delta, n, g.data_ptr(), gp.data_ptr(), ga.data_ptr(), gz.data_ptr())
-        return gp, ga, gz, None, None, None
+    def forward(ctx, p, a, w, g, kernel, tri, x0, delta, n):
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(p, a, w, g, tri)
+        ctx.par = (kernel, x0, delta, n)
+        return kernel.vjp((p, a, w), g, (tri, x0, delta, n))
+
+    @staticmethod
+    def backward(ctx, *u):
+        *x, g, tri = ctx.saved_tensors
+        kernel, *c = ctx.par
+        c = (tri, *c)
+        need = ctx.needs_input_grad[:4]
+        none = (None,) * 5
+        if all(t is None for t in u) or not any(need):
+            return (None,) * 4 + none
+        if (getattr(_mode, 'cotangent_only', False) or not any(need[:3])) and not torch.is_grad_enabled():
+            return (None, None, None, kernel.jvp(x, u, c)) + none
+        again = torch.is_grad_enabled()
+        with torch.enable_grad():
+            # aliases: a gradient with respect to one must not run through the history of another
+            v = [t.view_as(t) if t.requires_grad else t.detach().requires_grad_() for t in (*x, g)]
+            first = torch.autograd.grad(kernel.reference(v[:3], c), v[:3], v[3], create_graph=True,
+                                        allow_unused=True)
+            pairs = [(f, t) for f, t in zip(first, u) if f is not None and t is not None and f.requires_grad]
+            act = [t for t, k in zip(v, need) if k]
+            res = iter(torch.autograd.grad([f for f, _ in pairs], act, [t for _, t in pairs], create_graph=again,
+                                           allow_unused=True)) if pairs else iter([None] * len(act))
+        return tuple(next(res) if k else None for k in need) + none
 
 
 def triangles(tri, areas, fun, amp, x0: float, delta: float, n: int) -> torch.Tensor:
     """Compiled :func:`torchspin._projection.projecttriangles_t`."""
-    return _Triangles.apply(fun, amp, areas, tri, float(x0), float(delta), int(n))
+    return _Project.apply(fun, amp, areas, _KERNELS['triangles'], tri.contiguous(), float(x0), float(delta), int(n))
 
 
 def zones(pos, amp, w, x0: float, delta: float, n: int) -> torch.Tensor:
     """Compiled :func:`torchspin._projection.projectzones_t`."""
-    return _Zones.apply(pos, amp, w, float(x0), float(delta), int(n))
+    return _Project.apply(pos, amp, w, _KERNELS['zones'], None, float(x0), float(delta), int(n))
