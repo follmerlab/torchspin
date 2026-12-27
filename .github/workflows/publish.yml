@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    name: Build distribution
+    name: Build sdist, check version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,8 +37,8 @@ jobs:
             exit 1
           fi
 
-      - name: Build sdist and wheel
-        run: python -m build
+      - name: Build sdist
+        run: python -m build --sdist
 
       - name: Validate metadata
         run: twine check dist/*
@@ -46,12 +46,38 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-sdist
           path: dist/
+
+  wheels:
+    name: Wheels (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # One stable-ABI wheel per platform (compiled kernels, setup.py). The extension is
+      # optional at install time, so check here that it is really in the wheel.
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v3.2.1
+        env:
+          CIBW_BUILD: "cp310-*"
+          CIBW_SKIP: "*-musllinux_* *-win32 *-manylinux_i686"
+          CIBW_TEST_COMMAND: >-
+            python -c "import torchspin._ckernels as k, ctypes; ctypes.CDLL(k.__file__).ts_eigh"
+          CIBW_TEST_SKIP: "*-macosx_x86_64"   # no torch wheels for Intel Macs any more
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
 
   publish-testpypi:
     name: Publish to TestPyPI
-    needs: build
+    needs: [build, wheels]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
@@ -63,7 +89,8 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist/
 
       - name: Publish to TestPyPI
@@ -73,7 +100,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build
+    needs: [build, wheels]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
@@ -85,7 +112,8 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist/
 
       - name: Publish to PyPI
