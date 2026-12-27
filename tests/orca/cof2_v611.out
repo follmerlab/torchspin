@@ -1,0 +1,1347 @@
+
+                                 *****************
+                                 * O   R   C   A *
+                                 *****************
+
+                                            #,                                       
+                                            ###                                      
+                                            ####                                     
+                                            #####                                    
+                                            ######                                   
+                                           ########,                                 
+                                     ,,################,,,,,                         
+                               ,,#################################,,                 
+                          ,,##########################################,,             
+                       ,#########################################, ''#####,          
+                    ,#############################################,,   '####,        
+                  ,##################################################,,,,####,       
+                ,###########''''           ''''###############################       
+              ,#####''   ,,,,##########,,,,          '''####'''          '####       
+            ,##' ,,,,###########################,,,                        '##       
+           ' ,,###''''                  '''############,,,                           
+         ,,##''                                '''############,,,,        ,,,,,,###''
+      ,#''                                            '''#######################'''  
+     '                                                          ''''####''''         
+             ,#######,   #######,   ,#######,      ##                                
+            ,#'     '#,  ##    ##  ,#'     '#,    #''#        ,####,    ,#,          
+            ##       ##  ##   ,#'  ##            #'  '#       #'       ,# #          
+            ##       ##  #######   ##           ,######,      #####,      #          
+            '#,     ,#'  ##    ##  '#,     ,#' ,#      #,     #,   #      #          
+             '#######'   ##     ##  '#######'  #'      '#     '####' #    #          
+
+
+
+                #########################################################
+                #                        -***-                          #
+                #          Department of theory and spectroscopy        #
+                #                                                       #
+                #                      Frank Neese                      #
+                #                                                       #
+                #     Directorship, Architecture, Infrastructure        #
+                #                    SHARK, DRIVERS                     #
+                #        Core code/Algorithms in most modules           #
+                #                                                       #
+                #        Max Planck Institute fuer Kohlenforschung      #
+                #                Kaiser Wilhelm Platz 1                 #
+                #                 D-45470 Muelheim/Ruhr                 #
+                #                      Germany                          #
+                #                                                       #
+                #                  All rights reserved                  #
+                #                        -***-                          #
+                #########################################################
+
+
+                         Program Version 6.1.1  -  RELEASE   -
+                                (GIT: $487d211cc3$)
+                          ($2025-11-21 10:33:24 +0100$)
+
+
+ With contributions from (in alphabetic order):
+[Max-Planck-Institut fuer Kohlenforschung]                               
+  Daniel Aravena         : Magnetic Suceptibility                        
+  Michael Atanasov       : Ab Initio Ligand Field Theory (pilot matlab implementation)
+  Alexander A. Auer      : GIAO ZORA, VPT2 properties, NMR spectrum      
+  Ute Becker             : All parallelization in ORCA, NUMFREQ, NUMCALC 
+  Giovanni Bistoni       : ED, misc. LED, open-shell LED, HFLD           
+  Dmytro Bykov           : pre 5.0 version of the SCF Hessian            
+  Marcos Casanova-Páez   : Triplet and SCS-CIS(D). UHF-(DLPNO)-IP/EA/STEOM-CCSD. UHF-CVS-IP/STEOM-CCSD   
+  Vijay G. Chilkuri      : MRCI spin determinant printing, contributions to CSF-ICE 
+  Pauline Colinet        : FMM embedding                                 
+  Dipayan Datta          : RHF DLPNO-CCSD density                        
+  Achintya Kumar Dutta   : EOM-CC, STEOM-CC                              
+  Nicolas Foglia         : Exact transition moments, OPA infrastructure, MCD improvements    
+  Dmitry Ganyushin       : Spin-Orbit,Spin-Spin,Magnetic field MRCI      
+  Miquel Garcia-Rates    : C-PCM and meta-GGA Hessian, CCSD/C-PCM, Gaussian charge scheme 
+  Tiago L. C. Gouveia    : GS-ROHF, GS-ROCIS                             
+  Yang Guo               : DLPNO-NEVPT2, F12-NEVPT2, CIM, IAO-localization        
+  Andreas Hansen         : Spin unrestricted coupled pair/coupled cluster methods 
+  Ingolf Harden          : AUTO-CI MPn and infrastructure                
+  Benjamin Helmich-Paris : MC-RPA, TRAH-(SCF,CASSCF), AVAS, COSX integrals, SCF dyn. polar., MC-PDFT, srDFT 
+  Lee Huntington         : MR-EOM, pCC                                   
+  Robert Izsak           : Overlap fitted RIJCOSX, COSX-SCS-MP3, EOM     
+  Riya Kayal             : Wick's Theorem for AUTO-CI, AUTO-CI UHF-CCSDT 
+  Emily Kempfer          : AUTO-CI RHF CISDT and CCSDT, approximate NEVPT4
+  Christian Kollmar      : KDIIS, OOCD, Brueckner-CCSD(T), CCSD density, CASPT2, CASPT2-K, improved NEVPT2 
+  Axel Koslowski         : Symmetry handling                             
+  Simone Kossmann        : meta-GGA functionals, TD-DFT gradient, OOMP2, (MP2 Hessian; deprecated post 5.0) 
+  Lucas Lang             : DCDCAS, Hyperfine gauge corrections, ICE-SOC+SSC
+  Marvin Lechner         : AUTO-CI (C++ implementation), FIC-MRCC        
+  Spencer Leger          : CASSCF response                               
+  Dagmar Lenk            : GEPOL surface, SMD, ORCA-2-JSON               
+  Dimitrios Liakos       : Extrapolation schemes; Compound Job, Property file
+  Dimitrios Manganas     : Further ROCIS development; embedding schemes. LFT, Crystal Embedding 
+  Dimitrios Pantazis     : SARC Basis sets                               
+  Anastasios Papadopoulos: AUTO-CI, single reference methods and gradients 
+  Taras Petrenko         : pre 6.0 DFT Hessian and TD-DFT gradient,  ECA, NRVS 
+  Petra Pikulova         : Analytic Raman intensities                    
+  Peter Pinski           : DLPNO-MP2, DLPNO-MP2 Gradient                 
+  Shashank Vittal Rao    : ES-AILFT, MagRelax                            
+  Christoph Reimann      : Effective Core Potentials                     
+  Marius Retegan         : Local ZFS, SOC                                
+  Christoph Riplinger    : Optimizer, TS searches, QM/MM, DLPNO-CCSD(T), (RO)-DLPNO pert. Triples 
+  Michael Roemelt        : Original ROCIS implementation, recursive CI coupling coefficients
+  Masaaki Saitow         : Open-shell DLPNO-CCSD energy and density      
+  Barbara Sandhoefer     : DKH picture change effects                    
+  Yorick L. A. Schmerwitz: GMF and freeze-and-release deltaSCF, NEB S-IDPP initial path                    
+  Kantharuban Sivalingam : CASSCF convergence/infrastructure, NEVPT2, NEVPT3, NEVPT4(SD), FIC-MRCI and CEPA variants
+  Bernardo de Souza      : ESD, SOC TD-DFT                               
+  Georgi L. Stoychev     : AutoAux, RI-MP2 NMR, DLPNO-MP2 response, X2C  
+  Van Anh Tran           : RI-MP2 g-tensors                              
+  Willem Van den Heuvel  : Paramagnetic NMR                              
+  Zikuan Wang            : NOTCH, Electric field optimization            
+  Frank Wennmohs         : Technical directorship and infrastructure     
+  Hang Xu                : AUTO-CI-Response properties                   
+                                                                         
+[FACCTs GmbH]                                                            
+  Markus Bursch, Nicolas Foglia, Miquel Garcia-Rates, Ingolf Harden, Hagen Neugebauer, Anastasios Papadopoulos, 
+  Christoph Riplinger, Bernardo de Souza, Georgi L. Stoychev                                                    
+                                                                 
+  APM, various basis sets, CI-OPT, improved COSX, DLPNO-Multilevel,           
+  DOCKER, DRACO, updates on ESD, Fragmentator, GOAT, IRC, LR-CPCM, L-BFGS, MBIS, meta-GGA TD-DFT gradient, ML-optimized integration grids, 
+  MM, NACMEs, nearIR, NEB, NEB-TS, NL-DFT gradient (VV10), 2- and 3-layer-ONIOM, interface openCOSMO-RS, QMMM,   
+  Crystal-QMMM, RESP, rigid body optimization, SF, symmetry and pop. for TD-DFT, various functionals, SOLVATOR                                   
+                                                                         
+[Other institutions]                                                     
+  V. Asgeirsson          : NEB                                           
+  Christoph Bannwarth    : sTDA-DFT, sTD-DFT, PBEh-3c, B97-3c, D3        
+  Giovanni Bistoni       : ETS/NOCV, ADLD/ADEX, COVALED                  
+  Martin Brehm           : Molecular dynamics                            
+  Ronald Cardenas        : ETS/NOCV                                      
+  Martina Colucci        : COVALED                                       
+  Sebastian Ehlert       : rSCAN, r2SCAN, r2SCAN-3c, D4, dhf basis sets  
+  Marvin Friede          : D4 for Fr, Ra, Ac-Lr                          
+  Lars Goerigk           : TD-DFT with DH, B97 family of functionals     
+  Stefan Grimme          : VdW corrections, initial TS optimization, DFT functionals, gCP, sTDA/sTD-DF 
+  Waldemar Hujo          : DFT-NL                                        
+  H. Jonsson             : NEB                                           
+  Holger Kruse           : gCP                                           
+  Marcel Mueller         : wB97X-3c, vDZP basis set                      
+  Hagen Neugebauer       : wr2SCAN, Native XTB                           
+  Gianluca Regni         : ADLD/ADEX                                     
+  Tobias Risthaus        : pre 6.0 range-separated hybrid DFT and stability analysis
+  Lukas Wittmann         : regularized MP2, r2SCAN double-hybrids, wr2SCAN        
+                                                                         
+We gratefully acknowledge several colleagues who have allowed us to      
+interface, adapt or use parts of their codes:                            
+  Ed Valeev, F. Pavosevic, A. Kumar             : LibInt (2-el integral package), F12 methods 
+  Garnet Chan, S. Sharma, J. Yang, R. Olivares  : DMRG                   
+  Ulf Ekstrom                                   : XCFun DFT Library      
+  Mihaly Kallay                                 : mrcc  (arbitrary order and MRCC methods)
+  Frank Weinhold                                : gennbo (NPA and NBO analysis)           
+  Simon Mueller                                 : openCOSMO-RS                            
+  Christopher J. Cramer and Donald G. Truhlar   : smd solvation model                     
+  S Lehtola, MJT Oliveira, MAL Marques          : LibXC Library                           
+  Liviu Ungur et al                             : ANISO software                          
+
+
+ Your calculation uses the libint2 library for the computation of 2-el integrals
+ For citations please refer to: http://libint.valeyev.net
+
+ Your ORCA version has been built with support for libXC version: 7.0.0
+ For citations please refer to: https://libxc.gitlab.io
+
+ This ORCA versions uses:
+   CBLAS   interface :  Fast vector & matrix operations
+   LAPACKE interface :  Fast linear algebra routines
+   SCALAPACK package :  Parallel linear algebra routines
+   Shared memory     :  Shared parallel matrices
+
+
+  ***********************************
+  * Starting time: Sun Dec 27 09:27:11 2026
+  * Host name:     Alecs-MacBook-Pro.local
+  * Process ID:    32225
+  * Working dir.:  /private/tmp/claude-501/s/130871919591/scratchpad/orca6/cof2
+  ***********************************
+
+================================================================================
+
+----- Orbital basis set information -----
+Your calculation utilizes the basis: def2-SVP
+   F. Weigend and R. Ahlrichs, Phys. Chem. Chem. Phys. 7, 3297 (2005).
+
+----- AuxJK basis set information -----
+Your calculation utilizes the auxiliary basis: def2/JK
+   H-Ba, Hf-Rn: F. Weigend, J. Comput. Chem. 29, 167 (2008).
+   Fr-Lr: TURBOMOLE Basis Set Library II (accessed 14.02.2025). 
+
+================================================================================
+                                        WARNINGS
+                       Please study these warnings very carefully!
+================================================================================
+
+NOTE: TrafoStep RI is set, but the respective /C basis is not set.
+       ===>  Using /JK basis instead!
+NOTE: RIJCOSX is set, but the respective /J basis is not set.
+       ===>  Using /JK basis instead!
+
+CAS(DoGTensor), calculation requested: setting Magnetic origin to Nuclear Charge center
+
+IMPORTANT NOTE: CASSCF must signal convergence for a subsequent CASPT2/NEVPT2! 
+                Set maxiter=1 to run CASPT2/NEVPT2 with arbitrary orbitals.
+
+
+================================================================================
+                                       INPUT FILE
+================================================================================
+NAME = cof2.inp
+|  1> ! def2-SVP def2/JK RIJCOSX TightSCF
+|  2> %casscf nel 7 norb 5 mult 4,2 nroots 10,6 ptmethod sc_nevpt2 rel dosoc true gtensor true end end
+|  3> * xyz 0 4
+|  4> Co 0.0 0.0 0.0
+|  5> F 1.60 0.50 0.40
+|  6> F -1.55 0.60 -0.45
+|  7> *
+|  8> 
+|  9>                          ****END OF INPUT****
+================================================================================
+
+                       ****************************
+                       * Single Point Calculation *
+                       ****************************
+
+---------------------------------
+CARTESIAN COORDINATES (ANGSTROEM)
+---------------------------------
+  Co     0.000000    0.000000    0.000000
+  F      1.600000    0.500000    0.400000
+  F     -1.550000    0.600000   -0.450000
+
+----------------------------
+CARTESIAN COORDINATES (A.U.)
+----------------------------
+  NO LB      ZA    FRAG     MASS         X           Y           Z
+   0 Co   27.0000    0    58.930    0.000000    0.000000    0.000000
+   1 F     9.0000    0    18.998    3.023562    0.944863    0.755890
+   2 F     9.0000    0    18.998   -2.929076    1.133836   -0.850377
+
+--------------------------------
+INTERNAL COORDINATES (ANGSTROEM)
+--------------------------------
+ Co     0   0   0     0.000000000000     0.00000000     0.00000000
+ F      1   0   0     1.723368793961     0.00000000     0.00000000
+ F      1   2   0     1.721917535772   142.68194722     0.00000000
+
+---------------------------
+INTERNAL COORDINATES (A.U.)
+---------------------------
+ Co     0   0   0     0.000000000000     0.00000000     0.00000000
+ F      1   0   0     3.256695048333     0.00000000     0.00000000
+ F      1   2   0     3.253952567806   142.68194722     0.00000000
+
+---------------------
+BASIS SET INFORMATION
+---------------------
+There are 2 groups of distinct atoms
+
+ Group   1 Type Co  : 14s9p5d1f contracted to 5s3p2d1f pattern {63311/531/41/1}
+ Group   2 Type F   : 7s4p1d contracted to 3s2p1d pattern {511/31/1}
+
+Atom   0Co   basis set group =>   1
+Atom   1F    basis set group =>   2
+Atom   2F    basis set group =>   2
+---------------------------------
+AUXILIARY/J BASIS SET INFORMATION
+---------------------------------
+There are 2 groups of distinct atoms
+
+ Group   1 Type Co  : 19s14p12d10f7g3h1i contracted to 16s13p11d9f5g3h1i pattern {4111111111111111/2111111111111/21111111111/211111111/31111/111/1}
+ Group   2 Type F   : 14s10p6d2f1g contracted to 10s8p4d2f1g pattern {5111111111/31111111/3111/11/1}
+
+Atom   0Co   basis set group =>   1
+Atom   1F    basis set group =>   2
+Atom   2F    basis set group =>   2
+---------------------------------
+AUXILIARY/C BASIS SET INFORMATION
+---------------------------------
+There are 2 groups of distinct atoms
+
+ Group   1 Type Co  : 19s14p12d10f7g3h1i contracted to 16s13p11d9f5g3h1i pattern {4111111111111111/2111111111111/21111111111/211111111/31111/111/1}
+ Group   2 Type F   : 14s10p6d2f1g contracted to 10s8p4d2f1g pattern {5111111111/31111111/3111/11/1}
+
+Atom   0Co   basis set group =>   1
+Atom   1F    basis set group =>   2
+Atom   2F    basis set group =>   2
+----------------------------------
+AUXILIARY/JK BASIS SET INFORMATION
+----------------------------------
+There are 2 groups of distinct atoms
+
+ Group   1 Type Co  : 19s14p12d10f7g3h1i contracted to 16s13p11d9f5g3h1i pattern {4111111111111111/2111111111111/21111111111/211111111/31111/111/1}
+ Group   2 Type F   : 14s10p6d2f1g contracted to 10s8p4d2f1g pattern {5111111111/31111111/3111/11/1}
+
+Atom   0Co   basis set group =>   1
+Atom   1F    basis set group =>   2
+Atom   2F    basis set group =>   2
+------------------------------------------------------------------------------
+                             ORCA STARTUP CALCULATIONS
+                           -- RI-GTO INTEGRALS CHOSEN --
+------------------------------------------------------------------------------
+------------------------------------------------------------------------------
+                   ___                                                        
+                  /   \      - P O W E R E D   B Y -                         
+                 /     \                                                     
+                 |  |  |   _    _      __       _____    __    __             
+                 |  |  |  | |  | |    /  \     |  _  \  |  |  /  |          
+                  \  \/   | |  | |   /    \    | | | |  |  | /  /          
+                 / \  \   | |__| |  /  /\  \   | |_| |  |  |/  /          
+                |  |  |   |  __  | /  /__\  \  |    /   |      \           
+                |  |  |   | |  | | |   __   |  |    \   |  |\   \          
+                \     /   | |  | | |  |  |  |  | |\  \  |  | \   \       
+                 \___/    |_|  |_| |__|  |__|  |_| \__\ |__|  \__/        
+                                                                              
+                      - O R C A' S   B I G   F R I E N D -                    
+                                      &                                       
+                       - I N T E G R A L  F E E D E R -                       
+                                                                              
+ v1 FN, 2020, v2 2021, v3 2022-2024                                           
+------------------------------------------------------------------------------
+
+
+----------------------
+SHARK INTEGRAL PACKAGE
+----------------------
+
+Number of atoms                             ...      3
+Number of basis functions                   ...     59
+Number of shells                            ...     23
+Maximum angular momentum                    ...      3
+Integral batch strategy                     ... SHARK/LIBINT Hybrid
+RI-J (if used) integral strategy            ... SPLIT-RIJ (Revised 2003 algorithm where possible)
+Printlevel                                  ...      1
+Contraction scheme used                     ... SEGMENTED contraction
+Prescreening option                         ... SCHWARTZ
+   Thresh                                   ... 2.500e-11
+   Tcut                                     ... 2.500e-12
+   Tpresel                                  ... 2.500e-12 
+Coulomb Range Separation                    ... NOT USED
+Exchange Range Separation                   ... NOT USED
+Multipole approximations                    ... NOT USED
+Finite Nucleus Model                        ... NOT USED
+CABS basis                                  ... NOT available
+Auxiliary Coulomb fitting basis             ... AVAILABLE
+   # of basis functions in Aux-J            ...    418
+   # of shells in Aux-J                     ...    108
+   Maximum angular momentum in Aux-J        ...      6
+Auxiliary J/K fitting basis                 ... AVAILABLE
+   # of basis functions in Aux-JK           ...    418
+   # of shells in Aux-JK                    ...    108
+   Maximum angular momentum in Aux-JK       ...      6
+Auxiliary Correlation fitting basis         ... AVAILABLE
+   # of basis functions in Aux-C            ...    418
+   # of shells in Aux-C                     ...    108
+   Maximum angular momentum in Aux-C        ...      6
+Auxiliary 'external' fitting basis          ... NOT available
+
+Checking pre-screening integrals            ... done (  0.0 sec) Dimension = 23
+   => SHARK Basis and OBASIS are compatible. Storing Pre-screening
+Shell pair information
+Shell pair cut-off parameter TPreSel        ...   2.5e-12
+Total number of shell pairs                 ...       276
+Shell pairs after pre-screening             ...       263
+Total number of primitive shell pairs       ...      1497
+Primitive shell pairs kept                  ...      1150
+          la=0 lb=0:     59 shell pairs
+          la=1 lb=0:     73 shell pairs
+          la=1 lb=1:     28 shell pairs
+          la=2 lb=0:     42 shell pairs
+          la=2 lb=1:     28 shell pairs
+          la=2 lb=2:     10 shell pairs
+          la=3 lb=0:     11 shell pairs
+          la=3 lb=1:      7 shell pairs
+          la=3 lb=2:      4 shell pairs
+          la=3 lb=3:      1 shell pairs
+
+Checking whether 4 symmetric matrices of dimension 59 fit in memory
+:Max Core in MB      =   4096.00
+ MB in use           =     11.35
+ MB left             =   4084.65
+ MB needed           =      0.05
+ Data fit in memory  = YES
+Calculating RI/J V-Matrix + Cholesky decomp.... done (  0.0 sec)
+Calculating RI/JK V-Matrix + Cholesky decomp.... done (  0.0 sec)
+Calculating RI/C V-Matrix + Cholesky decomp.... done (  0.0 sec)
+Calculating Nuclear repulsion               ... done (  0.0 sec) ENN=    162.425281840927 Eh
+
+Diagonalization of the overlap matrix:
+Smallest eigenvalue                        ... 4.514e-02
+Time for diagonalization                   ...    0.000 sec
+Threshold for overlap eigenvalues          ... 1.000e-07
+Number of eigenvalues below threshold      ... 0
+Time for construction of square roots      ...    0.000 sec
+Total time needed                          ...    0.001 sec
+
+-------------------
+DFT GRID GENERATION
+-------------------
+
+General Integration Accuracy     IntAcc      ... 4.388
+Radial Grid Type                 RadialGrid  ... OptM3 with GC (2021)
+Angular Grid (max. ang.)         AngularGrid ... 4 (Lebedev-302)
+Angular grid pruning method      GridPruning ... 4 (adaptive)
+Weight generation scheme         WeightScheme... mBecke (2022)
+Basis function cutoff            BFCut       ... 1.0000e-11
+Integration weight cutoff        WCut        ... 1.0000e-14
+Partially contracted basis set               ... off
+Rotationally invariant grid construction     ... off
+Angular grids for H and He will be reduced by one unit
+Core-polarized basis detected: some atoms will have their core
+                               angular grid increased.
+
+Total number of grid points                  ...    23586
+Total number of batches                      ...      370
+Average number of points per batch           ...       63
+Average number of grid points per atom       ...     7862
+
+--------------------
+COSX GRID GENERATION
+--------------------
+
+GRIDX 1
+-------
+General Integration Accuracy     IntAcc      ... 3.816
+Radial Grid Type                 RadialGrid  ... OptM3 with GC (2021)
+Angular Grid (max. ang.)         AngularGrid ... 1 (Lebedev-50)
+Angular grid pruning method      GridPruning ... 4 (adaptive)
+Weight generation scheme         WeightScheme... mBecke (2022)
+Basis function cutoff            BFCut       ... 1.0000e-11
+Integration weight cutoff        WCut        ... 1.0000e-14
+Partially contracted basis set               ... on
+Rotationally invariant grid construction     ... off
+Angular grids for H and He will be reduced by one unit
+Core-polarized basis detected: some atoms will have their core
+                               angular grid increased.
+
+Total number of grid points                  ...     7796
+Total number of batches                      ...       63
+Average number of points per batch           ...      123
+Average number of grid points per atom       ...     2599
+UseSFitting                                  ... on
+
+GRIDX 2
+-------
+General Integration Accuracy     IntAcc      ... 4.020
+Radial Grid Type                 RadialGrid  ... OptM3 with GC (2021)
+Angular Grid (max. ang.)         AngularGrid ... 2 (Lebedev-110)
+Angular grid pruning method      GridPruning ... 4 (adaptive)
+Weight generation scheme         WeightScheme... mBecke (2022)
+Basis function cutoff            BFCut       ... 1.0000e-11
+Integration weight cutoff        WCut        ... 1.0000e-14
+Partially contracted basis set               ... on
+Rotationally invariant grid construction     ... off
+Angular grids for H and He will be reduced by one unit
+Core-polarized basis detected: some atoms will have their core
+                               angular grid increased.
+
+Total number of grid points                  ...    10019
+Total number of batches                      ...       80
+Average number of points per batch           ...      125
+Average number of grid points per atom       ...     3340
+UseSFitting                                  ... on
+
+GRIDX 3
+-------
+General Integration Accuracy     IntAcc      ... 4.338
+Radial Grid Type                 RadialGrid  ... OptM3 with GC (2021)
+Angular Grid (max. ang.)         AngularGrid ... 3 (Lebedev-194)
+Angular grid pruning method      GridPruning ... 4 (adaptive)
+Weight generation scheme         WeightScheme... mBecke (2022)
+Basis function cutoff            BFCut       ... 1.0000e-11
+Integration weight cutoff        WCut        ... 1.0000e-14
+Partially contracted basis set               ... on
+Rotationally invariant grid construction     ... off
+Angular grids for H and He will be reduced by one unit
+Core-polarized basis detected: some atoms will have their core
+                               angular grid increased.
+
+Total number of grid points                  ...    14660
+Total number of batches                      ...      116
+Average number of points per batch           ...      126
+Average number of grid points per atom       ...     4887
+UseSFitting                                  ... on
+Grids setup in   0.1 sec
+Initializing property integral containers    ... done (  0.0 sec)
+
+SHARK setup successfully completed in   0.1 seconds
+
+Maximum memory used throughout the entire STARTUP-calculation: 21.6 MB
+-------------------------------------------------------------------------------
+                                 ORCA GUESS
+                   Start orbitals & Density for SCF / CASSCF
+-------------------------------------------------------------------------------
+
+------------
+SCF SETTINGS
+------------
+Hamiltonian:
+ Ab initio Hamiltonian  Method          .... Hartree-Fock(GTOs)
+ RI-approximation to the Coulomb term is turned on
+   Number of AuxJ basis functions       .... 418
+   RIJ-COSX (HFX calculated with COS-X)).... on
+
+
+General Settings:
+ Integral files         IntName         .... cof2
+ Hartree-Fock type      HFTyp           .... CASSCF
+ Total Charge           Charge          ....    0
+ Multiplicity           Mult            ....    4
+ Number of Electrons    NEL             ....   45
+ Basis Dimension        Dim             ....   59
+ Nuclear Repulsion      ENuc            ....    162.4252818409 Eh
+
+------------------------------
+INITIAL GUESS: MODEL POTENTIAL
+------------------------------
+Loading Hartree-Fock densities                     ... done
+Calculating cut-offs                               ... done
+Initializing the effective Hamiltonian             ... done
+Setting up the integral package (SHARK)            ... done
+Starting the Coulomb interaction                   ... done (   0.0 sec)
+Making the grid                                    ... done (   0.0 sec)
+Mapping shells                                     ... done
+Starting the XC term evaluation                    ... done (   0.0 sec)
+Transforming the Hamiltonian                       ... done (   0.0 sec)
+Diagonalizing the Hamiltonian                      ... done (   0.0 sec)
+Back transforming the eigenvectors                 ... done (   0.0 sec)
+Now organizing SCF variables                       ... done
+                      ------------------
+                      INITIAL GUESS DONE (   0.0 sec)
+                      ------------------
+             **** ENERGY FILE WAS UPDATED (cof2.en.tmp) ****
+Finished Guess after   0.0 sec
+Maximum memory used throughout the entire GUESS-calculation: 15.7 MB
+-------------------------------------------------------------------------------
+                              ORCA-CASSCF
+-------------------------------------------------------------------------------
+
+Building the CAS space              ... done (10 configurations for Mult=4)
+Building the CAS space              ... done (30 configurations for Mult=2)
+Memory for address arrays  		      ... done
+Make address arrays			      ... done
+Memory for buffers 			      ... done
+Setting up spin-function prototypes	      ... (MAXOPEN=3) 3 5 done
+Trivial cases - DOMO's			      ... done (  0.0 MB)
+Number of open shells			    ...  3
+domo->virtual excitations			... done (  0.0 MB)
+domo->somo excitations				... done (  0.0 MB)
+somo->virtual excitations			... done (  0.0 MB)
+somo->somo excitations				... done (  0.0 MB)
+Coupling container construction done
+Memory for address arrays  		      ... done
+Make address arrays			      ... done
+Memory for buffers 			      ... done
+Setting up spin-function prototypes	      ... (MAXOPEN=3) 1 3 5 done
+Trivial cases - DOMO's			      ... done (  0.0 MB)
+Number of open shells			    ...  1
+domo->virtual excitations			... done (  0.0 MB)
+domo->somo excitations				... done (  0.0 MB)
+somo->virtual excitations			... done (  0.0 MB)
+somo->somo excitations				... done (  0.0 MB)
+Number of open shells			    ...  3
+
+   [... cut for the torchspin tests ...]
+
+QDPT WITH CASSCF DIAGONAL ENERGIES
+----------------------------------
+
+
+*************************************
+COMPUTING QDPT HAMILTONIAN
+*************************************
+
+*************************************
+Doing QDPT with ONLY SOC!
+*************************************
+
+Lowest eigenvalue of the SOC matrix:   -1579.99089586 Eh
+Energy stabilization:  -727.49282 cm-1
+Eigenvalues:     cm-1         eV      Boltzmann populations at T =  300.000 K
+   0:            0.00        0.0000       4.34e-01
+   1:            0.00        0.0000       4.34e-01
+   2:          416.68        0.0517       5.88e-02
+   3:          416.68        0.0517       5.88e-02
+   4:          861.03        0.1068       6.98e-03
+   5:          861.03        0.1068       6.98e-03
+   6:         1351.90        0.1676       6.63e-04
+   7:         1351.90        0.1676       6.63e-04
+   8:         2602.90        0.3227       1.64e-06
+   9:         2602.90        0.3227       1.64e-06
+  10:         2647.73        0.3283       1.33e-06
+  11:         2647.73        0.3283       1.33e-06
+  12:         2720.44        0.3373       9.35e-07
+  13:         2720.44        0.3373       9.35e-07
+  14:         2860.50        0.3547       4.78e-07
+  15:         2860.50        0.3547       4.78e-07
+  16:         3213.46        0.3984       8.79e-08
+  17:         3213.46        0.3984       8.79e-08
+  18:         3539.37        0.4388       1.84e-08
+  19:         3539.37        0.4388       1.84e-08
+  20:         4221.74        0.5234       6.98e-10
+  21:         4221.74        0.5234       6.98e-10
+  22:         4570.39        0.5667       1.31e-10
+  23:         4570.39        0.5667       1.31e-10
+  24:         4859.93        0.6026       3.27e-11
+  25:         4859.93        0.6026       3.27e-11
+  26:         4980.03        0.6174       1.84e-11
+  27:         4980.03        0.6174       1.84e-11
+  28:        17871.38        2.2158       2.59e-38
+  29:        17871.38        2.2158       2.59e-38
+  30:        17889.55        2.2180       2.38e-38
+  31:        17889.55        2.2180       2.38e-38
+  32:        18198.77        2.2564       5.39e-39
+  33:        18198.77        2.2564       5.39e-39
+  34:        18581.11        2.3038       8.62e-40
+  35:        18581.11        2.3038       8.62e-40
+  36:        19021.62        2.3584       1.04e-40
+  37:        19021.62        2.3584       1.04e-40
+  38:        19191.82        2.3795       4.61e-41
+  39:        19191.82        2.3795       4.61e-41
+  40:        19858.57        2.4621       1.88e-42
+  41:        19858.57        2.4621       1.88e-42
+  42:        20377.93        2.5265       1.56e-43
+  43:        20377.93        2.5265       1.56e-43
+  44:        23850.69        2.9571       9.12e-51
+  45:        23850.69        2.9571       9.12e-51
+  46:        23884.08        2.9612       7.77e-51
+  47:        23884.08        2.9612       7.77e-51
+  48:        26357.57        3.2679       5.48e-56
+  49:        26357.57        3.2679       5.48e-56
+  50:        26379.09        3.2706       4.94e-56
+  51:        26379.09        3.2706       4.94e-56
+
+The threshold for printing is 0.0100
+Eigenvectors:
+                         Weight      Real          Image    : Block Root    Spin   Ms
+ STATE   0:       0.0000
+                         0.140435     0.372725     0.038865 :     0    0  3/2  3/2
+                         0.047859    -0.033041     0.216257 :     0    1  3/2  3/2
+                         0.050275     0.221780     0.032992 :     0    0  3/2  1/2
+
+----------------------------------------------
+ELECTRONIC G-MATRIX FROM EFFECTIVE HAMILTONIAN
+----------------------------------------------
+Spin multiplicity = 4
+
+total g-matrix:
+                  0          1          2    
+      0       4.009271  -0.081857   0.751272
+      1      -0.081053   1.460450  -0.036888
+      2       0.751375  -0.034114   1.429275
+
+g-factors:
+   1.2256975    1.4583792    4.2149210 iso =    2.2996659
+
+g-shifts:
+  -0.7766218   -0.5439401    2.2126018 iso =    0.2973466
+
+Orientation: 
+  X          -0.2586731    0.0452321   -0.9649053
+  Y           0.0555512    0.9979465    0.0318888
+  Z           0.9643663   -0.0453528   -0.2606546
+
+Euler angles w.r.t. molecular frame (degrees):
+     -2.6926     105.1089       1.8929
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+--------------
+KRAMERS PAIR 1
+--------------
+
+Matrix elements Re<1|S|1>    0.675690  -0.022325   0.183128 
+Matrix elements Re<1|S|2>   -1.220774   0.040684  -0.329533 
+Matrix elements Im<1|S|2>    0.372844  -0.011685   0.100560 
+Matrix elements Re<1|L|1>    1.253636  -0.041515   0.338906 
+Matrix elements Re<1|L|2>   -2.264482   0.075215  -0.611636 
+Matrix elements Im<1|L|2>    0.691558  -0.022269   0.186749 
+
+-------------------
+ELECTRONIC G-MATRIX
+-------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -9.418240  -2.876222   5.213162
+      1       0.313356   0.090813  -0.172435
+      2      -2.542937  -0.776205   1.410672
+
+g-factors:
+   0.0027153    0.0046776   11.5476456 iso =    3.8516795
+
+g-shifts:
+  -1.9996039   -1.9976417    9.5453263 iso =    1.8493602
+
+Orientation: 
+  X           0.2581831    0.0479327    0.9649062
+  Y          -0.0657382    0.9973252   -0.0319534
+  Z          -0.9638568   -0.0551814    0.2606435
+
+Euler angles w.r.t. molecular frame (degrees):
+      3.2766      74.8917    -178.1033
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+-----------------------------------
+ELECTRONIC G-MATRIX: S contribution
+-----------------------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -4.888759  -1.493105   2.705896
+      1       0.162926   0.046793  -0.089405
+      2      -1.319660  -0.402708   0.733359
+
+g-factors:
+   0.0025668    0.0028507    5.9941142 iso =    1.9998439
+
+Orientation: 
+  X           0.2576456    0.0509224    0.9648967
+  Y          -0.0772290    0.9965007   -0.0319687
+  Z          -0.9631482   -0.0662814    0.2606767
+
+Euler angles w.r.t. molecular frame (degrees):
+      3.9367      74.8898    -178.1024
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+-----------------------------------
+ELECTRONIC G-MATRIX: L contribution
+-----------------------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -4.528964  -1.383117   2.507271
+      1       0.150430   0.044538  -0.083030
+      2      -1.223272  -0.373498   0.677812
+
+g-factors:
+   0.0005229    0.0013419    5.5531763 iso =    1.8516804
+
+Orientation: 
+  X           0.2587024    0.0451818    0.9648998
+  Y          -0.0550783    0.9979703   -0.0319631
+  Z          -0.9643855   -0.0448761    0.2606659
+
+Euler angles w.r.t. molecular frame (degrees):
+      2.6642      74.8904    -178.1027
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+------------------------------------------------------------------------------------------------------------------------
+                               TRANSITION MAGNETIC DIPOLE CONTRIBUTIONS (Only L)  
+            (theta is the angle between the gz component of the lowest and the nth Kramers pairs)
+------------------------------------------------------------------------------------------------------------------------
+ States       Energy      Energy     Osh.Str           M2            MX             MY             MZ            theta  
+              (cm-1)       (eV)        (au)          (au**2)        (au)           (au)           (au)    
+------------------------------------------------------------------------------------------------------------------------
+ 0  0         0.00       0.0000     0.00000000     0.42204578     0.62681780     0.02075754     0.16945307       0.00
+ 0  1         0.00       0.0000     0.00000000     1.50531478     1.18386360     0.03922129     0.31975528       0.00
+ 1  1         0.00       0.0000     0.00000000     0.42204578     0.62681780     0.02075754     0.16945307       0.00
+------------------------------------------------------------------------------------------------------------------------
+
+
+
+------------------------------------------------------------------------------------------------------------------------
+                               TRANSITION MAGNETIC DIPOLE CONTRIBUTIONS (L+2S)  
+            (theta is the angle between the gz component of the lowest and the nth Kramers pairs)
+------------------------------------------------------------------------------------------------------------------------
+ States       Energy      Energy     Osh.Str           M2            MX             MY             MZ            theta  
+              (cm-1)       (eV)        (au)          (au**2)        (au)           (au)           (au)    
+------------------------------------------------------------------------------------------------------------------------
+ 0  0         0.00       0.0000     0.00000000     7.29078735     2.60501641     0.08616605     0.70516117       0.00
+ 0  1         0.00       0.0000     0.00000000    26.00204296     4.92060940     0.15658768     1.32858058       0.00
+ 1  1         0.00       0.0000     0.00000000     7.29078735     2.60501641     0.08616605     0.70516117       0.00
+------------------------------------------------------------------------------------------------------------------------
+
+
+
+--------------------------------------------
+           ZERO-FIELD SPLITTING
+2ND ORDER SOC CONTRIBUTION
+--------------------------------------------
+
+# The first excited state is relatively close to the ground state.
+# 2nd order perturbation theory might not give correct results.
+# Compare these results with the ones obtained from the
+# effective Hamiltonian below.
+
+Second order D-tensor: component '0'
+-12616.792488   415.630731 -3404.572552 
+  415.630731   -46.070506   113.169214 
+-3404.572552   113.169214  -933.584667 
+
+Second order D-tensor: component '-'
+    0.104542     0.059510    -0.302141 
+    0.059510     1.568772    -0.036113 
+   -0.302141    -0.036113     1.134822 
+
+Second order D-tensor: component '+'
+    0.000000     0.000000     0.000000 
+    0.000000     0.000000     0.000000 
+    0.000000     0.000000     0.000000 
+
+Raw matrix (cm-1):
+-12616.687946   415.690242 -3404.874693 
+  415.690242   -44.501734   113.133101 
+-3404.874693   113.133101  -932.449845 
+
+Eigenvalues (cm-1):
+  -30.795674   -12.615490 -13550.228360 
+
+Eigenvalues (traceless) (cm-1):
+ 4500.417501  4518.597685 -9019.015185 
+
+Eigenvectors:
+    0.042357     0.259167    -0.964903 
+    0.998501    -0.044491     0.031882 
+   -0.034667    -0.964807    -0.260663 
+
+Euler angles w.r.t. molecular frame (degrees):
+     87.9422     105.1094       1.8925
+
+D   =-13528.522778  cm-1
+E/D =    0.000672
+
+Individual contributions to D-tensor:
+Block  Mult  Root          D          E
+    0     4     0      0.000      0.000
+    0     4     1  -13547.600     -0.000
+    0     4     2      6.691      6.670
+    0     4     3     16.178    -16.167
+    0     4     4      0.164      0.161
+    0     4     5     -0.001      0.000
+    0     4     6     -2.641     -0.000
+    0     4     7      0.066      0.066
+    0     4     8     -0.000      0.000
+    0     4     9     -0.007      0.000
+    1     2     0      0.020      0.000
+    1     2     1     -0.397      0.396
+    1     2     2     -0.000     -0.000
+    1     2     3     -0.606     -0.605
+    1     2     4     -0.391      0.390
+    1     2     5      0.001      0.000
+Norm of projected state 0 of the effective Hamiltonian: 0.502640
+Norm of projected state 1 of the effective Hamiltonian: 0.502640
+Norm of projected state 2 of the effective Hamiltonian: 0.490699
+Norm of projected state 3 of the effective Hamiltonian: 0.490699
+WARNING: If the projections have norms significantly smaller than 1, the effective Hamiltonian might not be very meaningful!
+
+--------------------------------------------------------
+                  ZERO-FIELD SPLITTING
+EFFECTIVE HAMILTONIAN SOC CONTRIBUTION
+--------------------------------------------------------
+
+Effective Hamiltonian from projected relativistic states and relativistic energies:
+
+Real part:  
+                  0          1          2          3    
+      0     291.038088 -90.689128-167.951502   0.000000
+      1     -90.689128 125.638170  -0.000000-167.951502
+      2    -167.951502  -0.000000 125.638170  90.689128
+      3       0.000000-167.951502  90.689128 291.038088
+
+Image part: 
+                  0          1          2          3    
+      0       0.000000  -3.005755 -11.145982  -0.000000
+      1       3.005755   0.000000  -0.000000 -11.145982
+      2      11.145982   0.000000   0.000000   3.005755
+      3       0.000000  11.145982  -3.005755  -0.000000
+Raw matrix (cm-1):
+  -68.976664     6.435136   -52.359393 
+    6.435136   124.957026     1.735374 
+  -52.359393     1.735374   110.690140 
+
+Eigenvalues (cm-1):
+  124.835296   125.170324   -83.335117 
+
+Eigenvalues (traceless) (cm-1):
+   69.278462    69.613489  -138.891951 
+
+Eigenvectors:
+   -0.260518     0.033213    -0.964898 
+    0.008965     0.999448     0.031982 
+    0.965427    -0.000319    -0.260672 
+
+Euler angles w.r.t. molecular frame (degrees):
+     -0.0189     105.1099       1.8984
+
+D   = -208.337927  cm-1
+E/D =    0.000804
+
+  *** Storing geometry in DTensor axis frame as cof2.CASSCF_DTensor_HEFF_rotated.xyz  ***
+
+Individual contributions to D-tensor:
+Block  Mult  Root          D          E
+    0     4     1   -240.894      0.000
+    0     4     2      6.585     -6.510
+    0     4     3     15.668     15.576
+    0     4     4      0.164     -0.159
+    0     4     5     -0.001     -0.000
+    0     4     6     -2.637      0.000
+    0     4     7      0.066     -0.065
+    0     4     8     -0.000     -0.000
+    0     4     9     -0.007     -0.000
+    1     2     0      0.020     -0.000
+    1     2     1     -0.397     -0.393
+    1     2     2     -0.000      0.000
+    1     2     3     -0.606      0.602
+    1     2     4     -0.391     -0.387
+    1     2     5      0.001     -0.000
+-----------------------------------------
+Computing the QDPT Transition Densities ...
+10% done
+20% done
+30% done
+40% done
+50% done
+60% done
+70% done
+80% done
+90% done
+100% done
+ done 
+-----------------------------------------
+
+
+
+----------------------------------
+QDPT WITH NEVPT2 DIAGONAL ENERGIES
+----------------------------------
+
+
+*************************************
+COMPUTING QDPT HAMILTONIAN
+*************************************
+
+*************************************
+Doing QDPT with ONLY SOC!
+*************************************
+
+Lowest eigenvalue of the SOC matrix:   -1580.64434150 Eh
+Energy stabilization:  -737.10533 cm-1
+Eigenvalues:     cm-1         eV      Boltzmann populations at T =  300.000 K
+   0:            0.00        0.0000       4.14e-01
+   1:            0.00        0.0000       4.14e-01
+   2:          359.70        0.0446       7.38e-02
+   3:          359.70        0.0446       7.38e-02
+   4:          763.96        0.0947       1.06e-02
+   5:          763.96        0.0947       1.06e-02
+   6:         1236.89        0.1534       1.10e-03
+   7:         1236.89        0.1534       1.10e-03
+   8:         1634.13        0.2026       1.64e-04
+   9:         1634.13        0.2026       1.64e-04
+  10:         1811.81        0.2246       6.97e-05
+  11:         1811.81        0.2246       6.97e-05
+  12:         1854.23        0.2299       5.69e-05
+  13:         1854.23        0.2299       5.69e-05
+  14:         1960.48        0.2431       3.42e-05
+  15:         1960.48        0.2431       3.42e-05
+  16:         2304.00        0.2857       6.58e-06
+  17:         2304.00        0.2857       6.58e-06
+  18:         2582.34        0.3202       1.73e-06
+  19:         2582.34        0.3202       1.73e-06
+  20:         4214.46        0.5225       6.90e-10
+  21:         4214.46        0.5225       6.90e-10
+  22:         4519.50        0.5603       1.60e-10
+  23:         4519.50        0.5603       1.60e-10
+  24:         4757.58        0.5899       5.10e-11
+  25:         4757.58        0.5899       5.10e-11
+  26:         4900.84        0.6076       2.57e-11
+  27:         4900.84        0.6076       2.57e-11
+  28:        16067.13        1.9921       1.42e-34
+  29:        16067.13        1.9921       1.42e-34
+  30:        16102.12        1.9964       1.20e-34
+  31:        16102.12        1.9964       1.20e-34
+  32:        16317.58        2.0231       4.27e-35
+  33:        16317.58        2.0231       4.27e-35
+  34:        16672.28        2.0671       7.79e-36
+  35:        16672.28        2.0671       7.79e-36
+  36:        17345.08        2.1505       3.09e-37
+  37:        17345.08        2.1505       3.09e-37
+  38:        17983.73        2.2297       1.45e-38
+  39:        17983.73        2.2297       1.45e-38
+  40:        18509.32        2.2949       1.16e-39
+  41:        18509.32        2.2949       1.16e-39
+  42:        18808.60        2.3320       2.77e-40
+  43:        18808.60        2.3320       2.77e-40
+  44:        21264.32        2.6364       2.12e-45
+  45:        21264.32        2.6364       2.12e-45
+  46:        21295.76        2.6403       1.83e-45
+  47:        21295.76        2.6403       1.83e-45
+  48:        24213.08        3.0020       1.53e-51
+  49:        24213.08        3.0020       1.53e-51
+  50:        24231.13        3.0043       1.40e-51
+  51:        24231.13        3.0043       1.40e-51
+
+The threshold for printing is 0.0100
+Eigenvectors:
+                         Weight      Real          Image    : Block Root    Spin   Ms
+ STATE   0:       0.0000
+                         0.099852    -0.313096    -0.042696 :     0    0  3/2  3/2
+                         0.015967     0.083693    -0.094669 :     0    1  3/2  3/2
+                         0.018772    -0.016453    -0.136020 :     0    0  3/2  1/2
+
+----------------------------------------------
+ELECTRONIC G-MATRIX FROM EFFECTIVE HAMILTONIAN
+----------------------------------------------
+Spin multiplicity = 4
+
+total g-matrix:
+                  0          1          2    
+      0       4.003911  -0.074216   0.759310
+      1      -0.073217   1.610366  -0.045998
+      2       0.759538  -0.042646   1.394227
+
+g-factors:
+   1.1879986    1.6090605    4.2114470 iso =    2.3361687
+
+g-shifts:
+  -0.8143207   -0.3932588    2.2091277 iso =    0.3338494
+
+Orientation: 
+  X          -0.2586483    0.0450951   -0.9649184
+  Y           0.0554362    0.9979564    0.0317794
+  Z           0.9643795   -0.0452718   -0.2606196
+
+Euler angles w.r.t. molecular frame (degrees):
+     -2.6877     105.1068       1.8863
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+--------------
+KRAMERS PAIR 1
+--------------
+
+Matrix elements Re<1|S|1>   -0.307817   0.010319  -0.083242 
+Matrix elements Re<1|S|2>   -1.159127   0.038558  -0.313143 
+Matrix elements Im<1|S|2>    0.795450  -0.026445   0.214844 
+Matrix elements Re<1|L|1>   -0.571729   0.019394  -0.154130 
+Matrix elements Re<1|L|2>   -2.152445   0.072008  -0.581635 
+Matrix elements Im<1|L|2>    1.477180  -0.048430   0.398922 
+
+-------------------
+ELECTRONIC G-MATRIX
+-------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -8.947290  -6.139852  -2.376161
+      1       0.298427   0.202244   0.080113
+      2      -2.417301  -1.658215  -0.642112
+
+g-factors:
+   0.0000481    0.0024399   11.5125855 iso =    3.8383578
+
+g-shifts:
+  -2.0022712   -1.9998794    9.5102663 iso =    1.8360386
+
+Orientation: 
+  X           0.2483930    0.0852894    0.9648972
+  Y          -0.2108592    0.9769900   -0.0320769
+  Z          -0.9454308   -0.1954898    0.2606615
+
+Euler angles w.r.t. molecular frame (degrees):
+     11.6826      74.8907    -178.0960
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+-----------------------------------
+ELECTRONIC G-MATRIX: S contribution
+-----------------------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -4.641883  -3.185491  -1.232697
+      1       0.154412   0.105902   0.041324
+      2      -1.254026  -0.860373  -0.333352
+
+g-factors:
+   0.0000694    0.0004877    5.9728289 iso =    1.9911286
+
+Orientation: 
+  X           0.1451558    0.2188749    0.9648956
+  Y          -0.7619492    0.6468407   -0.0321028
+  Z          -0.6311602   -0.7305415    0.2606643
+
+Euler angles w.r.t. molecular frame (degrees):
+     49.1742      74.8905    -178.0944
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+-----------------------------------
+ELECTRONIC G-MATRIX: L contribution
+-----------------------------------
+
+total g-matrix:
+                  0          1          2    
+      0      -4.304891  -2.954360  -1.143459
+      1       0.144015   0.096860   0.038788
+      2      -1.163270  -0.797843  -0.308260
+
+g-factors:
+   0.0007320    0.0017978    5.5393342 iso =    1.8472880
+
+Orientation: 
+  X           0.2587088    0.0452023    0.9648972
+  Y          -0.0546372    0.9979901   -0.0321032
+  Z          -0.9644089   -0.0444139    0.2606585
+
+Euler angles w.r.t. molecular frame (degrees):
+      2.6368      74.8909    -178.0944
+
+Notes:  (1) The g-matrix conforms to the "BgS" spin Hamiltonian convention.
+        (2) The principal values are square roots of the eigenvalues of g*gT.
+        (3) Orientations are eigenvectors of g*gT written as column vectors.
+        (4) Individual contributions are projections of the full matrices onto the eigenvectors of g*gT.
+        (5) Tensor is right-handed.
+
+
+
+
+------------------------------------------------------------------------------------------------------------------------
+                               TRANSITION MAGNETIC DIPOLE CONTRIBUTIONS (Only L)  
+            (theta is the angle between the gz component of the lowest and the nth Kramers pairs)
+------------------------------------------------------------------------------------------------------------------------
+ States       Energy      Energy     Osh.Str           M2            MX             MY             MZ            theta  
+              (cm-1)       (eV)        (au)          (au**2)        (au)           (au)           (au)    
+------------------------------------------------------------------------------------------------------------------------
+ 0  0         0.00       0.0000     0.00000000     0.08775166     0.28586467     0.00969689     0.07706502       0.00
+ 0  1         0.00       0.0000     0.00000000     1.83001256     1.30528560     0.04338950     0.35264629       0.00
+ 1  1         0.00       0.0000     0.00000000     0.08775166     0.28586467     0.00969689     0.07706502       0.00
+------------------------------------------------------------------------------------------------------------------------
+
+
+
+------------------------------------------------------------------------------------------------------------------------
+                               TRANSITION MAGNETIC DIPOLE CONTRIBUTIONS (L+2S)  
+            (theta is the angle between the gz component of the lowest and the nth Kramers pairs)
+------------------------------------------------------------------------------------------------------------------------
+ States       Energy      Energy     Osh.Str           M2            MX             MY             MZ            theta  
+              (cm-1)       (eV)        (au)          (au**2)        (au)           (au)           (au)    
+------------------------------------------------------------------------------------------------------------------------
+ 0  0         0.00       0.0000     0.00000000     1.51422843     1.18736392     0.04003210     0.32061313       0.00
+ 0  1         0.00       0.0000     0.00000000    31.56819144     5.42220106     0.14919096     1.46481030       0.00
+ 1  1         0.00       0.0000     0.00000000     1.51422843     1.18736392     0.04003210     0.32061313       0.00
+------------------------------------------------------------------------------------------------------------------------
+
+
+
+--------------------------------------------
+           ZERO-FIELD SPLITTING
+2ND ORDER SOC CONTRIBUTION
+--------------------------------------------
+
+# The first excited state is relatively close to the ground state.
+# 2nd order perturbation theory might not give correct results.
+# Compare these results with the ones obtained from the
+# effective Hamiltonian below.
+
+Second order D-tensor: component '0'
+-37376.910324  1232.596258 -10090.047114 
+ 1232.596258  -102.522135   334.725071 
+-10090.047114   334.725071 -2751.738472 
+
+Second order D-tensor: component '-'
+    0.111546     0.066540    -0.319336 
+    0.066540     1.729226    -0.043254 
+   -0.319336    -0.043254     1.199789 
+
+Second order D-tensor: component '+'
+    0.000000     0.000000     0.000000 
+    0.000000     0.000000     0.000000 
+    0.000000     0.000000     0.000000 
+
+Raw matrix (cm-1):
+-37376.798778  1232.662798 -10090.366450 
+ 1232.662798  -100.792909   334.681817 
+-10090.366450   334.681817 -2750.538683 
+
+Eigenvalues (cm-1):
+  -60.124504   -24.632607 -40143.373259 
+
+Eigenvalues (traceless) (cm-1):
+13349.252286 13384.744183 -26733.996469 
+
+Eigenvectors:
+    0.042726     0.259106    -0.964903 
+    0.998437    -0.045913     0.031882 
+   -0.036041    -0.964757    -0.260662 
+
+Euler angles w.r.t. molecular frame (degrees):
+     87.8606     105.1094       1.8925
+
+D   =-40100.994703  cm-1
+E/D =    0.000443
+
+Individual contributions to D-tensor:
+Block  Mult  Root          D          E
+    0     4     0      0.000      0.000
+    0     4     1  -40140.702     -0.000
+    0     4     2     12.631     12.594
+    0     4     3     30.918    -30.900
+    0     4     4      0.264      0.260
+    0     4     5     -0.001      0.000
+    0     4     6     -2.685     -0.000
+    0     4     7      0.073      0.073
+    0     4     8     -0.000      0.000
+    0     4     9     -0.008      0.000
+    1     2     0      0.022      0.000
+    1     2     1     -0.454      0.452
+    1     2     2     -0.000     -0.000
+    1     2     3     -0.640     -0.640
+    1     2     4     -0.415      0.414
+    1     2     5      0.001      0.000
+Norm of projected state 0 of the effective Hamiltonian: 0.497042
+Norm of projected state 1 of the effective Hamiltonian: 0.497042
+Norm of projected state 2 of the effective Hamiltonian: 0.446209
+Norm of projected state 3 of the effective Hamiltonian: 0.446209
+WARNING: If the projections have norms significantly smaller than 1, the effective Hamiltonian might not be very meaningful!
+
+--------------------------------------------------------
+                  ZERO-FIELD SPLITTING
+EFFECTIVE HAMILTONIAN SOC CONTRIBUTION
+--------------------------------------------------------
+
+Effective Hamiltonian from projected relativistic states and relativistic energies:
+
+Real part:  
+                  0          1          2          3    
+      0     251.738388 -78.433036-144.662356  -0.000000
+      1     -78.433036 107.964159   0.000000-144.662356
+      2    -144.662356   0.000000 107.964159  78.433036
+      3      -0.000000-144.662356  78.433036 251.738388
+
+Image part: 
+                  0          1          2          3    
+      0       0.000000  -2.667574  -9.626471  -0.000000
+      1       2.667574   0.000000  -0.000000  -9.626471
+      2       9.626471   0.000000   0.000000   2.667574
+      3       0.000000   9.626471  -2.667574   0.000000
+Raw matrix (cm-1):
+  -59.522882     5.557846   -45.283335 
+    5.557846   107.518818     1.540125 
+  -45.283335     1.540125    95.885082 
+
+Eigenvalues (cm-1):
+  107.700783   108.120500   -71.940264 
+
+Eigenvalues (traceless) (cm-1):
+   59.740444    60.160160  -119.900604 
+
+Eigenvectors:
+    0.054255    -0.256954     0.964899 
+    0.995462     0.089573    -0.032120 
+   -0.078175     0.962264     0.260648 
+
+Euler angles w.r.t. molecular frame (degrees):
+    -85.3554      74.8915    -178.0934
+
+D   = -179.850906  cm-1
+E/D =    0.001167
+
+  *** Storing geometry in DTensor axis frame as cof2.NEVPT2_DTensor_HEFF_rotated.xyz  ***
+
+Individual contributions to D-tensor:
+Block  Mult  Root          D          E
+    0     4     1   -240.939     -0.000
+    0     4     2     11.963     11.963
+    0     4     3     27.803    -27.764
+    0     4     4      0.264      0.263
+    0     4     5     -0.001      0.000
+    0     4     6     -2.680     -0.000
+    0     4     7      0.073      0.073
+    0     4     8     -0.000      0.000
+    0     4     9     -0.008     -0.000
+    1     2     0      0.022      0.000
+    1     2     1     -0.454      0.453
+    1     2     2     -0.000     -0.000
+    1     2     3     -0.640     -0.639
+    1     2     4     -0.415      0.415
+    1     2     5      0.001      0.000
+-----------------------------------------
+Computing the QDPT Transition Densities ...
+10% done
+20% done
+30% done
+40% done
+50% done
+60% done
+70% done
+80% done
+90% done
+100% done
+ done 
+-----------------------------------------
+
+
+
+                             ****ORCA TERMINATED NORMALLY****

@@ -25,7 +25,7 @@ If you find behavior that contradicts this document, please open an issue.
 | `hamsymm` | 22 MATLAB cases exact (groups and frames) | n/a | See § Pepper (tilted axial frames) |
 | `cardamom` (trajectory) | 3 EasySpin 6 references (diffusion/fast, jump/fast, diffusion/ISTOs): cosine 0.9998 / ≥0.97 / 0.9992, amplitude 1.00 | matches EasySpin's scale | See § Cardamom |
 | `esfit` (fitting) | 6 EasySpin esfit references (levmar/simplex from offset starts): torchspin reaches EasySpin's residual or better; `levmar` is a port of `esfit_levmar.m` | n/a | EasySpin's own levmar stalls at symmetric starts in 2 of 6 cases |
-| `orca2torchspin` | 33 ORCA files identical to `orca2easyspin` (tensors compared in the molecular frame) | n/a | atoms without data are not listed (EasySpin lists zero rows) |
+| `orca2torchspin` | 33 ORCA files identical to `orca2easyspin` (tensors compared in the molecular frame) | n/a | atoms without data are not listed (EasySpin lists zero rows); see § orca2torchspin |
 | `autograd` (differentiable) | `differentiable_spectrum` = `pepper_autograd`: forward equals `pepper` to 1e-11; Jacobians vs finite differences of `pepper` for g, A, D, lw, Temperature (see § Autograd) | same as `pepper` | mwPhase, ordering, crystals, frequency sweeps not differentiable |
 | Hamiltonians, utilities, constants | exact — 92 cases mirroring EasySpin's `ham_*` test suite (rtol 1e-10) plus `ee2`/`D_` cases | exact | None |
 | `eprload` | identical to EasySpin on all 75 readable files in `tests/eprfiles` (Bruker, JEOL, specman, Magnettech, Adani, CIQTEK, ETH formats) | n/a | See § eprload (native units) |
@@ -2162,3 +2162,14 @@ of findings and synthesis notes) carried out during the port.  The raw audit
 notes are not distributed; everything they established that bears on using
 torchspin is stated here, and the evidence is the test suite plus the stored
 EasySpin references in `tests/data/`.
+
+## orca2torchspin: differences from EasySpin
+
+- EasySpin takes the first g-matrix of a file; torchspin takes the last density (relaxed MP2 in a double hybrid)
+  or the effective Hamiltonian of a multireference run. `OrcaData.g_source` / `D_source` name it.
+- An effective Hamiltonian is only as good as the projection it comes from: torchspin warns when
+  a projected state has a norm below 0.8. The slightly non-symmetric g-matrix is
+  reduced to its symmetric part `sqrt(g g^T)`; the small spin rotation this leaves out is not applied to D.
+- D of a multireference run is made traceless (the trace shifts all levels together); `OrcaData.Draw` keeps it.
+- Q from an ORCA 5 `_property.txt` is converted to MHz; EasySpin returns the field gradient in atomic units.
+- The `.property.txt` of ORCA 6.0 (before 6.1) was not available for testing.

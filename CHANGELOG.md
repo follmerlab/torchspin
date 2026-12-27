@@ -30,6 +30,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`orca2torchspin` reads ORCA 6**, main outputs and the new `.property.txt` files, and picks
+  the right tensors. Multireference outputs raised an error; they now give g and D of the
+  effective Hamiltonian at the highest level (NEVPT2 before CASSCF), and the g values of single
+  Kramers doublets in `OrcaData.kramers_g` (B148). **Values that change:** double-hybrid runs now
+  give g from the relaxed MP2 density like the hyperfine couplings, not from the SCF density
+  (B149); principal axes of g follow the convention stated in the file, `g g^T` since ORCA 5 (B150);
+  the charge keeps its sign, the version is the one of ORCA (not of the Linux kernel), and nuclei
+  carry the isotope of the calculation (B151); Q from ORCA 5 property files is in MHz (it was the field
+  gradient in atomic units, as in EasySpin) (B152). Geometry optimizations and files with text before
+  the ORCA banner load. New: `OrcaData.g_source`, `D_source`.
 - **Gradient of the projection with a vertex exactly on an axis point** (B140). When the edge of
   a zone (axial grids), or two coincident vertices of a triangle, fell exactly on a point of the
   field axis, the derivative with respect to that position was wrong (its overlap term was counted 1.5 times).
