@@ -1009,8 +1009,9 @@ def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fw
     The largest miss inside the field range, over the peak-to-peak width of the line there and
     scaled to a step of two knots (cubic interpolation: step**4), is the criterion.  It measures
     the interpolation error itself, not the field step between knots, which says little (see
-    ``torchspin.gridcheck``).  In a survey of random Cu(II), V(IV), nitroxide, S = 3/2 and S = 5/2
-    simulations no spectrum below the limit was wrong by more than 2.7 % of its maximum.
+    ``torchspin.gridcheck``).  Over 423 random systems (S = 1/2 to 5/2, with and without strain) on the
+    default grid, one warning was for a spectrum less than 1 % wrong, and three spectra more than
+    3 % wrong (at most 7.3 % of the maximum) went without one.
 
     The text does not depend on the parameters, so a fit shows it once.
     """
