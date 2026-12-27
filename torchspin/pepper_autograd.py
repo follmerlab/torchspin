@@ -710,7 +710,9 @@ def _pepper_autograd_single(sys: SpinSystem, exp: Experiment, opt: Options) -> t
             with torch.no_grad():
                 pairs = _pep._preselect_pairs(H0.detach().cpu(), mux.detach().cpu(), muy.detach().cpu(), muz.detach().cpu(),
                                               sys, exp, opt, 0.5 * (B_lo + B_hi),
-                                              zeeman_ho=None if zho is None else tuple(None if g is None else g.cpu() for g in zho))
+                                              zeeman_ho=None if zho is None else tuple(None if g is None else g.cpu() for g in zho),
+                                              knots=(phi_arr.detach().cpu(), theta_arr.detach().cpu()),
+                                              fields=_pep._selection_fields((B_lo, B_hi)))
         opt_rf = _dc_replace(opt, Threshold=0.0)
         batch = auto_batch_size(opt.BatchSize, H0.shape[0], n_orient)
         for s in range(0, n_orient, batch):

@@ -8,6 +8,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **`pepper` no longer loses transitions of systems with several nuclei (B135); their default spectra change.**
+  Transitions were chosen on EasySpin's fixed grid of a few orientations at the center field. Where nuclear
+  levels reorder between those orientations, strong transitions were dropped on every powder grid. They are
+  now chosen at every knot of the powder grid and at three fields. Cu(II) + 14N, `GridSize=[61, 4]`, against a
+  spectrum computed without interpolation: largest error 17.7 % of the maximum before, 0.3 % now. The default
+  `GridSize=[19, 4]` is still too coarse for such systems (6 %). Spectra can differ from EasySpin's by the
+  intensity EasySpin loses; `Options(TransitionGrid='easyspin')` restores its selection. Systems whose
+  transitions were dropped take longer because they are now simulated (Cu(II) + 14N and Mn(II) about 1.4x; nitroxide and
+  Cu(II) alone about 1 ms more). Crystals and
+  `Method='perturb'` are unaffected.
 - **Eigendecompositions with gradients of matrices above 48x48 are 5-8 times faster at 8 threads** (200 matrices, 56x56 and 72x72): they now
   use the thread pool with single-threaded BLAS, and on CUDA the size and memory limits, like those without gradients.
   `differentiable_spectrum` uses the same routine. Results are unchanged.

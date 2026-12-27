@@ -541,6 +541,12 @@ class Options:
         pepper's matrix method that is 96 orientations per batch at
         dimension 36 and 24 at dimension 72.  ``1`` processes orientations
         one at a time (debugging, low memory).
+    TransitionGrid : {'powder', 'easyspin'}, default 'powder'
+        pepper's matrix and hybrid methods: orientations at which transitions
+        are tested against ``Threshold`` before the simulation.  ``'powder'``:
+        every knot of the powder grid.  ``'easyspin'``: EasySpin's fixed grid
+        of a few orientations, which loses transitions of systems with several
+        nuclei; for comparisons with EasySpin.
     EquivalentNuclei : bool, default True
         pepper, ``Method='matrix'``: nuclei with the same isotope, hyperfine
         tensor and frame, and without quadrupole coupling, enter the
@@ -698,6 +704,7 @@ class Options:
     Threshold: float = 1e-4
     Verbosity: int = 0
     BatchSize: Optional[int] = None
+    TransitionGrid: str = 'powder'    # pepper: orientations for the transition pre-selection ('powder' or 'easyspin')
     EquivalentNuclei: bool = True     # pepper matrix method: simulate sets of equivalent nuclei as total-spin blocks (see docstring)
     Sites: Optional[list] = None      # crystal sites to include (1-based), EasySpin Opt.Sites
     separate: str = ''                # '', 'components', 'transitions', 'orientations', 'sites' (see docstring)
@@ -741,6 +748,8 @@ class Options:
             raise ValueError(
                 f"Options.AccumMethod must be None, 'binning', 'linear' or 'explicit'; got '{self.AccumMethod}'."
             )
+        if self.TransitionGrid not in ('powder', 'easyspin'):
+            raise ValueError(f"Options.TransitionGrid must be 'powder' or 'easyspin'; got {self.TransitionGrid!r}.")
         # Validate GridSize — accept int, [N_coarse, N_interp] or 'adaptive'
         if isinstance(self.GridSize, str):
             if self.GridSize != 'adaptive':
