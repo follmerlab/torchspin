@@ -1368,19 +1368,28 @@ def _finish_field_sweep(spec: torch.Tensor, x: torch.Tensor, dx: float, exp,
 
 
 def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=False, zeeman_ho=None,
-                     zero_field=False):
-    """EasySpin resfields transition pre-selection: transition rates of all level
-    pairs at the center field on a small D2h grid (TPSGridSize 4); keep the pairs
-    whose maximum rate reaches Opt.Threshold × the largest; pure nuclear
-    transitions are dropped when the hyperfine interaction is weak
-    (HFIStrength = max|A|·(I+1/2)/ν < 0.5).  Returns a list of (u, v) pairs.
+                     zero_field=False, knots=None):
+    """Transition pre-selection: transition rates of all level pairs at the center
+    field; keep the pairs whose maximum rate over the orientations reaches
+    Opt.Threshold × the largest; pure nuclear transitions are dropped when the
+    hyperfine interaction is weak (HFIStrength = max|A|·(I+1/2)/ν < 0.5).
+    Returns a list of (u, v) pairs.
+
+    Orientations: EasySpin resfields' small D2h grid (TPSGridSize 4) and, unless
+    ``Options.TransitionGrid = 'easyspin'``, every knot ``(phi, theta)`` of the
+    powder grid (``knots``).  Pairs are labeled by energy order, so where the
+    nuclear levels reorder a pair can be strong at a few knots only; the small
+    grid alone misses it, and its intensity is lost on every powder grid (B135).
+
     With ``zeeman_ho`` (Options.QuadraticZeeman) the eigenvectors are those of the
     full H(B_center) including B² n·G2·n + B³ G3[n,n,n].
 
     ``zero_field`` (B_center = 0, Options.ZeroField): the rates are summed over
     degenerate level clusters before the maximum and the threshold, and the
     pairs returned are the cluster labels of :func:`resfreqs_batch`
-    (first level of each cluster)."""
+    (first level of each cluster); the levels do not depend on the orientation
+    there, so the small grid is enough."""
+    from torchspin._linalg import eigh
     from torchspin.excitation import excitation_geometry, exp_mw_mode
     thr = float(opt.Threshold)
     n = H0.shape[0]
@@ -1389,32 +1398,38 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     if zero_field:
         return _preselect_pairs_zero_field(H0, mux, muy, muz, sys, exp, thr)
     phi_t, theta_t, _, _ = sphgrid('D2h', 4)
+    if knots is not None and opt.TransitionGrid == 'powder':
+        phi_t = torch.cat([phi_t, knots[0].detach().to(phi_t)])
+        theta_t = torch.cat([theta_t, knots[1].detach().to(theta_t)])
     geom = excitation_geometry(exp_mw_mode(exp))
-    Ex, Ey, Ez = -mux, -muy, -muz
     dev = H0.device
+    B = float(B_center)
+    H0, E = H0.detach(), -torch.stack([mux, muy, muz]).detach()
     max_rate = torch.zeros(n, n, dtype=torch.float64, device=dev)
-    for ph, th in zip(phi_t.tolist(), theta_t.tolist()):
-        st, ct, sp, cp = math.sin(th), math.cos(th), math.sin(ph), math.cos(ph)
-        muzL = st * (cp * mux + sp * muy) + ct * muz
-        H_c = H0 - float(B_center) * muzL
+    chunk = max(8, 2_000_000 // (n * n))
+    for ph, th in zip(phi_t.split(chunk), theta_t.split(chunk)):
+        st, ct, sp, cp = torch.sin(th), torch.cos(th), torch.sin(ph), torch.cos(ph)
+        zL = torch.stack([st * cp, st * sp, ct], dim=1)
+
+        def along(v):
+            return torch.einsum('ok,kij->oij', v.to(dev, E.dtype), E)
+        EzL = along(zL)
+        H_c = H0 + B * EzL
         if zeeman_ho is not None:
             from torchspin.ham_ezho import project_field_nonlinear_zeeman
-            Q2, Q3 = project_field_nonlinear_zeeman(
-                zeeman_ho, torch.tensor([[st * cp, st * sp, ct]], dtype=torch.float64))
-            if Q2 is not None:
-                H_c = H_c + float(B_center) ** 2 * Q2[0].to(device=dev, dtype=H_c.dtype)
-            if Q3 is not None:
-                H_c = H_c + float(B_center) ** 3 * Q3[0].to(device=dev, dtype=H_c.dtype)
-        _, V = torch.linalg.eigh(H_c)
-        Exy = cp * Ex + sp * Ey
+            Q2, Q3 = project_field_nonlinear_zeeman(zeeman_ho, zL)
+            for power, Q in ((2, Q2), (3, Q3)):
+                if Q is not None:
+                    H_c = H_c + B ** power * Q.detach().to(device=dev, dtype=H_c.dtype)
+        V = eigh(H_c)[1]
+        Vh = V.mH
         if geom.parallel:
-            EzL = st * Exy + ct * Ez
-            rate = (V.conj().T @ EzL @ V).abs() ** 2
+            rate = (Vh @ EzL @ V).abs() ** 2
         else:
-            EyL = -sp * Ex + cp * Ey
-            ExL = ct * Exy - st * Ez
-            rate = ((V.conj().T @ ExL @ V).abs() ** 2 + (V.conj().T @ EyL @ V).abs() ** 2) / 2
-        max_rate = torch.maximum(max_rate, rate.real.to(torch.float64))
+            xL = torch.stack([ct * cp, ct * sp, -st], dim=1)
+            yL = torch.stack([-sp, cp, torch.zeros_like(sp)], dim=1)
+            rate = ((Vh @ along(xL) @ V).abs() ** 2 + (Vh @ along(yL) @ V).abs() ** 2) / 2
+        max_rate = torch.maximum(max_rate, rate.amax(dim=0).to(torch.float64))
     keep = torch.triu(torch.ones(n, n, dtype=torch.bool, device=dev), diagonal=1)
     if sys.nNuclei > 0:
         nu = float(exp.mwFreq) * 1e3 if not freq_sweep else 1e9   # MHz (frequency sweeps: no exclusion)
@@ -2235,13 +2250,8 @@ def _pepper_single(
     _post_thr = 0.0 if _trans_all else float(opt.Threshold)
     if _user_pairs is not None:
         _pairs_sel = _user_pairs
-    elif zero_field:
-        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt, 0.0, freq_sweep=True,
-                                      zero_field=True) if not str(opt.Method).startswith('perturb') else None
     else:
-        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt,
-                                      float(exp.Field) if freq_sweep else 0.5 * (exp.Range[0] + exp.Range[1]),
-                                      freq_sweep=freq_sweep, zeeman_ho=_zho) if not str(opt.Method).startswith('perturb') else None
+        _pairs_sel = None                       # selected below, once the powder grid is known
 
     # Opt.separate='transitions': one spectrum row per transition slot (EasySpin
     # nSpectra = nTransitions).  Rows are collected per slot by _acc and, for the
@@ -2391,6 +2401,11 @@ def _pepper_single(
     phi_arr     = phi_arr.to(device)
     theta_arr   = theta_arr.to(device)
     weights_arr = weights_arr.to(device)
+
+    if _user_pairs is None and not str(opt.Method).startswith('perturb') and user_ori is None:
+        _B_sel = 0.0 if zero_field else float(exp.Field) if freq_sweep else 0.5 * (exp.Range[0] + exp.Range[1])
+        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt, _B_sel, freq_sweep=freq_sweep, zeeman_ho=_zho,
+                                      zero_field=zero_field, knots=(phi_arr, theta_arr))
 
     if opt.Verbosity >= 1:
         print(f"pepper: {n_orient} orientations, grid '{grid_sym}', N={opt.GridSize}")
