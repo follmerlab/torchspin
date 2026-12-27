@@ -109,14 +109,15 @@ class _FitProblem:
         options = FitOptions() if options is None else options
         tf = options.transforms if options.transforms else (result.transforms or None)
         options = _resolve_target(self.data, options)
-        self.options = replace(options, transforms=tf)
+        tie = options.tie if options.tie else (result.tie or None)
+        self.options = replace(options, transforms=tf, tie=tie)
         # options for the internal re-fits: quiet, no uncertainty step
         self.fit_options = replace(
             self.options, compute_uncertainties=False, verbosity=0, progress=None,
             callback=None, stop_when=None, keep_history=False)
         self.model_fn = model_fn
         self.p0 = p0
-        self.base = ParameterHandler(p0, vary=vary, lb=lb, ub=ub)
+        self.base = ParameterHandler(p0, vary=vary, lb=lb, ub=ub, tie=tie)
         names = list(self.base.get_names())
         if names != list(result.pnames):
             raise ValueError(
