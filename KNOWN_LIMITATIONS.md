@@ -295,7 +295,7 @@ dimensions 56, 40, 24 and 8 in place of 216).
   default one by the amounts above.
 - The steps of the section above (B135) remain inside the blocks.
 
-## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (Unreleased)
+## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (1.0.1)
 
 **Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
 stands for d_pert = prod(2I+1) levels of the perturbational nuclei, and the Mims amplitudes

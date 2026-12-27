@@ -6,6 +6,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-27
+
 ### Fixed
 
 - **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
@@ -19,6 +21,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   code should leave its hybrid (2I_core+1)-fold weaker than its matrix result (not yet confirmed
   in MATLAB); torchspin does not reproduce that (see
   KNOWN_LIMITATIONS.md).
+  **Results that change:** absolute amplitudes of `Method='hybrid'` spectra with
+  `Exp.Temperature` or `Sys.initState` drop by a factor of 2I+1 for every nucleus treated
+  perturbationally (3 per 14N, 2 per 1H). Scale factors and intensities saved from such
+  simulations with 1.0.0 or earlier no longer apply. Line shapes, spectra without
+  `Exp.Temperature` and `initState`, and all other methods are unchanged.
 - **`ham_nz(sys, B)` sign.** The field-valued form now returns `-mu.B`, like `ham_ez`,
   `ham_oz` and `ham`, so `ham(sys, B) - ham(sys, 0) == ham_ez(sys, B) + ham_nz(sys, B)`. The
   moment operators (`ham_nz(sys)`) and therefore every simulator are unchanged; only direct
