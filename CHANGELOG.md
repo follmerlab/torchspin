@@ -85,6 +85,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Adaptive powder grid (opt-in): `Options(GridSize='adaptive')`** for `pepper`. It starts from the
+  default `[19, 4]` and refines until the grid resolves the spectrum, or warns that it could not. On 351 random
+  systems (S = 1/2 to 5/2) one spectrum in ten was more than 8.6 % of its maximum off on the default grid and
+  1.3 % with this option; without a warning the largest error was 2.9 %. Easy systems cost the same as before,
+  high-spin ones typically 4-10 times as much. `adaptive_grid_size(sys, exp)` returns the grid; `esfit` keeps the
+  grid fixed during a fit and checks it at the result. The default grid is unchanged.
+
 - **Tied parameters, mixtures and shorter ranges in `esfit`.** `FitOptions.tie` makes a parameter follow
   another one (`{'Sys.g[1]': 'Sys.g[0]'}`, with an optional factor and offset). `p0['Sys']` may be a list of
   spin systems, with one `vary` entry per component, including `weight`. In `vary`, `lb` and `ub` dimensions

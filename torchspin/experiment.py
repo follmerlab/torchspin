@@ -497,7 +497,11 @@ class Options:
         (``N_coarse >= 2``, ``N_interp >= 1``).  The default gives 73 fine
         knots; increase ``N_coarse`` for strongly anisotropic or narrow-line
         spectra (:func:`~torchspin.grid_convergence` checks
-        convergence).
+        convergence).  ``'adaptive'`` (pepper only): start from the default
+        and refine until the knots resolve the resonance positions or the
+        spectrum changes by less than 1 % of its maximum; costs a second
+        simulation or more where the default is too coarse, and warns if the
+        finest grid (181 knots, at most 8000 orientations) is not enough.
     GridSymmetry : str, default 'auto'
         Symmetry of the powder grid, i.e. which part of the sphere is
         sampled.  ``'auto'`` or ``''``: the symmetry of the spin Hamiltonian
@@ -652,8 +656,8 @@ class Options:
     ------
     ValueError
         On construction, if ``Method`` or ``AccumMethod`` is not one of the
-        accepted names; ``GridSize`` is not an integer ``>= 2`` or a list
-        ``[N_coarse >= 2, N_interp >= 1]``; ``PaddingMultiplier`` is not a
+        accepted names; ``GridSize`` is not an integer ``>= 2``, a list
+        ``[N_coarse >= 2, N_interp >= 1]`` or ``'adaptive'``; ``PaddingMultiplier`` is not a
         finite number ``>= 0``; or ``GridSymmetry`` is not ``'auto'``, ``''``
         or one of the grid symmetries listed above.
 
@@ -683,7 +687,7 @@ class Options:
     AccumMethod: Optional[str] = None
     Accuracy: float = 1e-12
     MaxIterations: int = 15
-    GridSize: Union[int, List[int]] = field(default_factory=lambda: [19, 4])
+    GridSize: Union[int, List[int], str] = field(default_factory=lambda: [19, 4])
     GridSymmetry: str = 'auto'
     Threshold: float = 1e-4
     Verbosity: int = 0
@@ -707,6 +711,9 @@ class Options:
     @property
     def grid_size_coarse(self) -> int:
         """Coarse grid knot count (N_coarse from GridSize)."""
+        if self.GridSize == 'adaptive':
+            raise ValueError("Options.GridSize='adaptive' is supported by pepper only; give an integer or "
+                             "[N_coarse, N_interp] (torchspin.adaptive_grid_size finds one).")
         if isinstance(self.GridSize, (list, tuple)):
             return int(self.GridSize[0])
         return int(self.GridSize)
@@ -728,8 +735,11 @@ class Options:
             raise ValueError(
                 f"Options.AccumMethod must be None, 'binning', 'linear' or 'explicit'; got '{self.AccumMethod}'."
             )
-        # Validate GridSize — accept int or [N_coarse, N_interp]
-        if isinstance(self.GridSize, (list, tuple)):
+        # Validate GridSize — accept int, [N_coarse, N_interp] or 'adaptive'
+        if isinstance(self.GridSize, str):
+            if self.GridSize != 'adaptive':
+                raise ValueError(f"GridSize must be an int N, [N_coarse, N_interp] or 'adaptive'; got {self.GridSize!r}.")
+        elif isinstance(self.GridSize, (list, tuple)):
             if len(self.GridSize) < 1 or len(self.GridSize) > 2:
                 raise ValueError(
                     "GridSize must be an int N or a two-element list [N_coarse, N_interp]."

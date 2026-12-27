@@ -191,6 +191,11 @@ def grid_convergence(sys, exp: Experiment, opt: Optional[Options] = None,
     if refine < 2:
         raise ValueError('refine must be at least 2, otherwise nothing is refined.')
     opt = opt if opt is not None else Options()
+    if opt.GridSize == 'adaptive':
+        from dataclasses import replace
+
+        from torchspin.pepper import adaptive_grid_size
+        opt = replace(opt, GridSize=adaptive_grid_size(sys, exp, opt))
     coarse = [int(v) for v in np.atleast_1d(np.asarray(opt.GridSize)).astype(int)]
     n_coarse = coarse[0]
     n_interp = coarse[1] if len(coarse) > 1 else 1

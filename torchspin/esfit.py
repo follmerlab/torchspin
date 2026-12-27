@@ -3950,6 +3950,40 @@ def reduce_bounds(result: FitResult, k: float = 3.0):
     return lb_full, ub_full
 
 
+def _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume) -> 'FitResult':
+    """:func:`esfit` of a dict-style fit with ``Options.GridSize='adaptive'``: the grid is chosen at
+    the start values and kept during the fit, so that the spectrum changes smoothly with the
+    parameters. If the fitted parameters need a finer one, the fit is continued with it."""
+    from torchspin import _fit_transforms as _ft
+    from torchspin.pepper import adaptive_grid_size
+
+    def grid_at(names, values):
+        q = _ft.seed_p0(p0, names, values) if names else p0
+        return adaptive_grid_size(q['Sys'], q['Exp'], q['Opt'])
+
+    def on_grid(q, grid):
+        return dict(q, Opt=dataclasses.replace(q['Opt'], GridSize=list(grid)))
+    if resume is not None:
+        grid = grid_at(list(resume.pnames), resume.pfit)
+    else:
+        grid = grid_at(None, None)
+    res = esfit(data, model_fn, on_grid(p0, grid), vary=vary, lb=lb, ub=ub, options=options, resume=resume)
+    for _ in range(3):
+        needed = grid_at(res.pnames_full, res.p_full)
+        if needed[0] <= grid[0] or res.interrupted:
+            break
+        grid = needed
+        start = _ft.seed_p0(p0, res.pnames_full, np.clip(res.p_full, res.lb, res.ub))
+        finer = esfit(data, model_fn, on_grid(start, grid), lb=_ft.names_to_nested(res.pnames_full, res.lb),
+                      ub=_ft.names_to_nested(res.pnames_full, res.ub), options=options)
+        finer.n_evaluations += res.n_evaluations
+        finer.elapsed_s += res.elapsed_s
+        finer.p_start = res.p_start
+        res = finer
+    res.message = f"{res.message} (powder grid {grid})"
+    return res
+
+
 _LOCAL_METHODS = ('lm', 'simplex', 'levmar', 'trf', 'lbfgsb', 'powell')
 
 
@@ -4325,6 +4359,8 @@ def esfit(
     # 1. Validate inputs (a list of array blocks is a global fit)
     if options is None:
         options = FitOptions()
+    if isinstance(p0, dict) and getattr(p0.get('Opt'), 'GridSize', None) == 'adaptive':
+        return _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume)
     _validate_fit_options(options)
     blocks = None
     if _is_block_list(data):

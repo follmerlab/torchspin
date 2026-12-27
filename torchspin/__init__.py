@@ -85,7 +85,7 @@ from torchspin.ham_so import ham_so
 from torchspin.ham_zf import ham_zf, zfsframes
 from torchspin.hamsymm import hamsymm
 from torchspin.makespec import makespec
-from torchspin.pepper import pepper
+from torchspin.pepper import pepper, adaptive_grid_size
 from torchspin.gridcheck import GridConvergence, grid_convergence
 from torchspin.pepper_autograd import pepper_autograd
 from torchspin.rotations import erot
@@ -172,7 +172,7 @@ __all__ = [
     'blochsteady',
     'BlochOptions',
     'pepper',
-    'grid_convergence',
+    'grid_convergence', 'adaptive_grid_size',
     'GridConvergence',
     'garlic',
     'fastmotion',
