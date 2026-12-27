@@ -4,7 +4,16 @@ Port of EasySpin's ``ham_nz.m``.
 
 The nuclear Zeeman interaction is::
 
-    H_NZ = mux*B[0] + muy*B[1] + muz*B[2]   (positive sign — opposite to electron Zeeman)
+    H_NZ = -(mux*B[0] + muy*B[1] + muz*B[2])
+
+the same form as :func:`~torchspin.ham_ez.ham_ez` and ``ham_oz``, so that
+``ham(sys, B)`` equals the sum of the term helpers.  The *operators* carry the
+positive nuclear prefactor (for gn > 0 the moment is parallel to I, whereas the
+electron moment is antiparallel to S); the sign of the energy comes from the
+``-mu.B`` form, not from the prefactor.  This differs from EasySpin 6.0.x
+``ham_nz(Sys, B)``, whose code returns ``+mu.B`` although its own help text
+states ``H = -(mux*B(1)+muy*B(2)+muz*B(3))``; EasySpin's ``ham(Sys, B)``
+assembles ``-mu.B`` like torchspin.  See KNOWN_LIMITATIONS.md.
 
 where the nuclear magnetic-dipole-moment operators are::
 
@@ -62,9 +71,11 @@ def ham_nz(
 
     Notes
     -----
-    The sign convention is **positive** (opposite to electron Zeeman)::
-
-        H = mux*B[0] + muy*B[1] + muz*B[2]
+    The Hamiltonian is ``H = -(mux*B[0] + muy*B[1] + muz*B[2])`` with the
+    moment operators below, consistent with ``ham_ez``/``ham_oz`` and with
+    :func:`~torchspin.ham.ham`.  EasySpin's standalone ``ham_nz(Sys, B)``
+    returns the opposite sign (its code and documentation disagree); the
+    moment operators themselves are identical to EasySpin's.
 
     Prefactor: ``pre = +NMAGN/PLANCK * gn * gnscale  [Hz/T] * 1e-9  →  [MHz/mT]``
     """
@@ -134,6 +145,7 @@ def ham_nz(
     else:
         Bvec = [float(b) for b in B0]
 
-    # Positive sign for nuclear Zeeman
-    H = muxM * Bvec[0] + muyM * Bvec[1] + muzM * Bvec[2]
+    # H = -mu.B, as in ham_ez/ham_oz and ham(); EasySpin's ham_nz.m computes
+    # +mu.B here despite documenting -mu.B (see module docstring).
+    H = -(muxM * Bvec[0] + muyM * Bvec[1] + muzM * Bvec[2])
     return H

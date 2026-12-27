@@ -21,6 +21,19 @@ available, standard errors and the parameter covariance.
    :members:
    :exclude-members: __init__, __post_init__
 
+.. autofunction:: reduce_bounds
+
+Uncertainties beyond the covariance
+-----------------------------------
+
+.. autofunction:: profile_likelihood
+
+.. autofunction:: residual_bootstrap
+
+.. autofunction:: effective_sample_size
+
+.. autofunction:: correlation_corrected
+
 .. seealso::
 
    :doc:`/tutorials/03_spectral_fitting`, :doc:`/tutorials/05_fitting_real_world`,
