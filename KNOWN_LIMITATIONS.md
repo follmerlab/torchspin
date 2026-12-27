@@ -185,7 +185,18 @@ on a finer grid and reports what changed — the only trustworthy test, and the
 one used to produce the table above.  The two `cupc_grid19_4N_*` cases are kept in the validation suite as
 the record of this.
 
-## Pepper matrix method: spectra with several nuclei are not smooth in the parameters (B135, open)
+## Pepper matrix method: spectra with several nuclei are not smooth in the parameters (B135, reduced)
+
+**Unreleased: most of this is fixed.** The largest part came from the transition pre-selection, which followed
+EasySpin (level pairs tested at a few fixed orientations, at the center field). `pepper` and its differentiable
+route now test them at every knot of the powder grid and at 1/6, 1/2 and 5/6 of the field range, so the intensity
+is no longer lost. Deliberate deviation from EasySpin; `Options(TransitionGrid='easyspin')` gives its selection.
+Measured for 63Cu + 14N (A(Cu) = [50 50 500], A(N) = 40 MHz, 9.5 GHz): error at `GridSize` [61 4] 17.7 % -> 0.3 %
+of the maximum; largest second difference along a smooth 25-point parameter line at [31 4], 36 % -> 6 %.
+What remains comes from following transitions by energy order between knots: use a grid of about [61 4]
+(the default [19 4] is about 6 % off here), and expect smaller steps in fits. The text and numbers below, and the
+pre-selection losses quoted in the sections on choosing a method and on equivalent nuclei, describe
+`TransitionGrid='easyspin'`.
 
 For S = 1/2 systems with a large metal hyperfine coupling and one or more ligand nuclei, the
 `matrix` method's spectrum can change in steps when a parameter changes smoothly. Synthetic Cu(II)

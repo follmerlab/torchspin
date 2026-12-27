@@ -1367,8 +1367,14 @@ def _finish_field_sweep(spec: torch.Tensor, x: torch.Tensor, dx: float, exp,
     return out[0] if spec.ndim == 1 else torch.stack(out)
 
 
+def _selection_fields(field_range):
+    """Fields besides the center at which transitions are pre-selected: 1/6 and 5/6 of the range."""
+    lo, hi = float(field_range[0]), float(field_range[1])
+    return tuple(lo + f * (hi - lo) for f in (1 / 6, 5 / 6))
+
+
 def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=False, zeeman_ho=None,
-                     zero_field=False, knots=None):
+                     zero_field=False, knots=None, fields=()):
     """Transition pre-selection: transition rates of all level pairs at the center
     field; keep the pairs whose maximum rate over the orientations reaches
     Opt.Threshold × the largest; pure nuclear transitions are dropped when the
@@ -1380,6 +1386,8 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     powder grid (``knots``).  Pairs are labeled by energy order, so where the
     nuclear levels reorder a pair can be strong at a few knots only; the small
     grid alone misses it, and its intensity is lost on every powder grid (B135).
+    Levels can also reorder between the center field and the resonance, so the
+    knots are tested at the further ``fields`` (mT) as well.
 
     With ``zeeman_ho`` (Options.QuadraticZeeman) the eigenvectors are those of the
     full H(B_center) including B² n·G2·n + B³ G3[n,n,n].
@@ -1398,16 +1406,17 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     if zero_field:
         return _preselect_pairs_zero_field(H0, mux, muy, muz, sys, exp, thr)
     phi_t, theta_t, _, _ = sphgrid('D2h', 4)
+    todo = [(float(B_center), phi_t, theta_t)]
     if knots is not None and opt.TransitionGrid == 'powder':
-        phi_t = torch.cat([phi_t, knots[0].detach().to(phi_t)])
-        theta_t = torch.cat([theta_t, knots[1].detach().to(theta_t)])
+        phi_k, theta_k = knots[0].detach().to(phi_t), knots[1].detach().to(theta_t)
+        todo = [(float(B_center), torch.cat([phi_t, phi_k]), torch.cat([theta_t, theta_k]))]
+        todo += [(float(b), phi_k, theta_k) for b in fields]
     geom = excitation_geometry(exp_mw_mode(exp))
     dev = H0.device
-    B = float(B_center)
     H0, E = H0.detach(), -torch.stack([mux, muy, muz]).detach()
     max_rate = torch.zeros(n, n, dtype=torch.float64, device=dev)
     chunk = max(8, 2_000_000 // (n * n))
-    for ph, th in zip(phi_t.split(chunk), theta_t.split(chunk)):
+    for B, ph, th in ((b, p, t) for b, ps, ts in todo for p, t in zip(ps.split(chunk), ts.split(chunk))):
         st, ct, sp, cp = torch.sin(th), torch.cos(th), torch.sin(ph), torch.cos(ph)
         zL = torch.stack([st * cp, st * sp, ct], dim=1)
 
@@ -2405,7 +2414,8 @@ def _pepper_single(
     if _user_pairs is None and not str(opt.Method).startswith('perturb') and user_ori is None:
         _B_sel = 0.0 if zero_field else float(exp.Field) if freq_sweep else 0.5 * (exp.Range[0] + exp.Range[1])
         _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt, _B_sel, freq_sweep=freq_sweep, zeeman_ho=_zho,
-                                      zero_field=zero_field, knots=(phi_arr, theta_arr))
+                                      zero_field=zero_field, knots=(phi_arr, theta_arr),
+                                      fields=() if freq_sweep else _selection_fields(exp.Range))
 
     if opt.Verbosity >= 1:
         print(f"pepper: {n_orient} orientations, grid '{grid_sym}', N={opt.GridSize}")

@@ -42,12 +42,25 @@ def test_converges_with_the_grid():
     assert diff(y[0], y[1]) < 5e-3
 
 
-def test_differentiable_route_selects_the_same_transitions():
-    exp, opt = Experiment(**EXP), Options(GridSize=[31, 4])
+def test_differentiable_route_keeps_every_transition_that_matters():
+    """Compared with itself: on coarse grids this route interpolates differently from the default one."""
     g = torch.tensor(CU_N['g'], dtype=torch.float64, requires_grad=True)
-    a = pepper(SpinSystem(**dict(CU_N, g=g)), exp, opt)[1]
-    assert a.requires_grad
-    assert diff(a.detach(), pepper(SpinSystem(**CU_N), exp, opt)[1]) < 1e-6
+    s = SpinSystem(**dict(CU_N, g=g))
+
+    def run(**kw):
+        y = pepper(s, Experiment(**EXP), Options(GridSize=[61, 4], **kw))[1]
+        assert y.requires_grad
+        return y.detach()
+    ref = run(Threshold=0.0)
+    assert diff(run(), ref) < 1e-3
+    assert diff(run(TransitionGrid='easyspin'), ref) > 0.1
+
+
+def test_levels_that_reorder_between_the_center_field_and_the_resonance():
+    """Cu + 2 equivalent N at 25 knots: selecting at the center field alone loses 8 % of the maximum."""
+    kw, _, exp = CASES['Cu + 2 equivalent N']
+    ref = pepper(SpinSystem(**kw), Experiment(**exp), Options(GridSize=[25, 4], Threshold=0.0))[1]
+    assert diff(pepper(SpinSystem(**kw), Experiment(**exp), Options(GridSize=[25, 4]))[1], ref) < 1e-3
 
 
 def test_no_large_steps_along_a_smooth_parameter_path():

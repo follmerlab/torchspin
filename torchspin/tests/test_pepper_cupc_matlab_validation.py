@@ -143,8 +143,9 @@ def _run(c):
     # less intensity to the transition pre-selection than either full-space code:
     # cupc_isotope_2N_matrix keeps 96.1 % of the integrated absorption against 92.6 %
     # (EasySpin's is within 0.1 % of the latter), and differs from EasySpin by cosine
-    # 0.986.  test_equivalent_nuclei.py covers the blocks.
-    opt = dataclasses.replace(_opt(c.Opt), EquivalentNuclei=False)
+    # 0.986.  test_equivalent_nuclei.py covers the blocks.  TransitionGrid='easyspin' selects
+    # transitions where EasySpin does; the default finds more of them (B135, test_preselection.py).
+    opt = dataclasses.replace(_opt(c.Opt), EquivalentNuclei=False, TransitionGrid='easyspin')
     if _get(c, 'Sys2') is not None:
         systems = [_sys(c.Sys), _sys(c.Sys2)]
         return pepper(systems, exp_from_mat(c.Exp, c.Sys), opt)
