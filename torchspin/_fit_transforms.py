@@ -192,8 +192,121 @@ class TransformedParameterHandler:
 # Parameter names <-> locations
 # -----------------------------------------------------------------------------
 
-_NAME_RE = re.compile(r'^([^.\[\]]+)\.([^.\[\]]+)(?:\[([0-9, ]+)\])?$')
+_NAME_RE = re.compile(r'^([^.\[\]]+(?:\[[0-9]+\])?)\.([^.\[\]]+)(?:\[([0-9, ]+)\])?$')
 _ARRAY_NAME_RE = re.compile(r'^p([0-9]+)$')
+
+
+_KEY_RE = re.compile(r'^([^.\[\]]+)(?:\[([0-9]+)\])?$')
+
+
+def get_object(params: dict, key: str):
+    """The object a parameter key addresses: ``params['Sys']`` for ``'Sys'``,
+    ``params['Sys'][1]`` (a component of a mixture) for ``'Sys[1]'``."""
+    m = _KEY_RE.match(key)
+    if m is None or m.group(1) not in params:
+        raise ValueError(f"key {key!r} not found in p0")
+    obj = params[m.group(1)]
+    if m.group(2) is None:
+        if isinstance(obj, (list, tuple)):
+            raise ValueError(f"p0[{key!r}] is a list of {len(obj)} components: name one of them, e.g. '{key}[0]', "
+                             "or give a list with one entry per component")
+        return obj
+    i = int(m.group(2))
+    if not isinstance(obj, (list, tuple)) or i >= len(obj):
+        raise ValueError(f"p0[{m.group(1)!r}] has no component {i} (key {key!r})")
+    return obj[i]
+
+
+def component_specs(spec: dict, p0: dict, what: str) -> dict:
+    """``vary``/``lb``/``ub`` with a list of specifications (one per component of a
+    mixture, ``None`` or ``{}`` for a component that is not varied) written out as
+    ``{'Sys[0]': {...}, 'Sys[1]': {...}}``."""
+    out: dict = {}
+    for key, sub in spec.items():
+        if isinstance(sub, (list, tuple)):
+            obj = p0.get(key)
+            if not isinstance(obj, (list, tuple)) or len(obj) != len(sub):
+                raise ValueError(f"{what}[{key!r}] is a list of {len(sub)} entries, so p0[{key!r}] must be a list "
+                                 "of as many components")
+            for i, part in enumerate(sub):
+                if part:
+                    out[f'{key}[{i}]'] = part
+        else:
+            out[key] = sub
+    return out
+
+
+def match_shape(value, shape: tuple, name: str, what: str) -> np.ndarray:
+    """``value`` in the shape a field has on its object.  Dimensions of length 1 may be
+    left out (``[0.01, 0.01, 0.02]`` for ``g`` of shape ``(1, 3)``), and one number
+    stands for every element."""
+    a = np.asarray(value, dtype=float)
+    if a.shape == shape:
+        return a
+    if a.ndim == 0:
+        return np.full(shape, float(a))
+    if tuple(n for n in a.shape if n != 1) == tuple(n for n in shape if n != 1):
+        return a.reshape(shape)
+    raise ValueError(f"{name}: p0 shape {shape} != {what} shape {a.shape}")
+
+
+def element_names(params: dict, name: str) -> list:
+    """Full names of the elements ``name`` addresses: ``'Sys.g[1]'`` -> ``['Sys.g[0,1]']``
+    where the leading dimensions have length 1, ``'Sys.lwpp'`` -> both elements."""
+    key, field, index = parse_dict_name(name)
+    obj = get_object(params, key)
+    if not hasattr(obj, field):
+        raise ValueError(f"{key!r} has no field {field!r} (parameter name {name!r})")
+    v = getattr(obj, field)
+    if v is None:
+        raise ValueError(f"{name!r}: {key}.{field} is not set in p0")
+    shape = tuple(np.shape(v))
+    if not shape:
+        if index is not None:
+            raise ValueError(f"{name!r}: {key}.{field} is a single number")
+        return [f'{key}.{field}']
+    if index is None:
+        todo = list(np.ndindex(*shape))
+    else:
+        if len(index) < len(shape) and all(n == 1 for n in shape[:len(shape) - len(index)]):
+            index = (0,) * (len(shape) - len(index)) + index
+        if len(index) != len(shape) or any(i >= n for i, n in zip(index, shape)):
+            raise ValueError(f"{name!r}: index outside {key}.{field} of shape {shape}")
+        todo = [index]
+    return [f"{key}.{field}[{','.join(map(str, ix))}]" for ix in todo]
+
+
+def resolve_ties(tie: dict, pnames: list, names_of) -> list:
+    """``FitOptions.tie`` as ``[(tied, source, factor, offset), ...]``, positions in
+    ``pnames``; ``names_of(name)`` gives the element names a name stands for."""
+    pos = {n: i for i, n in enumerate(pnames)}
+    out, tied = [], set()
+    for target, spec in tie.items():
+        parts = (spec,) if isinstance(spec, str) else tuple(spec)
+        if not 1 <= len(parts) <= 3 or not isinstance(parts[0], str):
+            raise ValueError(f"FitOptions.tie[{target!r}] must be a parameter name, (name, factor) or "
+                             f"(name, factor, offset), got {spec!r}")
+        factor = float(parts[1]) if len(parts) > 1 else 1.0
+        offset = float(parts[2]) if len(parts) > 2 else 0.0
+        if not (np.isfinite(factor) and np.isfinite(offset)):
+            raise ValueError(f"FitOptions.tie[{target!r}]: factor and offset must be finite, got {spec!r}")
+        t, src = names_of(target), names_of(parts[0])
+        if len(src) == 1:
+            src = src * len(t)
+        if len(src) != len(t):
+            raise ValueError(f"FitOptions.tie: {target!r} has {len(t)} elements but {parts[0]!r} has {len(src)}")
+        for a, b in zip(t, src):
+            if b not in pos:
+                raise ValueError(f"FitOptions.tie: {b!r} is not a parameter of this fit; name it in vary (or lb/ub)")
+            if a in tied:
+                raise ValueError(f"FitOptions.tie: {a!r} is tied twice")
+            tied.add(a)
+            out.append((pos[a], pos[b], factor, offset))
+    for a, b, _, _ in out:
+        if pnames[b] in tied:
+            raise ValueError(f"FitOptions.tie: {pnames[a]!r} is tied to {pnames[b]!r}, which is itself tied; "
+                             "tie both to the same free parameter")
+    return out
 
 
 def parse_dict_name(name: str):
@@ -275,11 +388,13 @@ def seed_p0(p0, names, values):
         new = copy.deepcopy(p0)
         for name, v in zip(names, values):
             key, field, index = parse_dict_name(name)
-            if key not in new:
-                raise ValueError(f"resume parameter {name!r}: key {key!r} not in p0")
-            if not hasattr(new[key], field):
+            try:
+                obj = get_object(new, key)
+            except ValueError as e:
+                raise ValueError(f"resume parameter {name!r}: {e}") from None
+            if not hasattr(obj, field):
                 raise ValueError(f"resume parameter {name!r}: p0[{key!r}] has no field {field!r}")
-            cur = getattr(new[key], field)
+            cur = getattr(obj, field)
             if index is not None:
                 try:
                     import torch
@@ -292,7 +407,7 @@ def seed_p0(p0, names, values):
                         f"of shape {shape}")
             elif np.ndim(cur) != 0:
                 raise ValueError(f"resume parameter {name!r}: {key}.{field} is not a scalar")
-            set_field_element(new[key], field, index, v)
+            set_field_element(obj, field, index, v)
         return new
     p = np.array(p0, dtype=float, copy=True)
     for name, v in zip(names, values):

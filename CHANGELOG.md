@@ -85,6 +85,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Tied parameters, mixtures and shorter ranges in `esfit`.** `FitOptions.tie` makes a parameter follow
+  another one (`{'Sys.g[1]': 'Sys.g[0]'}`, with an optional factor and offset). `p0['Sys']` may be a list of
+  spin systems, with one `vary` entry per component, including `weight`. In `vary`, `lb` and `ub` dimensions
+  of length 1 may be left out and one number applies to all elements (`'g': 0.01`).
+- **Exact derivatives for a user's own model in `esfit`.** A model function that computes with torch
+  operations or calls `pepper`, and returns a tensor (or a list of them in a global fit), is now fitted with
+  `'lm'` and the exact Jacobian under `method='auto'`, after the same check against the model at `p0`. Such
+  fits used the simplex before. NumPy models are unchanged.
+
 - **Parameter transforms in `esfit`:** `FitOptions.transforms={'Sys.tcorr': 'log', ...}`
   (`'linear'`, `'log'` = log10, `'softplus'`, the same definitions as `ml.ParamSpec`). The
   optimizer and the uncertainty Jacobian work in transformed coordinates; the model always

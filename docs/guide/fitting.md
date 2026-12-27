@@ -120,6 +120,14 @@ For a closer look at one parameter use `profile_likelihood` (pass
   `FitOptions.weights` weights them.
 - **Other minima:** `FitOptions(n_starts=8, seed=0)` repeats the fit from points
   spread over the bounds and lists the other minima in `FitResult.alternatives`.
+- **Mixtures:** `p0 = {'Sys': [sys_a, sys_b], 'Exp': exp}` with
+  `vary = {'Sys': [{'g': 0.01}, {'weight': 0.5}]}`; keep one weight fixed.
+- **Tied parameters:** `FitOptions(tie={'Sys.g[1]': 'Sys.g[0]'})` keeps g axial;
+  `{'Sys[1].lwpp': 'Sys[0].lwpp'}` gives two components one line width;
+  `{'p2': ('p0', 1.5)}` keeps a ratio.  The number of free parameters, the
+  fit time and the uncertainties all follow.
+- **Your own model:** if it computes with torch operations (or calls `pepper`)
+  and returns a tensor, esfit uses exact derivatives for it as well.
 - **Quantities that span decades:** `FitOptions(transforms={'Sys.tcorr': 'log'})`.
 - **Save and resume:** `result.save('fit.json')`, `FitResult.load('fit.json')`,
   `esfit(..., resume=result)`; `reduce_bounds(result)` narrows the bounds.

@@ -35,11 +35,15 @@ class FitOptions:
         Optimization algorithm. Any other value makes :func:`esfit` raise
         ``ValueError``.
 
-        - ``'auto'``: ``'lm'`` with the exact Jacobian when the model is
-          :func:`~torchspin.pepper` with a spin system as parameters
-          (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of ``Sys``) and its
-          derivatives pass a check against the model at ``p0``; ``'simplex'``
-          for every other model. ``FitResult.algorithm`` names the one used.
+        - ``'auto'``: ``'lm'`` with the exact Jacobian when the model has
+          exact derivatives that pass a check against the model at ``p0``;
+          ``'simplex'`` otherwise. Exact derivatives exist for
+          :func:`~torchspin.pepper` with a spin system or a mixture as
+          parameters (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of
+          ``Sys``), and for a model function that computes its output from
+          its parameters with torch operations or torchspin simulators and
+          returns a tensor (not NumPy); it is then also called with a tensor
+          ``p`` that requires grad. ``FitResult.algorithm`` names the one used.
         - ``'simplex'``: Nelder-Mead in parameters rescaled to [-1, 1] (local,
           derivative-free; port of EasySpin's ``esfit_simplex``).
         - ``'levmar'``: Levenberg-Marquardt on the residual vector (local;
@@ -149,6 +153,18 @@ class FitOptions:
         For white noise the factor is close to 1. ``False`` treats the
         residuals as independent, which makes the error bars too small when
         they are not.
+    tie : dict, optional
+        Parameters that follow another one instead of being fitted on their
+        own: ``{tied: source}``, ``{tied: (source, factor)}`` or ``{tied:
+        (source, factor, offset)}`` sets ``tied = factor * source + offset``
+        in every model call. Names are those of ``FitResult.pnames``
+        (``'Sys.g[0,1]'``, ``'p1'``); leading indices of dimensions of length
+        1 may be left out (``'Sys.g[1]'``), and a name without index means
+        all elements (``{'Sys[1].lwpp': 'Sys[0].lwpp'}``). The source must be
+        named in ``vary`` (or ``lb``/``ub``); the tied parameter need not be,
+        and its own ``vary`` and start value are ignored. Example, axial g:
+        ``{'Sys.g[1]': 'Sys.g[0]'}``. Tied parameters count as fixed in
+        ``FitResult`` (``p_full`` holds their values).
     grid_points : int, default 10
         ``'grid'``: points per parameter axis (at least 2), from ``lb`` to
         ``ub`` inclusive. The grid has ``grid_points ** n_active`` points;
@@ -364,6 +380,7 @@ class FitOptions:
     callback: Optional[Callable] = None
     compute_uncertainties: bool = True
     correlated_noise: bool = True
+    tie: Optional[dict] = None
     # Grid search options
     grid_points: int = 10
     # Monte Carlo / simulated annealing options
@@ -657,6 +674,7 @@ class FitResult:
     history: Optional[list] = None           # [(p_active_physical, rmsd), ...] with keep_history
     rmsd_blocks: Optional[list] = None       # per-block RMSD of a global fit
     alternatives: Optional[list] = None      # other minima of a multi-start fit
+    tie: Optional[dict] = None               # FitOptions.tie of the fit
     n_eff: Optional[float] = None            # effective number of independent residuals
 
     _FORMAT = 'torchspin.FitResult'
@@ -816,7 +834,8 @@ class TorchSpinParameterHandler:
         p0: dict,
         vary: Optional[dict] = None,
         lb: Optional[dict] = None,
-        ub: Optional[dict] = None
+        ub: Optional[dict] = None,
+        tie: Optional[dict] = None,
     ):
         """
         Initialize handler for dict-style parameters.
@@ -829,13 +848,14 @@ class TorchSpinParameterHandler:
             Variation specification, e.g. {'Sys': {'g': [[0.01, 0.01, 0.01]]}}
         lb, ub : dict, optional
             Explicit bounds (mutually exclusive with vary)
+        tie : dict, optional
+            ``FitOptions.tie``
         """
-        from torchspin import SpinSystem, Experiment
-        
+        from torchspin._fit_transforms import component_specs, element_names, resolve_ties
         self.p0_dict = p0
-        self.vary_dict = vary
-        self.lb_dict = lb
-        self.ub_dict = ub
+        self.vary_dict = None if vary is None else component_specs(vary, p0, 'vary')
+        self.lb_dict = None if lb is None else component_specs(lb, p0, 'lb')
+        self.ub_dict = None if ub is None else component_specs(ub, p0, 'ub')
         
         # Parse vary/bounds specification
         if vary is not None and (lb is not None or ub is not None):
@@ -852,6 +872,14 @@ class TorchSpinParameterHandler:
         else:
             raise ValueError("Must specify either 'vary' or 'lb'/'ub'")
         
+        self.ties = []
+        if tie:
+            for name in tie:                       # tied fields that are not in vary: all elements, fixed
+                self._add_fixed_field(element_names(p0, name)[0])
+            self.ties = resolve_ties(tie, self.pnames, lambda name: element_names(p0, name))
+            for i, *_ in self.ties:                # not a free parameter of its own
+                self.param_map[i]['lb'] = self.param_map[i]['ub'] = self.param_map[i]['value']
+
         # Create flat parameter vector
         self.n_params = len(self.param_map)
         self.p0_vec = np.array([entry['value'] for entry in self.param_map])
@@ -886,13 +914,24 @@ class TorchSpinParameterHandler:
             return 0.0
         return lb
 
+    def _add_fixed_field(self, name: str) -> None:
+        """Add every element of the field ``name`` belongs to as fixed parameters."""
+        from torchspin._fit_transforms import element_names, get_object, parse_dict_name
+        if name in self.pnames:
+            return
+        key, field, _ = parse_dict_name(name)
+        v = getattr(get_object(self.p0_dict, key), field)
+        for n in element_names(self.p0_dict, f'{key}.{field}'):
+            index = parse_dict_name(n)[2]
+            x = float(v if index is None else np.asarray(v.detach().cpu() if torch.is_tensor(v) else v)[index])
+            self.param_map.append({'key': key, 'field': field, 'index': index, 'value': x, 'lb': x, 'ub': x})
+            self.pnames.append(n)
+
     def _parse_vary(self):
         """Parse vary specification to build parameter map."""
+        from torchspin._fit_transforms import get_object, match_shape
         for key, vary_spec in self.vary_dict.items():
-            if key not in self.p0_dict:
-                raise ValueError(f"Key '{key}' in vary not found in p0")
-            
-            obj = self.p0_dict[key]
+            obj = get_object(self.p0_dict, key)
             
             # Iterate over fields to vary
             for field, vary_val in vary_spec.items():
@@ -910,12 +949,7 @@ class TorchSpinParameterHandler:
                 # Handle different value types
                 if isinstance(p0_val, (list, np.ndarray)):
                     p0_array = np.asarray(p0_val)
-                    vary_array = np.asarray(vary_val)
-                    
-                    if p0_array.shape != vary_array.shape:
-                        raise ValueError(
-                            f"{key}.{field}: p0 shape {p0_array.shape} != vary shape {vary_array.shape}"
-                        )
+                    vary_array = match_shape(vary_val, p0_array.shape, f'{key}.{field}', 'vary')
                     
                     # Flatten and add each element
                     p0_flat = p0_array.ravel()
@@ -961,6 +995,7 @@ class TorchSpinParameterHandler:
         and reference fields present in ``p0`` — same layout as ``vary``,
         e.g. ``lb={'Sys': {'g': [[1.9, 1.9, 1.9]]}}``.
         """
+        from torchspin._fit_transforms import get_object, match_shape
         if self.lb_dict is None or self.ub_dict is None:
             raise ValueError(
                 "Dict-style bounds require both 'lb' and 'ub'.")
@@ -968,13 +1003,11 @@ class TorchSpinParameterHandler:
             raise ValueError("'lb' and 'ub' must have the same keys.")
 
         for key, lb_spec in self.lb_dict.items():
-            if key not in self.p0_dict:
-                raise ValueError(f"Key '{key}' in lb/ub not found in p0")
             ub_spec = self.ub_dict[key]
             if set(lb_spec.keys()) != set(ub_spec.keys()):
                 raise ValueError(
                     f"'{key}': lb and ub must specify the same fields.")
-            obj = self.p0_dict[key]
+            obj = get_object(self.p0_dict, key)
 
             for field, lb_val in lb_spec.items():
                 if not hasattr(obj, field):
@@ -991,14 +1024,8 @@ class TorchSpinParameterHandler:
 
                 if isinstance(p0_val, (list, np.ndarray)):
                     p0_array = np.asarray(p0_val, dtype=float)
-                    lb_array = np.asarray(lb_val, dtype=float)
-                    ub_array = np.asarray(ub_val, dtype=float)
-                    if (p0_array.shape != lb_array.shape
-                            or p0_array.shape != ub_array.shape):
-                        raise ValueError(
-                            f"{key}.{field}: p0 shape {p0_array.shape} != "
-                            f"lb shape {lb_array.shape} / ub shape "
-                            f"{ub_array.shape}")
+                    lb_array = match_shape(lb_val, p0_array.shape, f'{key}.{field}', 'lb')
+                    ub_array = match_shape(ub_val, p0_array.shape, f'{key}.{field}', 'ub')
                     p0_flat = p0_array.ravel()
                     lb_flat = lb_array.ravel()
                     ub_flat = ub_array.ravel()
@@ -1050,11 +1077,10 @@ class TorchSpinParameterHandler:
         if isinstance(params, np.ndarray):
             return params[self.active_mask]
         
-        # Extract from dict
+        from torchspin._fit_transforms import get_object
         pvec = np.zeros(self.n_params)
         for i, entry in enumerate(self.param_map):
-            obj = params[entry['key']]
-            val = getattr(obj, entry['field'])
+            val = getattr(get_object(params, entry['key']), entry['field'])
             
             if entry['index'] is not None:
                 # Convert to numpy array to handle tensor/list indexing
@@ -1068,19 +1094,15 @@ class TorchSpinParameterHandler:
     def to_dict(self, pvec_active: np.ndarray) -> dict:
         """Convert active parameter vector to dict structure."""
         import copy
-        import torch
-        from torchspin import SpinSystem, Experiment
-        
-        # Expand active vector to full vector
-        pvec_full = self.p0_vec.copy()
-        pvec_full[self.active_mask] = pvec_active
-        
+        from torchspin._fit_transforms import get_object
+        pvec_full = self.to_full(pvec_active)
+
         # Deep copy p0 dict
         result = copy.deepcopy(self.p0_dict)
         
         # Update fields
         for i, entry in enumerate(self.param_map):
-            obj = result[entry['key']]
+            obj = get_object(result, entry['key'])
             field = entry['field']
             new_val = pvec_full[i]
             
@@ -1116,28 +1138,34 @@ class TorchSpinParameterHandler:
         """:meth:`to_dict` with the varied fields as functions of the tensor ``p_active``
         on the autograd graph."""
         import copy
+        from torchspin._fit_transforms import get_object
         result = copy.deepcopy(self.p0_dict)
         full = [float(v) for v in self.p0_vec]
         for k, i in enumerate(np.flatnonzero(self.active_mask)):
             full[i] = p_active[k]
+        for i, j, factor, offset in self.ties:
+            full[i] = factor * full[j] + offset if (factor, offset) != (1.0, 0.0) else full[j]
         fields: dict = {}
         for entry, v in zip(self.param_map, full):
             fields.setdefault((entry['key'], entry['field']), []).append(v)
         for (key, field), vals in fields.items():      # every element of a field, in C order
-            old = getattr(result[key], field)
+            obj = get_object(result, key)
+            old = getattr(obj, field)
             if isinstance(old, (list, np.ndarray)) and np.ndim(old) == 1:
                 new = vals
             elif isinstance(old, (list, np.ndarray, torch.Tensor)):
                 new = torch.stack([torch.as_tensor(v, dtype=torch.float64) for v in vals]).reshape(np.shape(old))
             else:
                 new = vals[0]
-            setattr(result[key], field, new)
+            setattr(obj, field, new)
         return result
 
     def to_full(self, pvec_active: np.ndarray) -> np.ndarray:
         """Convert active parameter vector to full parameter vector."""
         pvec_full = self.p0_vec.copy()
         pvec_full[self.active_mask] = pvec_active
+        for i, j, factor, offset in self.ties:
+            pvec_full[i] = factor * pvec_full[j] + offset
         return pvec_full
     
     def get_bounds(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1161,7 +1189,8 @@ class ParameterHandler:
         p0: Union[np.ndarray, dict],
         vary: Optional[Union[np.ndarray, dict]] = None,
         lb: Optional[Union[np.ndarray, dict]] = None,
-        ub: Optional[Union[np.ndarray, dict]] = None
+        ub: Optional[Union[np.ndarray, dict]] = None,
+        tie: Optional[dict] = None,
     ):
         """
         Initialize parameter handler.
@@ -1174,13 +1203,15 @@ class ParameterHandler:
             Allowed variation (p0 ± vary). Mutually exclusive with lb/ub.
         lb, ub : array or dict, optional
             Lower and upper bounds. Mutually exclusive with vary.
+        tie : dict, optional
+            ``FitOptions.tie``
         """
         self.is_dict_style = isinstance(p0, dict)
         
         if self.is_dict_style:
             # Use TorchSpinParameterHandler for dict-style
             from torchspin.esfit import TorchSpinParameterHandler
-            self._handler = TorchSpinParameterHandler(p0, vary, lb, ub)
+            self._handler = TorchSpinParameterHandler(p0, vary, lb, ub, tie)
             # Expose interface
             self.p0 = self._handler.p0_vec
             self.n_params = self._handler.n_params
@@ -1193,6 +1224,7 @@ class ParameterHandler:
             self.lb_active = self._handler.lb_active
             self.ub_active = self._handler.ub_active
             self.pnames = self._handler.pnames
+            self.ties = self._handler.ties
             return
         
         # Array style
@@ -1225,6 +1257,20 @@ class ParameterHandler:
                 "are unreliable for parameters near zero or negative."
             )
         
+        self.pnames = [f'p{i}' for i in range(self.n_params)]
+        self.ties = []
+        if tie:
+            from torchspin._fit_transforms import resolve_ties
+
+            def names_of(name):
+                if name not in self.pnames:
+                    raise ValueError(f"FitOptions.tie: {name!r} is not a parameter of this fit {self.pnames}")
+                return [name]
+            self.ties = resolve_ties(tie, self.pnames, names_of)
+            tied = [i for i, *_ in self.ties]      # not free parameters of their own
+            self.lb, self.ub = np.array(self.lb, dtype=float), np.array(self.ub, dtype=float)
+            self.lb[tied] = self.ub[tied] = self.p0[tied]
+
         # Identify fixed parameters (lb == ub)
         self.fixed_mask = self.lb == self.ub
         self.active_mask = ~self.fixed_mask
@@ -1237,9 +1283,6 @@ class ParameterHandler:
         self.p0_active = self.p0[self.active_mask]
         self.lb_active = self.lb[self.active_mask]
         self.ub_active = self.ub[self.active_mask]
-        
-        # Parameter names
-        self.pnames = [f'p{i}' for i in range(self.n_params)]
     
     def to_vector(self, params: Union[np.ndarray, dict]) -> np.ndarray:
         """Convert parameters to active parameter vector."""
@@ -1254,7 +1297,21 @@ class ParameterHandler:
             return self._handler.to_full(pvec_active)
         p_full = self.p0.copy()
         p_full[self.active_mask] = pvec_active
+        for i, j, factor, offset in self.ties:
+            p_full[i] = factor * p_full[j] + offset
         return p_full
+
+    def to_graph(self, p_active: torch.Tensor):
+        """Model input (parameter dict or full vector) as a function of the tensor
+        ``p_active`` on the autograd graph."""
+        if self.is_dict_style:
+            return self._handler.to_graph(p_active)
+        const = self.to_full(np.zeros(self.n_active))
+        linear = np.zeros((self.n_params, self.n_active))
+        linear[np.flatnonzero(self.active_mask), np.arange(self.n_active)] = 1.0
+        for i, j, factor, _ in self.ties:
+            linear[i] = factor * linear[j]
+        return torch.as_tensor(linear) @ p_active + torch.as_tensor(const)
     
     def get_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         """Return bounds for active parameters."""
@@ -1440,15 +1497,33 @@ class ModelWrapper:
         return output
 
 
-def _exact_model_jacobian(pvec, model_wrapper: ModelWrapper, param_handler):
-    """``(spectrum, d spectrum / d p)`` from the autograd graph, or None where the model has
-    no usable graph: only :func:`torchspin.pepper` called with spin-system parameters
-    (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of ``Sys`` only) on the CPU."""
-    if not model_wrapper.is_torchspin or model_wrapper.exact_jacobian is False:
-        return None
+def _graph_model(model_wrapper: ModelWrapper, param_handler):
+    """``f(p)``: the model output on the autograd graph for the tensor ``p`` of (physical)
+    active parameters, or None where the model cannot have a usable graph.  Of torchspin's
+    simulators only :func:`torchspin.pepper` with varied fields of ``Sys`` is supported; a
+    user's model may work if it computes with torch operations, which only trying shows."""
+    handler = getattr(param_handler, 'inner', param_handler)
+    fn = model_wrapper.model_fn
+    if not model_wrapper.is_torchspin:
+        return lambda p: fn(handler.to_graph(p))
     from torchspin.pepper import pepper
-    h = param_handler._handler
-    if model_wrapper.model_fn is not pepper or {e['key'] for e in h.param_map} != {'Sys'}:
+    if fn is not pepper or any(e['key'].split('[')[0] != 'Sys' for e in handler._handler.param_map):
+        return None
+
+    def f(p):
+        d = handler.to_graph(p)
+        opt = (d['Opt'],) if d.get('Opt') is not None else ()
+        return fn(d['Sys'], d['Exp'], *opt)[1]
+    return f
+
+
+def _exact_model_jacobian(pvec, model_wrapper: ModelWrapper, param_handler):
+    """``(spectrum, d spectrum / d p)`` from the autograd graph on the CPU, or None where the
+    model has no usable graph (:func:`_graph_model`)."""
+    if model_wrapper.exact_jacobian is False:
+        return None
+    f = _graph_model(model_wrapper, param_handler)
+    if f is None:
         return None
     from torchspin._jacobian import jacobian
     to_physical = getattr(param_handler, 'to_physical', None)
@@ -1457,18 +1532,20 @@ def _exact_model_jacobian(pvec, model_wrapper: ModelWrapper, param_handler):
     memo = getattr(model_wrapper, '_jac_memo', None)
     if memo is not None and memo[0] == key:
         return memo[1]
-
-    graph = getattr(param_handler, 'inner', param_handler)._handler.to_graph
-
-    def f(p):
-        d = graph(p)
-        opt = (d['Opt'],) if d.get('Opt') is not None else ()
-        return model_wrapper.model_fn(d['Sys'], d['Exp'], *opt)[1]
     try:
-        y, J = jacobian(f, torch.as_tensor(p_phys))
+        if model_wrapper.is_torchspin:
+            y, J = jacobian(f, torch.as_tensor(p_phys))
+        else:
+            with warnings.catch_warnings():        # e.g. a model that converts p to NumPy
+                warnings.simplefilter('ignore')
+                y, J = jacobian(f, torch.as_tensor(p_phys))
+        y, J = y.double().cpu().numpy(), J.double().cpu().numpy()
     except (NotImplementedError, RuntimeError, ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
         return None
-    y, J = y.numpy(), J.numpy()
+    except Exception:                              # a user's model may raise anything for a tensor
+        if model_wrapper.is_torchspin:
+            raise
+        return None
     if to_physical is not None:                      # d/du = d/dp dp/du
         from torchspin._fit_transforms import dp_du
         J = J * dp_du(param_handler.kinds, p_phys)
@@ -1832,15 +1909,19 @@ class _BlockModel:
             raise ValueError(
                 f"esfit: the model returned {len(out)} block(s) but data has {len(self.shapes)}")
         parts = []
+        graph = any(isinstance(b, torch.Tensor) and b.requires_grad for b in out)
         for i, (b, shape) in enumerate(zip(out, self.shapes)):
-            if isinstance(b, torch.Tensor):
+            if graph:
+                b = torch.as_tensor(b).to(torch.float64)
+            elif isinstance(b, torch.Tensor):
                 b = b.detach().cpu().numpy()
-            b = np.asarray(b, dtype=float)
-            if b.size != int(np.prod(shape)) or (b.ndim > 1 and b.shape != shape):
+            if not graph:
+                b = np.asarray(b, dtype=float)
+            if int(np.prod(b.shape)) != int(np.prod(shape)) or (b.ndim > 1 and tuple(b.shape) != shape):
                 raise ValueError(
                     f"esfit: model block {i} has shape {b.shape} but data block {i} has shape {shape}")
-            parts.append(b.ravel())
-        return np.concatenate(parts)
+            parts.append(b.reshape(-1))
+        return torch.cat(parts) if graph else np.concatenate(parts)
 
 
 def _apply_target_transform_rows(residuals: np.ndarray, target: str, shape: tuple) -> np.ndarray:
@@ -3777,6 +3858,7 @@ def _finalize_result(result: 'FitResult', param_handler, base_handler, tracker: 
     result.lb = np.array(base_handler.lb, dtype=float)
     result.ub = np.array(base_handler.ub, dtype=float)
     result.history = tracker.history
+    result.tie = dict(options.tie) if options.tie else None
 
 
 def reduce_bounds(result: FitResult, k: float = 3.0):
@@ -4043,10 +4125,22 @@ def esfit(
         :class:`~torchspin.spinsystem.SpinSystem` that is the normalized
         shape, e.g. ``g`` is ``(nElectrons, 3)``, ``A`` is ``(nNuclei,
         3*nElectrons)`` and ``lw`` is ``[GaussianFWHM, LorentzianFWHM]``.
+        ``p0['Sys']`` may be a list of spin systems (a mixture, for
+        :func:`~torchspin.pepper` and the other simulators that take one);
+        the parameters are then named ``'Sys[0].g[0,0]'``,
+        ``'Sys[1].weight'`` and so on.
     vary : array_like, shape (n_params,), or dict, optional
         Allowed variation: the bounds are ``p0 - vary`` and ``p0 + vary``,
         and ``vary = 0`` fixes a parameter. Dict style mirrors ``p0``, e.g.
         ``{'Sys': {'lw': [0.0, 0.3]}}``, each value in the shape of its field.
+        Dimensions of length 1 may be left out (``'g': [0.01, 0.01, 0.02]``),
+        and one number applies to every element (``'g': 0.01``). For a
+        mixture give a list with one entry per component, e.g. ``{'Sys':
+        [{'g': 0.01}, {'weight': 0.5}]}`` (``None`` or ``{}`` for a component
+        that is not varied), or name components: ``{'Sys[1]': {'weight':
+        0.5}}``. With ``autoscale`` on, only ratios of weights are defined, so
+        keep one component's weight fixed. Parameters that must stay equal or
+        proportional are tied with ``FitOptions.tie``.
         In the dict style the lower bound of fields that cannot be negative
         (``lw``, ``lwpp``, ``lwEndor``, ``HStrain``, ``HStrainL``,
         ``gStrain``, ``AStrain``, ``DStrain``, ``weight``, ``initState``,
@@ -4277,7 +4371,7 @@ def esfit(
     #    transforms: the optimizer works in u = f(p), the model still gets p)
     if resume is not None:
         p0 = _seed_from_result(p0, resume)
-    param_handler = ParameterHandler(p0, vary=vary, lb=lb, ub=ub)
+    param_handler = ParameterHandler(p0, vary=vary, lb=lb, ub=ub, tie=options.tie)
     if resume is not None:
         _check_resume(param_handler, resume, explicit_bounds=vary is None)
     base_handler = param_handler
