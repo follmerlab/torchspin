@@ -90,6 +90,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **`FitResult.report()`** (also `print(res)`): parameters with units, errors and 95 % intervals, and notes on what limits
   the fit. New field `FitResult.punits`.
 - `Experiment` warns when `Range` looks like gauss or `mwFreq` like MHz or Hz.
+- **`lft.read_ailft`**: ligand-field matrix, Racah parameters and spin-orbit constant from ORCA's AILFT output (ORCA 5 and
+  6, d shells), ready for the `lft` functions.
+- **g and D for S >= 1 from a ligand-field model**: `lft.ddn.spin_hamiltonian`, and `lft.dn2sys(..., spin='ground')` for a
+  `SpinSystem`; differentiable. For orbitally degenerate ground terms it raises an error.
 
 - **`chili` is differentiable, and `esfit` fits slow-motion spectra with exact derivatives.** Spin-system fields
   that require grad (g, A, D, ee and their frames, `lw`/`lwpp`, `tcorr`/`Diff` or their logarithms, `weight`) give a
