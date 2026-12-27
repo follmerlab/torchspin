@@ -85,6 +85,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`chili` is differentiable, and `esfit` fits slow-motion spectra with exact derivatives.** Spin-system fields
+  that require grad (g, A, D, ee and their frames, `lw`/`lwpp`, `tcorr`/`Diff` or their logarithms, `weight`) give a
+  spectrum on the autograd graph; before, they raised an error. All derivatives come from one Lanczos run and agree
+  with direct solves to about 1e-7; seven parameters cost 4-10 simulations. `esfit` then uses `'lm'` for `chili`
+  (a nitroxide fit with four parameters: 6.3 s with the simplex, 0.8 s now, same result). Not available for
+  `Potential` coefficients, `PostConvNucs`, `Solver` other than `'L'`, or second derivatives (NaN).
+- **`chili` is about twice as fast** for repeated calls with the same basis (the 3j tables are kept).
+
 - **Adaptive powder grid (opt-in): `Options(GridSize='adaptive')`** for `pepper`. It starts from the
   default `[19, 4]` and refines until the grid resolves the spectrum, or warns that it could not. On 351 random
   systems (S = 1/2 to 5/2) one spectrum in ten was more than 8.6 % of its maximum off on the default grid and
