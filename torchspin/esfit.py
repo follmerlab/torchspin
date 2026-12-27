@@ -3462,9 +3462,20 @@ def esfit(
                     else:
                         jac_fn = functools.partial(_exact_residual_jacobian, data=data, model_wrapper=model_wrapper,
                                                    param_handler=param_handler, options=worker_options)
-                    runs = [_optimize_trf(tracked, p, (lb_vec, ub_vec), options, resid_fn=resid_fn, jac_fn=jac_fn)
-                            for p in starts]
-                    opt_result = min(runs, key=lambda r: r.fun)
+                    trf = functools.partial(_optimize_trf, tracked, bounds=(lb_vec, ub_vec), resid_fn=resid_fn,
+                                            jac_fn=jac_fn)
+                    if len(starts) == 1:
+                        opt_result = trf(starts[0], options=options)
+                    else:
+                        # a few steps from every start; the best one is finished, and another
+                        # one only if its few steps already got below that result
+                        few = _replace(options, max_iter=min(6, options.max_iter))
+                        pilots = sorted((trf(p, options=few) for p in starts), key=lambda r: r.fun)
+                        opt_result = trf(pilots[0].x, options=options)
+                        for pilot in pilots[1:]:
+                            if pilot.fun < opt_result.fun:
+                                run = trf(pilot.x, options=options)
+                                opt_result = min(opt_result, run, key=lambda r: r.fun)
                 else:
                     opt_result = _optimize_levmar(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
         except KeyboardInterrupt:
