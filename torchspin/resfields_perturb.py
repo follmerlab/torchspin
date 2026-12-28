@@ -203,6 +203,13 @@ def resfields_perturb_batch(
     # (1+ξk²)/2 ± 2ξk²·det(g)/|gᵀu| times (tr(ggᵀ) - |gu|²)
     from torchspin.excitation import excitation_geometry, exp_mw_mode
     geom = excitation_geometry(exp_mw_mode(exp))
+    if geom.kind == 'linear' and abs(geom.xi1) > 1.0 - 1e-12:
+        # (1 - xi1^2) = 0: every intensity would be exactly zero (B190)
+        raise ValueError(
+            "resfields_perturb: perturbation theory has no parallel-mode intensities "
+            "(B1 along B0). These transitions are allowed only through the mixing of "
+            "states that it leaves out, so every line would get zero intensity. Use "
+            "matrix diagonalization: resfields, or pepper with Options(Method='matrix').")
     aniso = (tr_gg - g_u_norm_sq_batch)                                   # (M,)
     if geom.kind == 'linear':
         mode_factor = (1.0 - geom.xi1 ** 2) / 2.0 * aniso

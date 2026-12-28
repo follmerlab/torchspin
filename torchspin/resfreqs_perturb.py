@@ -90,6 +90,19 @@ def resfreqs_perturb(
 
     from torchspin.experiment import require_positive_field
     require_positive_field(exp)          # perturbation theory needs a field
+
+    # The intensities below are the perpendicular-mode transition rates without
+    # populations.  Refuse what they do not describe instead of ignoring it (B190).
+    from torchspin.excitation import excitation_geometry, exp_mw_mode
+    if not excitation_geometry(exp_mw_mode(exp)).is_default_perpendicular:
+        raise ValueError(
+            "resfreqs_perturb supports only perpendicular-mode excitation "
+            "(Exp.Mode/mwMode = 'perpendicular'). Use resfreqs_matrix.")
+    if exp.Temperature is not None and exp.Temperature > 0:
+        raise ValueError(
+            "resfreqs_perturb does not apply Boltzmann populations: its intensities "
+            "are the same with and without Exp.Temperature. Leave Temperature unset, "
+            "or use resfreqs_matrix.")
     B0_T = float(exp.Field) * 1e-3  # mT → T
 
     # --- g tensor (3×3) in molecular frame --------------------------------

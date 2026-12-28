@@ -244,3 +244,251 @@ def test_endorfrq_perturb_nonsymmetric_A_matches_exact(phi, theta):
     err = _endor_err(340.0, phi, theta, S=0.5, g=[2.0, 2.05, 2.2], I=0.5, nuc='1H',
                      A=4.0 / 3.0 * _A_NONSYM)
     assert err < 0.01, err
+
+
+# ── R1-7: single-orientation solvers vs their batch versions ──
+
+def _freq_sweep_intensity_sum(S, g, B, phi, theta, T, I=None, A=None, nuc=None, window=(8e3, 11e3)):
+    """Sum over transitions in the window of (chi-averaged perpendicular rate) x
+    (population difference), from a Hamiltonian built here."""
+    from torchspin.constants import BOLTZMANN
+    H, Sop = _hamiltonian(S, g, I=I, A=A, nuc=nuc)
+    n = _unit(phi, theta)
+    mu = [-_BE * g[i] * Sop[i] for i in range(3)]
+    if I is not None:
+        Iop = [np.kron(np.eye(int(2 * S + 1)), o) for o in _spin_ops(I)]
+        bn = NMAGN * 1e-3 / PLANCK / 1e6 * nucgval(nuc)
+        mu = [mu[i] + bn * Iop[i] for i in range(3)]
+    w, v = np.linalg.eigh(H(B * n))
+    N = len(w)
+    if T is None:
+        nuc_states = 1 if I is None else int(2 * I + 1)
+        pol = lambda a, b: 1.0 / nuc_states
+    else:
+        p = np.exp(-PLANCK * 1e6 * (w - w[0]) / BOLTZMANN / T)
+        p = p / p.sum()
+        pol = lambda a, b: p[a] - p[b]
+    total = 0.0
+    for a in range(N):
+        for b in range(a + 1, N):
+            if window[0] <= w[b] - w[a] <= window[1]:
+                m = np.array([v[:, a].conj() @ M @ v[:, b] for M in mu])
+                total += ((abs(m) ** 2).sum() - abs(m @ n) ** 2) / 2 * pol(a, b)
+    return total
+
+
+@pytest.mark.parametrize('T', [None, 4.0, 300.0])
+def test_resfreqs_matrix_temperature_not_divided_by_nuclear_states(T):
+    """With Temperature the populations already cover the nuclear sublevels."""
+    from torchspin.resfreqs_matrix import resfreqs_matrix
+    g, A, (phi, theta), B = [2.05, 2.06, 2.2], [60.0, 80.0, 500.0], (0.7, 1.1), 330.0
+    sys = SpinSystem(S=0.5, g=g, Nucs='63Cu', A=A)
+    exp = Experiment(Field=B, mwRange=[8, 11], **({} if T is None else {'Temperature': T}))
+    got = float(resfreqs_matrix(sys, phi, theta, B, (8.0, 11.0), 0.0, exp=exp,
+                                opt=Options(Threshold=0))[1].sum())
+    ref = _freq_sweep_intensity_sum(0.5, g, B, phi, theta, T, I=1.5, A=A, nuc='63Cu')
+    # old code at 300 K: 0.0421 instead of 0.1683 (a factor 2I+1 = 4); 4 K: 3.152 instead of 12.610
+    assert got == pytest.approx(ref, rel=1e-8)
+    # and the hyperfine lines together carry the intensity of the line without the nucleus
+    bare = _freq_sweep_intensity_sum(0.5, g, B, phi, theta, T)
+    assert got == pytest.approx(bare, rel=5e-3)
+
+
+def test_resfields_perturb_single_matches_batch_with_temperature():
+    """The single-orientation solver applies Boltzmann populations like the batch solver."""
+    from torchspin.resfields_perturb import resfields_perturb, resfields_perturb_batch
+    sys = SpinSystem(S=0.5, g=[2.05, 2.06, 2.2], Nucs='63Cu', A=[60.0, 80.0, 500.0])
+    exp = Experiment(mwFreq=9.5, Range=[250, 400], Temperature=4.0)
+    B1, I1 = resfields_perturb(sys, 0.7, 1.1, exp)
+    Bb, Ib = resfields_perturb_batch(sys, _t(0.7), _t(1.1), exp)
+    assert torch.allclose(B1, Bb[0]) and torch.allclose(I1, Ib[0], rtol=1e-6)
+    hot = resfields_perturb(sys, 0.7, 1.1, Experiment(mwFreq=9.5, Range=[250, 400]))[1]
+    # S = 1/2 at 9.5 GHz and 4 K: polarization tanh(h nu / 2kT) = 0.0569
+    from torchspin.constants import BOLTZMANN
+    pol = math.tanh(PLANCK * 9.5e9 / (2 * BOLTZMANN * 4.0))
+    assert float(I1.sum() / hot.sum()) == pytest.approx(pol, rel=2e-2)
+
+
+def test_perturbation_theory_refuses_parallel_mode():
+    """Parallel mode gave all-zero intensities without a word (matrix: 0.3 % of perpendicular)."""
+    from torchspin.resfields_perturb import resfields_perturb, resfields_perturb_batch
+    from torchspin import pepper
+    sys = SpinSystem(S=0.5, g=[2.05, 2.06, 2.2], Nucs='63Cu', A=[60.0, 80.0, 500.0], lw=2.0)
+    exp = Experiment(mwFreq=9.5, Range=[250, 400], Mode='parallel')
+    # the truth is not zero: parallel-mode rate |<a|n.mu|b>|^2 of the allowed lines
+    H, Sop = _hamiltonian(0.5, [2.05, 2.06, 2.2], I=1.5, A=[60.0, 80.0, 500.0], nuc='63Cu')
+    n = _unit(0.7, 1.1)
+    w, v = np.linalg.eigh(H(330.0 * n))
+    muz = sum(-_BE * g * n[i] * Sop[i] for i, g in enumerate([2.05, 2.06, 2.2]))
+    assert max(abs(v[:, a].conj() @ muz @ v[:, 7 - a]) ** 2 for a in range(4)) > 1e-3
+    with pytest.raises(ValueError, match='parallel'):
+        resfields_perturb(sys, 0.7, 1.1, exp)
+    with pytest.raises(ValueError, match='parallel'):
+        resfields_perturb_batch(sys, _t(0.7), _t(1.1), exp)
+    with pytest.raises(ValueError, match='parallel'):
+        pepper(sys, exp, Options(Method='perturb', GridSize=[10, 2]))
+    # a tilted linear mode keeps working
+    tilted = Experiment(mwFreq=9.5, Range=[250, 400], mwMode=('y', -math.pi / 4))
+    assert float(resfields_perturb(sys, 0.7, 1.1, tilted)[1].sum()) > 0
+
+
+def test_resfreqs_perturb_refuses_what_it_ignores():
+    from torchspin.resfreqs_perturb import resfreqs_perturb
+    sys = SpinSystem(S=0.5, g=[2.05, 2.06, 2.2], Nucs='63Cu', A=[60.0, 80.0, 500.0])
+    assert resfreqs_perturb(sys, 0.7, 1.1, Experiment(Field=330.0))[0].numel() == 4
+    with pytest.raises(ValueError, match='Boltzmann'):
+        resfreqs_perturb(sys, 0.7, 1.1, Experiment(Field=330.0, Temperature=4.0))
+    with pytest.raises(ValueError, match='perpendicular'):
+        resfreqs_perturb(sys, 0.7, 1.1, Experiment(Field=330.0, Mode='parallel'))
+
+
+# ── R2-11: utilities ──
+
+def _rodrigues(n, rho):
+    """Rotation matrix of rotmat2axi's (passive) convention: n ~ (R23-R32, R31-R13, R12-R21)."""
+    n = np.asarray(n, float)
+    K = np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]])
+    return math.cos(rho) * np.eye(3) + (1 - math.cos(rho)) * np.outer(n, n) - math.sin(rho) * K
+
+
+@pytest.mark.parametrize('axis', [[0, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 1], [0, 1, -1],
+                                  [1, 1, 0], [1, -2, 3], [0, 1e-3, 1]])
+@pytest.mark.parametrize('rho', [math.pi, math.pi - 1e-9, math.pi - 1e-5, 2.0, 1e-4])
+def test_rotmat2axi_round_trip(axis, rho):
+    """The returned axis and angle rebuild the matrix, also at a rotation by pi."""
+    from torchspin.rotutils import rotmat2axi
+    n0 = np.asarray(axis, float) / np.linalg.norm(axis)
+    R = _rodrigues(n0, rho)
+    n, r = rotmat2axi(R)
+    assert abs(np.linalg.norm(n) - 1) < 1e-12
+    # old code: axis z for a pi rotation about y or about (0,1,1), rebuilt matrix off by 2
+    assert np.abs(_rodrigues(n, r) - R).max() < 1e-7
+    if rho < math.pi - 1e-6:
+        assert np.abs(n - n0).max() < 1e-6        # away from pi the sign of the axis is fixed
+
+
+def test_rotmat2axi_identity():
+    from torchspin.rotutils import rotmat2axi
+    n, r = rotmat2axi(np.eye(3))
+    assert r == 0.0 and np.allclose(n, [0, 0, 1])
+
+
+@pytest.mark.parametrize('deg', [60.0, -60.0, 150.0, -120.0, 5.0])
+def test_dihedral_angle_has_iupac_sign(deg):
+    """Looking along p2 -> p3 (+z), p4 rotated clockwise from p1 is a positive dihedral.
+
+    Seen from the viewer at -z, a counterclockwise rotation about +z is clockwise."""
+    from torchspin.mdload import _dihedral_angle
+    a = math.radians(deg)
+    p1, p2, p3 = np.array([1.0, 0, 0]), np.zeros(3), np.array([0, 0, 1.5])
+    p4 = np.array([math.cos(a), math.sin(a), 1.5])
+    # independent closed form: atan2(|b2| b1.(b2 x b3), (b1 x b2).(b2 x b3))
+    b1, b2, b3 = p2 - p1, p3 - p2, p4 - p3
+    ref = math.atan2(np.linalg.norm(b2) * b1 @ np.cross(b2, b3), np.cross(b1, b2) @ np.cross(b2, b3))
+    assert ref == pytest.approx(a, abs=1e-12)
+    assert float(_dihedral_angle(p1, p2, p3, p4)) == pytest.approx(a, abs=1e-12)   # old code: -a
+    # trajectory layout (3, nSteps), as mdload calls it
+    stack = lambda p: np.stack([p, p], axis=1)
+    out = _dihedral_angle(stack(p1), stack(p2), stack(p3), stack(p4))
+    assert out.shape == (2,) and np.allclose(out, a)
+
+
+def test_mdload_dihedrals_sign_of_gauche_plus_side_chain():
+    """chi1 of an R1 side chain built with a +60 degree N-CA-CB-SG dihedral."""
+    from torchspin.mdload import _calc_dihedrals
+    a = math.radians(60.0)
+    atoms = np.array([[1.0, 0, 0], [0, 0, 0], [0, 0, 1.5], [math.cos(a), math.sin(a), 1.5]])
+    xyz = np.repeat(atoms.T[None], 3, axis=0)                 # (nFrames, 3, nAtoms)
+    topo = {'idx_N': 0, 'idx_CA': 1, 'idx_CB': 2, 'idx_SG': 3}
+    chi = _calc_dihedrals(xyz, topo, 'R1')
+    assert chi.shape == (1, 3) and np.allclose(chi, a)
+
+
+@pytest.mark.parametrize('deriv,poly_order', [(0, 2), (1, 2), (2, 2), (2, 3), (3, 3), (3, 4)])
+def test_datasmooth_savgol_derivative_is_the_derivative(deriv, poly_order):
+    """A polynomial of degree <= poly_order is differentiated exactly (unit point spacing)."""
+    from torchspin.utils import datasmooth
+    x = np.arange(60, dtype=float)
+    coef = [0.5, -1.0, 0.3, 0.02, -0.001][:poly_order + 1]
+    y = np.polynomial.polynomial.polyval(x, coef)
+    ref = np.polynomial.polynomial.polyval(x, np.polynomial.polynomial.polyder(coef, deriv)
+                                           if deriv else coef)
+    out = datasmooth(y, 4, method='savgol', poly_order=poly_order, deriv=deriv)
+    # old code: half the second derivative (x^2 gave 1), a sixth of the third
+    assert np.allclose(out[8:-8], ref[8:-8], rtol=1e-9, atol=1e-9)
+
+
+def test_datasmooth_savgol_second_derivative_of_x_squared():
+    from torchspin.utils import datasmooth
+    x = np.arange(40, dtype=float)
+    out = datasmooth(x ** 2, 3, method='savgol', poly_order=2, deriv=2)
+    assert np.allclose(out[6:-6], 2.0)
+    # with an axis of spacing dx the derivative is out / dx**2
+    dx = 0.25
+    out = datasmooth((dx * x) ** 2, 3, method='savgol', poly_order=2, deriv=2) / dx ** 2
+    assert np.allclose(out[6:-6], 2.0)
+
+
+@pytest.mark.parametrize('L,M', [(1, 1), (1, -1), (2, 1), (2, -1), (3, 1), (3, 3), (3, -3),
+                                 (2, 2), (2, -2), (4, 3), (5, -5), (2, 0)])
+def test_real_spherharm_nonnegative_near_pole_and_matches_cartesian(L, M):
+    """Real harmonics carry no Condon-Shortley phase (EasySpin, Blanco et al. 1997)."""
+    from torchspin.angmom import spherharm
+    assert spherharm(L, M, 0.05, 0.05, kind='r') > 0          # old code: < 0 for odd M
+    # closed Cartesian forms of the unsigned real harmonics
+    th, ph = 0.7, 0.4
+    x, y, z = math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)
+    known = {(1, 1): math.sqrt(3 / (4 * math.pi)) * x,
+             (1, -1): math.sqrt(3 / (4 * math.pi)) * y,
+             (2, 1): math.sqrt(15 / (4 * math.pi)) * x * z,
+             (2, -1): math.sqrt(15 / (4 * math.pi)) * y * z,
+             (2, 2): math.sqrt(15 / (16 * math.pi)) * (x * x - y * y),
+             (2, -2): math.sqrt(15 / (4 * math.pi)) * x * y,
+             (2, 0): math.sqrt(5 / (16 * math.pi)) * (3 * z * z - 1),
+             (3, 3): math.sqrt(35 / (32 * math.pi)) * x * (x * x - 3 * y * y),
+             (3, -3): math.sqrt(35 / (32 * math.pi)) * y * (3 * x * x - y * y)}
+    if (L, M) in known:
+        assert spherharm(L, M, th, ph, kind='r') == pytest.approx(known[(L, M)], rel=1e-12)
+
+
+def test_complex_spherharm_keeps_condon_shortley_phase():
+    from torchspin.angmom import spherharm
+    th, ph = 0.7, 0.4
+    ref = -math.sqrt(3 / (8 * math.pi)) * math.sin(th) * complex(math.cos(ph), math.sin(ph))
+    assert spherharm(1, 1, th, ph) == pytest.approx(ref, rel=1e-12)
+
+
+# ── P18: resonator() with a time axis that does not start at zero ──
+
+def _gaussian_pulse():
+    t = np.linspace(0, 0.1, 1001)
+    return t, np.exp(-4 * math.log(2) * (t - 0.05) ** 2 / 0.03 ** 2)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize('offset', [0.0, 0.1, -0.05])
+def test_resonator_time_axis_offset(offset):
+    """An on-resonance RLC resonator is a first-order low pass with tau = QL/(pi nu0)."""
+    from torchspin.resonator import resonator
+    t, g = _gaussian_pulse()
+    tau = 100 / (math.pi * 9500.0)                                  # µs
+    tt = np.linspace(0, 0.2, 200001)
+    gg = np.exp(-4 * math.log(2) * (tt - 0.05) ** 2 / 0.03 ** 2) * (tt <= 0.1)
+    brute = np.convolve(gg, np.exp(-tt / tau) / tau)[:len(tt)] * (tt[1] - tt[0])
+    t_out, s_out = resonator(t + offset, g, 9.5, nu0=9.5, QL=100)
+    # old code, axis starting at 0.1 µs: peak 1.255 at 0.008 µs (at 0.5 µs: 206)
+    assert abs(s_out).max() == pytest.approx(brute.max(), rel=5e-3)                 # 0.9698
+    assert t_out[np.argmax(abs(s_out))] - offset == pytest.approx(tt[np.argmax(brute)], abs=5e-4)
+    assert t_out[0] == pytest.approx(offset, abs=1e-12)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize('option', ['simulate', 'compensate'])
+def test_resonator_is_time_shift_invariant(option):
+    from torchspin.resonator import resonator
+    t, g = _gaussian_pulse()
+    t_a, s_a = resonator(t, g, 9.5, nu0=9.5, QL=100, option=option)
+    t_b, s_b = resonator(t + 0.25, g, 9.5, nu0=9.5, QL=100, option=option)
+    assert t_a.shape == t_b.shape
+    assert np.allclose(t_b - 0.25, t_a, atol=1e-12)
+    assert np.allclose(s_b, s_a, rtol=1e-6, atol=1e-9 * abs(s_a).max())

@@ -47,7 +47,7 @@ def resonator(
     Parameters
     ----------
     t0:
-        Input time axis in µs.
+        Input time axis in µs, equally spaced.  It need not start at zero.
     signal0:
         Input signal (real or complex).
     mwFreq:
@@ -78,7 +78,7 @@ def resonator(
     Returns
     -------
     t:
-        Output time axis in µs.
+        Output time axis in µs.  It starts at ``t0[0]``.
     signal:
         Modified signal.
     """
@@ -87,6 +87,12 @@ def resonator(
 
     if len(t0) != len(signal0):
         raise ValueError("Time axis and signal must have equal lengths.")
+
+    # Everything below (as EasySpin's resonator.m) takes the pulse to start at
+    # t = 0: work on a shifted axis and shift the result back (B190).  Otherwise
+    # the signal was extrapolated over [0, t0[0]) and cut at the wrong place.
+    t_start = float(t0[0]) if len(t0) else 0.0
+    t0 = t0 - t_start
 
     is_real = np.isrealobj(signal0)
 
@@ -227,7 +233,7 @@ def resonator(
     if is_real and mwFreq == 0:
         signal_out = 2 * np.real(signal_out)
 
-    return t_out, signal_out
+    return t_out + t_start, signal_out
 
 
 def _get_transfer_function(
