@@ -303,6 +303,5 @@ def test_esfit_and_ml_know_the_field():
     from torchspin.esfit import TorchSpinParameterHandler
     from torchspin import ml
     assert 'HStrainL' in TorchSpinParameterHandler._NONNEGATIVE_FIELDS
-    assert 'HStrainL' in ml._SYS_FIELDS
     kw = ml._template_kwargs(SpinSystem(S=[0.5], g=G_RHOMBIC, HStrainL=W_RHOMBIC))
     assert torch.equal(torch.as_tensor(kw['HStrainL']), torch.tensor(W_RHOMBIC, dtype=torch.float64))

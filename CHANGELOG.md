@@ -7,9 +7,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 **Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
-potential (B153).
+potential (B153). `salt` for S > 1/2 with a zero-field splitting, for
+large hyperfine couplings (B169) and for single crystals (B170). Summed output of `batch_pepper` and its relatives with `Sys.weight` (B167).
 
 ### Fixed
+
+- **`salt` includes the zero-field splitting and large hyperfine couplings** (B169). One electron with S > 1/2 was simulated with
+  first-order theory without D (cosine 0.61 to the exact spectrum for S = 1, D = 2 GHz). The Hamiltonian is now diagonalized
+  when D or Stevens terms are present, and when the second-order hyperfine shift exceeds 0.02 MHz (A above about 28 MHz at X band)
+  with up to 64 states. Larger spin systems keep first order, with a warning above 0.1 MHz. Such calls take longer.
+- **`salt` simulates single crystals** (B170). `Exp.CrystalSymmetry` and `Exp.MolFrame` were ignored and the powder spectrum was
+  returned. `Exp.Ordering` and `Exp.Orientations`, also ignored before, now raise `NotImplementedError`.
+- **Summed batches apply `Sys.weight` once** (B167). `batch_pepper` and the other batch functions with `return_individual=False` applied
+  it twice (3 acted as 9). `weights=` replaces `Sys.weight`, and its length is checked. Individual spectra do not change.
+- **`torchspin.ml.simulate_batch` keeps every field of the template** (B168). `initState`, `gnscale` and others were dropped
+  without a message, so a polarized triplet was simulated with thermal populations. Training sets made from such templates should be regenerated.
+- **`eprsave` keeps dots in file names** (B160). `cu_4.2K` and `cu_4.9K` were both saved as `cu_4.DTA`, the second over the first.
+  Only `.DTA` and `.DSC` are now taken as extensions.
 
 - **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
   (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`
