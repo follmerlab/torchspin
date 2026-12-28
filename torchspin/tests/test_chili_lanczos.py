@@ -23,7 +23,7 @@ DATA = Path(__file__).resolve().parents[2] / 'tests' / 'data'
 
 NX_ES = dict(S=[0.5], g=[[2.0089, 2.0058, 2.0021]], Nucs=['14N'], A=[[16.0, 16.0, 100.0]], lw=[0.0, 0.05], tcorr=1e-7)
 EXP_ES = dict(mwFreq=9.5, Range=[328, 352], nPoints=256, Harmonic=1)
-RELMAX_SMALL = 2e-4      # measured 9.8e-5 (verified stop accepts a spectrum that moves < 1e-4)
+RELMAX_SMALL = 5e-6
 
 
 def _cos(a, b):
@@ -78,7 +78,7 @@ def _complex_symmetric(n, seed=0):
 
 
 def test_full_length_tridiagonalization_is_converged():
-    """A full-length run (Krylov space = whole space) terminates the continued fraction."""
+    """A full-length run (Krylov space = whole space) solves the linear system."""
     n = 12
     A = _complex_symmetric(n)
     b = np.random.default_rng(1).normal(size=n)
@@ -89,6 +89,30 @@ def test_full_length_tridiagonalization_is_converged():
     assert _relmax(s, ref) < 1e-10
     _, converged, steps = sle.chili_lanczos(A, b, z, 1e-14, max_steps=n - 3)
     assert not converged and steps == n - 3
+
+
+NX = dict(S=[0.5], g=[[2.0088, 2.0061, 2.0027]], Nucs=['14N'], A=[[16.0, 16.0, 95.0]], lw=[0.0, 0.1])
+W_BAND = dict(mwFreq=94.0, Range=[3338, 3358], nPoints=24, Harmonic=1)
+
+
+@pytest.mark.parametrize('tcorr', [5e-9, 3e-8])
+def test_default_is_converged_at_w_band(tcorr):
+    """B153: the stop came too early for an ordinary nitroxide (default LLMK, 5 ns: 1e-4 to 2e-3)."""
+    skw = dict(NX, tcorr=tcorr)
+    assert _relmax(_sim(skw, W_BAND), _sim(skw, W_BAND, Solver='\\')) < 5e-6
+
+
+@pytest.mark.parametrize('Ax', [16.0, 16.05, 16.1])
+def test_orienting_potential_matches_direct(Ax):
+    """B153: the continued fraction settled on a wrong value (1e-4 to 5e-4 at Ax = 16.1, depending on
+    roundoff), at any Threshold."""
+    skw = dict(S=[0.5], g=[[2.008, 2.006, 2.002]], Nucs=['14N'], A=[[Ax, 18.0, 95.0]], logtcorr=-8.7, lw=[0.4, 0.1],
+               Potential=[[2, 0, 0, 1.0]])
+    ekw = dict(mwFreq=9.5, Range=[337.4, 338.8], nPoints=8)
+    o = dict(LLMK=[4, 3, 2, 2], GridSize=2)
+    direct = _sim(skw, ekw, Solver='\\', **o)
+    assert _relmax(_sim(skw, ekw, **o), direct) < 5e-6
+    assert _relmax(_sim(skw, ekw, Threshold=1e-9, **o), direct) < 1e-7
 
 
 def test_nonconverged_lanczos_falls_back_to_direct_solver(monkeypatch):

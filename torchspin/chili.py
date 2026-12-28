@@ -75,7 +75,7 @@ class ChiliOptions:
         terms only); ``True`` raises ``ValueError`` where it does not;
         ``False`` uses the plain basis.
     Solver:
-        ``'L'`` Lanczos + continued fraction (default), ``'\\'`` direct sparse
+        ``'L'`` Lanczos (default), ``'\\'`` direct sparse
         solve, ``'E'`` eigenvalue method.
     FieldSweepMethod:
         ``'approxlin'`` (default), ``'approxinv'``, ``'explicit'``.
@@ -84,7 +84,8 @@ class ChiliOptions:
     PostConvNucs:
         1-based indices of nuclei treated by post-convolution (garlic).
     Threshold, Rescale, Lentz, IncludeNZI, PeqTol, useStartvecSelectionRules:
-        Solver controls as in EasySpin.
+        Solver controls as in EasySpin, except that the Lanczos solver stops when the
+        residual of the linear system is below ``10 * Threshold``; ``Lentz`` has no effect.
     Verbosity:
         0 = silent, 1 = progress.
     """

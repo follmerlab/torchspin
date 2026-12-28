@@ -6,7 +6,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+**Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
+potential (B153).
+
 ### Fixed
+
+- **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
+  (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`
+  EasySpin's continued fraction could settle on a wrong value for some orientations at any `Threshold` (1 % at W band, 5 ns,
+  `GridSize=3`). The spectrum is now computed from the solution of the linear system and iteration stops on its residual; the error
+  is below 1e-6 of the maximum in all cases tested. Calls take about 1.1-1.5x as long without a potential (a few ms more) and
+  1.5-1.8x with one. A larger `Threshold` is faster and less accurate. Present in all earlier versions.
 
 - **Parameters given as CUDA tensors work in `pepper`, `garlic`, `chili`, `salt`, `saffron` and
   `differentiable_spectrum`** (B155). Most such calls stopped with "Expected all tensors to be on the same device", with

@@ -49,13 +49,10 @@ def test_jacobian_matches_differences(name):
     y, J = jacobian(lambda q: chili(f(q), exp, ChiliOptions(**kw))[1], p)
 
     def tight(q):
-        # with a potential the Lanczos spectra jitter by a few 1e-6, too much for small differences
+        # the direct solver as an independent reference where the Lanczos used to fail (B153)
         solver = '\\' if 'potential' in name else 'L'
         return chili(f(q), exp, ChiliOptions(**{**kw, 'Threshold': 1e-10, 'Solver': solver}))[1]
-    # With the potential the Lanczos solver itself is 7e-6 (torch 2.10) to 2.4e-5 (torch 2.16) from the direct one,
-    # without gradients too and in 1.0.0.
-    limit = 5e-5 if 'potential' in name else 2e-5
-    torch.testing.assert_close(y, tight(p), rtol=0, atol=limit * float(y.abs().max()))
+    torch.testing.assert_close(y, tight(p), rtol=0, atol=2e-6 * float(y.abs().max()))
     for i in range(p.numel()):
         assert J[:, i].abs().max() > 0
         errors = []
