@@ -860,10 +860,8 @@ def _inverse(jac: np.ndarray, singular: bool) -> np.ndarray:
     n = jac.shape[1]
     if singular:
         return np.full((n, n), np.nan)
-    try:
-        return np.linalg.inv(jac.T @ jac)
-    except np.linalg.LinAlgError:
-        return np.full((n, n), np.nan)
+    from torchspin._lm import scaled_inverse
+    return scaled_inverse(jac)
 
 
 def _snap_to_bounds(fun, x, lo, hi, span, rel: float = 1e-3):

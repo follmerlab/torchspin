@@ -334,6 +334,10 @@ low-frequency noise that drives the parameter variance); its test floor is 0.70.
 
 ---
 
+**Undetermined parameters.** If the data fix only a combination of parameters (two amplitudes
+that enter as a sum), `pstd` is NaN for each of them (B157); before, a pseudo-inverse gave them
+a finite error bar that was too small.
+
 ## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (1.1.0)
 
 **Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
