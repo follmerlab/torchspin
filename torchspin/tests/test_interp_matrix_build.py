@@ -55,3 +55,27 @@ def test_open_phi_separable_operators(sym, nc, nf, mode, linear):
     Vg = V.clone().requires_grad_(True)
     _pa._interp_rows_t(Vg, sym, nc, nf, mode, linear).sum().backward()
     assert torch.isfinite(Vg.grad).all()
+
+
+@pytest.mark.parametrize('sym,nc,nf,mode,linear', [
+    ('D2h', 46, 181, 'pos', False), ('D2h', 46, 181, 'val', True), ('D2h', 19, 73, 'val', True),
+    ('D2h', 19, 73, 'pos', True), ('D2h', 2, 5, 'val', True), ('D3d', 10, 37, 'val', True), ('Oh', 10, 28, 'pos', True)])
+def test_one_octant_grids_without_dense_matrix(sym, nc, nf, mode, linear, monkeypatch):
+    """B154: the first gradient on a rhombic grid built a dense matrix column by column
+    (6 s at 45 knots). Same values and NaN pattern as pepper's interpolation without it."""
+    import torch
+    monkeypatch.setattr(_pa, '_interp_matrix', lambda *a: pytest.fail('dense matrix built'))
+    rng = np.random.default_rng(nc)
+    V = torch.as_tensor(rng.standard_normal((2, sphgrid(sym, nc)[0].numel())) + 300.0)
+    if linear:
+        V[1, 1] = float('nan')
+    ref = np.stack([_pa._numpy_interp(v, sym, nc, nf, mode, linear) for v in V.numpy()])
+    Vg = V.clone().requires_grad_(True)
+    out = _pa._interp_rows_t(Vg, sym, nc, nf, mode, linear)
+    got = out.detach().numpy()
+    assert np.array_equal(np.isnan(got), np.isnan(ref))
+    ok = ~np.isnan(ref)
+    assert np.abs(got[ok] - ref[ok]).max() <= 1e-13 * np.abs(ref[ok]).max()
+    out[0].sum().backward()
+    # the interpolation is linear and reproduces constants: weights sum to one per fine knot
+    assert float(Vg.grad[0].sum()) == pytest.approx(ref.shape[1], rel=1e-10)

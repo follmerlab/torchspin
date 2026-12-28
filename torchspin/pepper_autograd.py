@@ -376,6 +376,11 @@ def _interp_slots_t(vals: torch.Tensor, symmetry: str, N_c: int, N_f: int, mode:
     return _interp_rows_t(vals, symmetry, N_c, N_f, mode, True)
 
 
+def _dense_size(symmetry: str, N_c: int, N_f: int) -> int:
+    """Entries of the dense ``(n_fine, n_coarse)`` interpolation matrix."""
+    return sphgrid(symmetry, N_c)[0].numel() * sphgrid(symmetry, N_f)[0].numel()
+
+
 def _interp_rows_t(vals: torch.Tensor, symmetry: str, N_c: int, N_f: int, mode: str, linear: bool) -> torch.Tensor:
     """One interpolation scheme for every row: linear (``L3`` axial / ``L1``)
     or, for positions without missing knots, the global cubic ``G3``."""
@@ -383,9 +388,11 @@ def _interp_rows_t(vals: torch.Tensor, symmetry: str, N_c: int, N_f: int, mode: 
     if symmetry == 'Dinfh' and linear:
         return _interp_l3_t(vals, N_f)
     lin = linear or mode == 'val'
-    # open-phi grids: separable operators (their dense matrix is large and slow to build)
-    grid_route = symmetry != 'Dinfh' and symmetry not in _pep._CLOSEDPHI_1OCT
-    ops = _grid_interp_ops(symmetry, N_c, N_f, lin) if grid_route else None
+    # Separable operators, except where pepper itself applies a small dense matrix: axial grids and
+    # the cubic on small one-octant grids.  A dense matrix is large and slow to build (B154).
+    small = symmetry in _pep._CLOSEDPHI_1OCT and _dense_size(symmetry, N_c, N_f) <= _pep._INTERP_MATRIX_MAX
+    dense = symmetry == 'Dinfh' or (not lin and small)
+    ops = None if dense else _grid_interp_ops(symmetry, N_c, N_f, lin)
     if ops is not None:
         apply = lambda v: _grid_interp_apply_t(v, ops)              # noqa: E731
     else:
