@@ -83,6 +83,9 @@ from torchspin import Options
 B, spc = pepper(sys, exp, Options(device='cuda'))
 ```
 
+The parameters may be on the CPU or the GPU; gradients arrive on the same device as the
+parameters.  `Options.device` decides where the simulation runs.
+
 A GPU pays off for batches, gradients and fits, rarely for a single small
 simulation.  On a CPU, torchspin uses all cores; `torch.set_num_threads(n)`
 limits it.

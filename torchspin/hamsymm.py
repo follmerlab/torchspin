@@ -996,7 +996,7 @@ def _field_directions(items, gen):
     """
     tensors = [t for _, _, t in items]
     leaves = _leaves(tensors)
-    dp = {id(l): torch.rand(l.shape, generator=gen, dtype=torch.float64) + 0.5 for l in leaves}
+    dp = {id(l): torch.rand(l.shape, generator=gen, dtype=torch.float64).to(l.device) + 0.5 for l in leaves}
     out = [None] * len(items)
     graph_idx = []
     for i, t in enumerate(tensors):
@@ -1084,6 +1084,8 @@ def grid_symmetry(sys: SpinSystem) -> tuple[str, torch.Tensor]:
 
     Returns ``(pgroup, R)`` with :func:`hamsymm`'s convention.
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys = inputs_to_cpu(sys)
     items = [(f, path, t) for f in _SYMMETRY_FIELDS
              for path, t in _grad_tensors(getattr(sys, f, None))]
     if not items:

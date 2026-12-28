@@ -1932,6 +1932,8 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
     >>> round(float(nu[0]), 2), round(float(nu[-1]), 2), exp.Harmonic
     (9.4, 9.7, 0)
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys_or_list, exp = inputs_to_cpu(sys_or_list), inputs_to_cpu(exp)
     opt_ = opt if opt is not None else Options()
     from torchspin.experiment import require_positive_field
     require_positive_field(exp, opt_)    # Field = 0 only with Options.ZeroField

@@ -558,6 +558,8 @@ def chili(
         ``Potential``): exact first derivatives, for all parameters together
         with one Lanczos run; no second derivatives.
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys, exp = inputs_to_cpu(sys), inputs_to_cpu(exp)
     if opt is None:
         opt = ChiliOptions()
     # The SLE builds the Zeeman term from Sys.g only (B54); EasySpin's chili

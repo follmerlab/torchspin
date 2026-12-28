@@ -6,6 +6,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- **Parameters given as CUDA tensors work in `pepper`, `garlic`, `chili`, `salt`, `saffron` and
+  `differentiable_spectrum`** (B155). Most such calls stopped with "Expected all tensors to be on the same device", with
+  gradients nearly always. The tensors are now brought to the CPU on the autograd graph, where the
+  Hamiltonian is built; `Options.device` still selects where the simulation runs, and gradients arrive on the
+  device of the parameters. Results do not change. Present in 1.0.0 and 1.1.0; no wrong numbers were returned.
+
 ## [1.1.0] — 2026-12-27
 
 **Default results that change:** powder spectra of systems with several nuclei (`pepper`, B135), the
