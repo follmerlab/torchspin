@@ -162,8 +162,15 @@ def stochtraj_jump(
         starts = np.asarray(par.StatesStart, dtype=int).ravel()
         if starts.size == 1 and nTraj > 1:
             starts = np.full(nTraj, starts[0], dtype=int)
+        if starts.size != nTraj:
+            raise ValueError(f"StatesStart needs 1 or nTraj = {nTraj} entries, got {starts.size}.")
+        if np.any(starts < 1) or np.any(starts > nStates):
+            raise ValueError(f"StatesStart entries must be state numbers between 1 and {nStates}.")
     else:
-        starts = draw(_gens, lambda g, n: g.integers(1, nStates + 1, size=n), axis=0)
+        # equilibrium populations, so that the trajectories are stationary from step 0
+        # (EasySpin draws the states with equal probability, see KNOWN_LIMITATIONS)
+        p_eq = _stationary_populations(TPM)
+        starts = draw(_gens, lambda g, n: g.choice(nStates, size=n, p=p_eq) + 1, axis=0)
 
     # --- Cumulative transition probability matrix ---
     cumulTPM = np.cumsum(TPM, axis=1)
@@ -198,3 +205,28 @@ def stochtraj_jump(
     RTraj = _quat_to_rotmat_batch(qTraj)
 
     return t, RTraj, qTraj, stateTraj
+
+
+def _stationary_populations(TPM: np.ndarray) -> np.ndarray:
+    """Long-time populations of the Markov chain with the row-stochastic transition
+    matrix ``TPM``, reached from equal populations.
+
+    For a connected (irreducible) chain this is its unique stationary
+    distribution ``p`` with ``p @ TPM = p``.  If the states fall into groups
+    that never exchange, each group keeps its share of the equal starting
+    populations.
+    """
+    n = TPM.shape[0]
+    # the lazy chain (I + TPM)/2 has the same stationary distributions and no
+    # periodicity, so its powers converge; square it until they stop changing
+    P = 0.5 * (np.eye(n) + np.asarray(TPM, dtype=np.float64))
+    for _ in range(200):
+        P2 = P @ P
+        P2 /= P2.sum(axis=1, keepdims=True)
+        if np.max(np.abs(P2 - P)) < 1e-15:
+            P = P2
+            break
+        P = P2
+    p = P.mean(axis=0)          # equal starting populations, propagated to long times
+    p = np.clip(p, 0.0, None)
+    return p / p.sum()

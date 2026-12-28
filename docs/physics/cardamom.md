@@ -32,6 +32,9 @@ of this test is unseeded, so each run is a new realization.
 **Consistency:** `test_cardamom_seeding.py::test_seeded_spectrum_independent_of_thread_count` and
 `test_cardamom_seed.py`.
 
+**Against independent results** (`test_g2_motion.py`): Boltzmann averages for orienting potentials,
+`chili` for a potential and for a tilted g frame, two-site exchange theory for the jump model.
+
 ## Limitations
 
 **Approximations**
@@ -39,8 +42,18 @@ of this test is unseeded, so each run is a new realization.
 
 - finite ensemble and time step;
 - the ISTOs method does not apply `SzFilter`;
-- the potential torque in `stochtraj_diffusion` uses Euler-angle finite differences, which are exact
-  only for axial L = 2 potentials.
+- a potential given on a grid is as accurate as the grid.
+
+**Orienting potentials.** `Sys.Potential` rows `[L, M, K, λ]` mean the same as in `chili`. The torque
+is the analytical derivative of the potential for rotations about the molecular axes, for any L, M, K,
+and the trajectories start from the Boltzmann distribution. The equilibrium averages match Boltzmann
+statistics (`test_g2_motion.py`), and with λ = 2 cardamom agrees with chili at cosine 0.997. Versions
+up to 1.1.0 stated here that the torque was exact for axial L = 2 potentials; it was not, and potentials
+ordered the wrong way (B171, fixed in 1.1.1).
+
+**Jump models** start from the equilibrium populations of the rate matrix (EasySpin starts all states
+with equal probability). **Tilted frames:** `Method='fast'` uses `gFrame` and `AFrame`; `Method='ISTOs'`
+raises for them.
 
 **Weak or missing checks:**
 

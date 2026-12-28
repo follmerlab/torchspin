@@ -171,6 +171,15 @@ def cardamom(
         if opt.Method == 'fast' and nuc_spin not in (0.5, 1.0):
             raise ValueError(f"cardamom Method='fast' supports nuclear spins 1/2 and 1, not I = {nuc_spin:g} "
                              f"({sys.Nucs[0]}). Use Method='ISTOs'.")
+    # --- Tensor frames (B172) ---
+    # The trajectories give the orientation of the molecular frame. Tensors that are
+    # tilted against it (Sys.gFrame, Sys.AFrame) are used as full matrices in the
+    # molecular frame; g and A stay the principal values.
+    g_mol = _tensor_in_molframe(g, getattr(sys, 'gFrame', None))
+    A_mol = None if A is None else _tensor_in_molframe(A, getattr(sys, 'AFrame', None))
+    if opt.Method == 'ISTOs' and (g_mol.ndim == 2 or (A_mol is not None and A_mol.ndim == 2)):
+        raise ValueError("cardamom Method='ISTOs' does not support tilted tensor frames (nonzero Sys.gFrame "
+                         "or Sys.AFrame); use Method='fast'.")
     if opt.Method == 'fast' and par.BlockLength != 1:
         raise ValueError("CardamomPar.BlockLength is used by Method='ISTOs' only; for the fast method set "
                          "dtSpatial < dtSpin to average over trajectory steps.")
@@ -285,7 +294,7 @@ def cardamom(
                 _, _, qGlobal = stochtraj_diffusion(DiffGlobal, diff_par)
                 qLab_traj = _quatmult(qLab_traj, qGlobal)
             RLab = _quat_to_rotmat_batch(qLab_traj)
-            sig = propagate_fast(g, RTrajLocal, omega, dtSpin, nStepsSpin, Gk * par.nTraj, A=A, RLab=RLab, groups=Gk,
+            sig = propagate_fast(g_mol, RTrajLocal, omega, dtSpin, nStepsSpin, Gk * par.nTraj, A=A_mol, RLab=RLab, groups=Gk,
                                  substeps=substeps, nuc_spin=nuc_spin)
             sig = np.atleast_2d(sig)
             for j, i in enumerate(ids):
@@ -349,8 +358,8 @@ def cardamom(
             # Fast method
             RLab = _quat_to_rotmat_batch(qLab_traj)  # (3,3,nSteps,nTraj)
             signal = propagate_fast(
-                g, RTrajLocal, omega, dtSpin, nStepsSpin, par.nTraj,
-                A=A, RLab=RLab, substeps=substeps, nuc_spin=nuc_spin,
+                g_mol, RTrajLocal, omega, dtSpin, nStepsSpin, par.nTraj,
+                A=A_mol, RLab=RLab, substeps=substeps, nuc_spin=nuc_spin,
             )
 
         TDSignals.append(weights[iOri] * signal)
@@ -399,14 +408,34 @@ def _get_diffusion(sys) -> np.ndarray:
 
 
 def _get_linewidth(sys) -> np.ndarray:
-    """Extract linewidth [Gaussian_FWHM, Lorentzian_FWHM] in mT."""
-    lw = getattr(sys, 'lw', None)
+    """Line width [Gaussian FWHM, Lorentzian FWHM] in mT, from ``Sys.lw`` or
+    ``Sys.lwpp`` (peak-to-peak, converted by ``SpinSystem.get_lw``)."""
+    get_lw = getattr(sys, 'get_lw', None)
+    lw = get_lw() if callable(get_lw) else getattr(sys, 'lw', None)
     if lw is None:
         return np.array([0.0, 0.0])
-    lw = np.atleast_1d(np.asarray(lw, dtype=np.float64)).ravel()
+    lw = np.array([float(v.detach()) if hasattr(v, 'detach') else float(v)
+                   for v in (lw.reshape(-1) if hasattr(lw, 'reshape') else np.atleast_1d(lw))], dtype=np.float64)
     if lw.size == 1:
         return np.array([lw[0], 0.0])
     return lw[:2]
+
+
+def _tensor_in_molframe(principal: np.ndarray, frame) -> np.ndarray:
+    """Principal values ``(3,)`` if the tensor frame is the molecular frame (zero
+    Euler angles), else the full ``(3, 3)`` matrix in the molecular frame,
+    ``R^T diag(principal) R`` with ``R = erot(frame)`` (the EasySpin frame
+    convention, as in the other simulators)."""
+    if frame is None:
+        return principal
+    ang = np.asarray(frame.detach().cpu() if hasattr(frame, 'detach') else frame, dtype=np.float64).ravel()
+    if ang.size == 0 or not np.any(ang):
+        return principal
+    if ang.size != 3:
+        raise ValueError("cardamom needs one set of three Euler angles per tensor frame (gFrame, AFrame).")
+    from torchspin.rotations import erot
+    R = np.asarray(erot(ang.tolist()), dtype=np.float64)
+    return R.T @ np.diag(principal) @ R
 
 
 def _spiral_start(n_traj: int) -> np.ndarray:

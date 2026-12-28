@@ -1203,10 +1203,16 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None, variations=None):
     if pc_nucs:
         from torchspin.spinsystem import SpinSystem
         keep_nuc = [i for i in range(sys.nNuclei) if (i + 1) not in pc_nucs]
-        kw = {'S': list(sys.S), 'g': sys.g.tolist(), 'gFrame': sys.gFrame.tolist(), 'lw': list(sys.get_lw())}
+        kw = {'S': list(sys.S), 'g': sys.g.tolist(), 'lw': list(sys.get_lw())}
+        if not sys.fullg:
+            kw['gFrame'] = sys.gFrame.tolist()
         if keep_nuc:
             kw['Nucs'] = ','.join(sys.Nucs[i] for i in keep_nuc)
-            kw['A'] = sys.A[keep_nuc].tolist(); kw['AFrame'] = sys.AFrame[keep_nuc].tolist()
+            if sys.fullA:
+                # full hyperfine matrices are stacked 3 rows per nucleus (B181)
+                kw['A'] = torch.cat([sys.A[3 * i:3 * i + 3] for i in keep_nuc]).tolist()
+            else:
+                kw['A'] = sys.A[keep_nuc].tolist(); kw['AFrame'] = sys.AFrame[keep_nuc].tolist()
         for name in ('D', 'DFrame', 'ee', 'eeFrame', 'tcorr', 'logtcorr', 'Diff', 'logDiff', 'Potential'):
             v = getattr(sys, name, None)
             if v is not None:
@@ -1557,9 +1563,16 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None, variations=None):
             from torchspin.experiment import Experiment
             idx = [k - 1 for k in pc_nucs]
             A_full = full_sys.A.numpy()
-            pc_kw = {'S': [0.5], 'g': float(np.mean(full_sys.g.numpy())),
+            # isotropic values: the mean principal value, or trace/3 of a full 3x3 matrix
+            # (B181; EasySpin's chili.m takes mean(g(:)) and mean(A(k,:)), which for full
+            # matrices are g_iso/3 and the mean of one matrix row)
+            if full_sys.fullA:
+                A_iso = [float(np.trace(A_full[3 * i:3 * i + 3, :3])) / 3 for i in idx]
+            else:
+                A_iso = [float(np.mean(A_full[i, :3])) for i in idx]
+            pc_kw = {'S': [0.5], 'g': mean_g(full_sys),
                      'Nucs': ','.join(full_sys.Nucs[i] for i in idx),
-                     'A': [float(np.mean(A_full[i, :3])) for i in idx]}
+                     'A': A_iso}
             if getattr(full_sys, 'n', None) is not None:
                 pc_kw['n'] = [int(full_sys.n[i]) for i in idx]
             dx = (x_axis[-1] - x_axis[0]) / (nPoints - 1) * (1.0 if field_sweep else 1e3)

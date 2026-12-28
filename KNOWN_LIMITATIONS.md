@@ -1885,9 +1885,12 @@ Remaining caveats audited in v0.1.0:
 - The `SzFilter` secular projection used in MATLAB cardamom ISTOs is
   not yet applied in torchspin; for hyperfine systems this can cause subtle
   pseudo-secular differences.
-- The `stochtraj_diffusion` Wigner-potential torque is computed via Euler-
-  angle finite differences, which is exact only for axial L=2,M=0,K=0
-  potentials. Generic potentials produce a known approximation.
+- Orienting potentials: until 1.1.0 this section said that the `stochtraj_diffusion`
+  torque was exact for axial L=2, M=0, K=0 potentials. It was not (B171): the
+  derivatives of U with respect to the Euler angles were used as torque components
+  about the molecular axes, and a potential with λ > 0 ordered the wrong way
+  (⟨P2⟩ = −0.14 for λ = 2, where the Boltzmann distribution gives +0.44). Fixed in
+  1.1.1, see § cardamom: orienting potentials, frames and starting states.
 
 ---
 
@@ -2236,8 +2239,10 @@ torchspin's matrix path is not the slower of the two.
 The documented xfails are:
 1. `test_pepper_round3_matlab_validation.py::[septrans_CuN_matrix]` — EasySpin's
    matrix-path eigenvector interpolation (see § Pepper — round 3)
-2. `test_potential_biases_distribution` — stochastic Wigner-potential biasing
-   requires longer equilibration than the test budget
+2. `test_potential_biases_distribution` — was marked "requires longer equilibration
+   than the test budget". That reason was wrong: the test failed because the
+   potential torque was wrong (B171). Fixed in 1.1.1; the test now runs without
+   xfail and compares with the Boltzmann average.
 3. `test_cardamom.py::test_fast_motion` — stochastic fast-motion narrowing
    needs more trajectories than the test budget
 
@@ -2279,6 +2284,60 @@ EasySpin references in `tests/data/`.
   `BlockLength * dtSpin`.  EasySpin sets its own `BlockLength` to `dtSpin/dtSpatial`, which torchspin does internally.
 - An MD trajectory is used as given: `FrameTraj` needs one column per `nTraj` and enough steps. EasySpin cuts
   one long trajectory into overlapping windows (`Opt.LagTime`); torchspin does not.
+
+## cardamom: orienting potentials, frames and starting states (1.1.1)
+
+- **Orienting potential (B171).** `stochtraj_diffusion` (and so `cardamom` with `Sys.Potential`) takes the
+  torque as the derivative of U for rotations about the molecular axes, analytically from Wigner functions
+  of the quaternion for any L, M, K (EasySpin's `stochtraj_calcanistorque`). The potential is that of chili:
+  `U/kT = -sum λ D^L_MK(Ω)`, where a term with M or K nonzero stands for itself plus its complex-conjugate
+  partner (L, −M, −K). The equilibrium averages of the trajectories match the Boltzmann averages within
+  the statistical error (tests in `test_g2_motion.py`); with λ = 2, cardamom now agrees with chili at
+  cosine 0.997 (before: 0.81).
+- **Allowed potential terms.** As in chili: K ≥ 0, and M ≥ 0 for K = 0; λ real for M = K = 0; other rows
+  raise. EasySpin's `stochtraj_diffusion` asks for M ≥ 0 (and K ≥ 0 for M = 0) instead. Both rules pick
+  one term of each conjugate pair, so a potential that both accept means the same.
+- **Starting orientations with a potential.** Without `OriStart`, they are drawn from the Boltzmann
+  distribution `exp(-U) sin β` (rejection sampling), so the trajectories are stationary from the first step.
+  torchspin before 1.1.1 drew them uniformly. EasySpin draws Wigner-potential starts from `exp(-U)` on a
+  grid that is uniform in β, without the `sin β` weight, which puts too many starts near the poles;
+  torchspin does not copy that.
+- **Potential on a grid.** The grid derivatives are converted to rotations about the molecular axes (as
+  EasySpin's `gradient_euler`), α and γ are periodic, and β next to the poles uses the nearest grid row.
+  The result is as accurate as the grid: with 25 × 60 × 25 points ⟨P2⟩ is within about 0.01 of the
+  Boltzmann value.
+- **Jump model starting states (B173).** Without `JumpPar.StatesStart` the states are drawn from the
+  equilibrium populations of `TransRates`/`TransProb`. EasySpin (and torchspin before 1.1.1) draws all
+  states with equal probability, which is right only for equal populations: for 90:10 populations in slow
+  exchange the two lines came out at a ratio of 1.17 where two-site exchange theory gives 10.6. If the
+  states fall into groups that never exchange, each group keeps the share it has with equal starts.
+- **Tilted tensor frames (B172).** `Method='fast'` uses `Sys.gFrame` and `Sys.AFrame` (the tensors are
+  rotated into the molecular frame, which is the frame of the trajectories). `Method='ISTOs'` raises for
+  nonzero frames. Before 1.1.1 the frames were ignored without a message, as EasySpin's cardamom
+  appears to do (it never reads them).
+- **`Sys.lwpp` (B172)** is converted to FWHM as in the other simulators; before 1.1.1 cardamom read `Sys.lw`
+  only and returned an unbroadened spectrum for `lwpp`.
+
+## garlic: narrow Lorentzian lines are evaluated at the output points (B185, 1.1.1)
+
+In the fast-motion regime (and with `Options.AccumMethod='explicit'`) EasySpin's garlic.m evaluates the
+Lorentzian lines on a finer axis with 5 points per narrowest line width and interpolates linearly onto the
+output axis (`interp1`). That is 2 to 9 % off for a first-derivative spectrum whose lines are narrower than
+5 field steps, and because the fine axis depends on the width, the error jumps (by up to 8.5 %) when
+`tcorr` changes slightly, which disturbs fits. torchspin did the same until 1.1.0. From 1.1.1 the lines
+are evaluated analytically at the output points. With Gaussian broadening (`Sys.lw(1) > 0`) the
+convolution is done on the output axis subdivided an integer number of times (5 points per narrowest
+Lorentzian or Gaussian width) and read off at the output points; a Gaussian narrower than two field
+steps is therefore applied too (before, it was dropped in this branch). The spectrum at a given field no
+longer depends on `nPoints`. A line much narrower than the field step is still undersampled by the
+output axis itself: use more points or a narrower range to resolve it.
+
+## chili: `PostConvNucs` with full 3×3 matrices (B181, 1.1.1)
+
+The post-convolution uses the isotropic values of g and of the post-convolved A: the mean principal
+value, or trace/3 of a full matrix. EasySpin's chili.m takes `mean(g(:))` and `mean(A(k,:),2)`, which for
+full matrices are a third of the isotropic g and the mean of one matrix row of the stacked A; torchspin
+did the same until 1.1.0 (and passed the wrong rows of a full A to the SLE for the remaining nuclei).
 
 ## orca2torchspin: differences from EasySpin
 
