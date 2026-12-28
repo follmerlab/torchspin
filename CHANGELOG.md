@@ -7,9 +7,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 **Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
-potential (B153).
+potential (B153). `gStrain` widths of coupled electrons and of S > 1/2
+with a zero-field splitting (B165), low-field frequency sweeps (B163), powders with `Sys.initState` given as a density matrix or in a tilted
+frame (B164), and `Method='perturb*'` with `Sys.n > 1` (B161).
 
 ### Fixed
+
+- **`Method='perturb1'`/`'perturb2'` count equivalent nuclei** (B161). `Sys.n` was ignored: `n=[2]` gave the spectrum of one nucleus.
+  Also `resfields_perturb` and `resfreqs_perturb`.
+- **Perturbation spectra with many nuclei are no longer empty** (B162). `Options.Threshold` was compared with the intensity of one
+  hyperfine line, which falls with the number of nuclear states (63Cu + 4 14N + 8 1H gave zeros). It is now relative to the
+  strongest electron transition.
+- **Low-field frequency sweeps keep all transitions** (B163). Where the hyperfine coupling is not small against the Zeeman energy,
+  allowed transitions were taken for nuclear ones and dropped (57 % of the intensity left at 1 mT, 68 % at 20 mT).
+- **The automatic powder grid respects the symmetry of `Sys.initState`** (B164). It followed the Hamiltonian only, so populations tilted from
+  the D frame were averaged over too small a part of the sphere (integrals wrong by up to 28x). States that share the symmetry of the Hamiltonian
+  keep the small grid.
+- **`gStrain` widths are the derivative of the resonance field for coupled electrons and with a zero-field splitting** (B165).
+  They were up to sqrt(2) too wide for two coupled electrons and off by up to 3.8x for S > 1/2 with D. EasySpin has the same error. S = 1/2 does not change.
+  Fits of `gStrain` for such systems should be repeated.
 
 - **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
   (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`

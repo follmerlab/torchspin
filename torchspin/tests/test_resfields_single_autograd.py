@@ -88,7 +88,7 @@ GRAD_PARAMS = [
     ('S1_D_DStrain_HStrain', 'D', 0, 1e-2),
     ('S1_D_DStrain_HStrain', 'D', 1, 1e-2),
     ('S1_D_DStrain_HStrain', 'HStrain', 1, 1e-2),
-    ('two_e_J_gStrain', 'J', 0, 1e-2),
+    ('two_e_J_gStrain', 'J', 0, 1.0),      # the sum has an 850 mT width: smaller steps drown in round-off
     ('two_e_J_gStrain', 'g', 2, 1e-5),
     ('two_e_J_gStrain', 'gStrain', 0, 1e-5),
 ]

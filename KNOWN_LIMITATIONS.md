@@ -1332,6 +1332,27 @@ pepper follows EasySpin's summation scheme for anisotropic widths (per-facet
 Gaussians on the interpolated grid with Lambda smoothing) and its level-pair
 transition bookkeeping.
 
+## `gStrain` with several electrons or a zero-field splitting: deliberate deviation from EasySpin (B165)
+
+A distribution of g with FWHM `gStrain` gives a line the width `gStrain · |dB/dg|`. EasySpin's formula,
+`gStrain/g · mwFreq`, is that derivative for one electron without zero-field splitting, where the Zeeman energy of the
+transition is the microwave quantum. In two cases it is not, and torchspin deviates:
+
+- **S > 1/2 with D or Stevens terms.** The width scales with the Zeeman energy of the transition, `B · |Δ⟨μ⟩|`. S = 1, D = 5 GHz,
+  9.5 GHz, field along z, gStrain = 0.02 at g = 2: 5.18 mT at 518 mT and 1.61 mT at 161 mT; EasySpin's formula gives 3.39 mT for both.
+- **Several electrons.** EasySpin (resfields.m) adds `|Δ⟨S_z,e⟩| · |G_e n|²` per electron. The change of an energy is linear in `Δ⟨S_z,e⟩`,
+  so the squared width needs its square. Two strongly coupled S = 1/2 with independent, equal strains: the width of each
+  divided by sqrt(2), where EasySpin gives the full width.
+
+`test_review_cw.py` compares the widths with finite differences of the solver's own fields;
+`test_strain_widths_matlab_validation.py` reproduces EasySpin's numbers with EasySpin's formula.
+
+## Automatic powder grid with `Sys.initState` (B164)
+
+EasySpin takes the grid symmetry from the Hamiltonian and lowers Dinfh to D2h. An initial state with a lower symmetry
+(populations of a frame tilted from D, a density matrix, the `'uncoupled'` basis) then gives a wrong powder average. torchspin
+checks the density matrix under inversion of the field and pi rotations about the symmetry axes and uses D2h, C2h, Ci or C1.
+
 ## Pepper — strain broadening with non-equilibrium populations (fixed 0.9.40)
 
 Up to 0.9.39, `Sys.initState` together with any `HStrain`, `gStrain`, `AStrain` or `DStrain`
