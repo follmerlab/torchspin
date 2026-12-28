@@ -142,6 +142,8 @@ does not describe the data: look at the residuals.
 For a closer look at one parameter use `profile_likelihood` (pass
 `n_eff=result.n_eff`; the interval can be asymmetric) or
 `residual_bootstrap`.
+Both work for `target='int'`/`'diff'` and for global fits (pass the same
+list of data blocks and the same `FitOptions`).
 
 ## Several data sets, several minima, saved fits
 

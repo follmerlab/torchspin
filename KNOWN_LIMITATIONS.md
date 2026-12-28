@@ -1966,6 +1966,67 @@ that reject the value there (a negative line width) and gave a meaningless error
 its bound is unresolved by the data under that constraint: widen the bound if it is not a physical
 limit, or report the bound.
 
+## esfit — NaN and Inf: clear errors instead of a "fit" (B182): deviation from EasySpin
+
+- **Data.** `esfit` raises `ValueError` when the data contain NaN or Inf, and names the first such
+  point. One NaN makes every RMSD NaN, so no parameter set can be ranked; before, the start point came
+  back as the fit, with `success=True` for `'lm'` and the population methods. Remove or replace such
+  points (a detector gap, a clipped ADC value) before fitting. `fitstats` does the same check.
+- **Model.** A model that returns NaN or Inf at some parameters counts as a failed evaluation there,
+  exactly like a model that raises: RMSD 1e10, one warning per fit, counted in
+  `FitResult.n_failed_evals`. Before, `np.argmin` took the first NaN for the best point: `'swarm'` and
+  `'global'` returned a NaN fit and `'grid'` the start point, all with `success=True`. `'levmar'` and
+  `'trf'` stop with `ValueError` at the first non-finite residual vector, as before.
+- If the model is not finite at the best point found (for example everywhere), `esfit` raises
+  `ValueError` instead of returning that point.
+
+## esfit — `'simplex'` restarts from a bound: deviation from EasySpin (B183)
+
+Parameters are clipped to their bounds before each model call, so beyond a bound the objective does
+not change along that parameter. A Nelder-Mead simplex whose vertices have all crossed a bound cannot
+feel the slope back into the box: it contracts onto a point of the bound that need not be a minimum
+and reports convergence (3 to 18 of 200 random starts in three test problems with two or three
+parameters, for example RMSD 0.56 where the minimum is 0). EasySpin's simplex clamps its vertices
+to the bounds, which can collapse it onto a bound face in the same way. torchspin restarts a run
+that ends on a bound from that end point with a fresh simplex that steps into the box, and keeps the
+lower result. A fit that ends inside the bounds takes exactly the path it took before; one that ends
+on a bound costs about one more simplex run (64 to 405 extra evaluations in those problems), and
+`FitResult.message` reports the restarts. This applies to `method='simplex'` and to `'auto'` for
+models without an exact Jacobian. It is a local repair, not a global search: other local minima
+remain (use `n_starts` or `'global'`).
+
+## fitstats — `target='int'`/`'diff'` and global fits (B184)
+
+`profile_likelihood` and `mcmc` took the sum of squares that `esfit` minimizes as a chi-square of
+independent noise with one variance. That holds for a single data set with `target='fcn'` only:
+integration turns white noise into a random walk, differentiation anti-correlates neighbors, and the
+blocks of a global fit differ in noise and weight. Nominal 95 % intervals covered 34 % and 2 %
+(`'int'`), or were unbounded (`'diff'`, global fits); a global fit handed to `fitstats` was read as
+one data set with one scale (equal lengths) or raised a NumPy shape error (unequal lengths).
+
+Since B184, with the noise model of `esfit`'s own uncertainties (independent noise on `fit - data`,
+one variance per data block):
+
+- `profile_likelihood` keeps the profile of the minimized sum of squares and calibrates the threshold
+  of each parameter with the sandwich covariance (`ProfileLikelihoodResult.calibration`); a model
+  linear in its parameters gives `pfit ± z·sd` exactly.
+- `residual_bootstrap` resamples the residuals of each block within that block, after removing what
+  the parameters can still explain when the plain residuals were not what the fit minimized.
+- `mcmc` samples the posterior of the noise model itself (plain residuals, each block divided by its
+  own variance). That posterior does not depend on `target` or `FitOptions.weights`: it is centered
+  on the `'fcn'`, inverse-variance-weighted optimum, which is near `pfit` on the scale of the
+  uncertainties but not equal to it, and it is narrower than the scatter of an `'int'` fit, because
+  `'int'` is a less efficient estimator. `sigma` now means the noise of `fit - data`.
+
+Monte Carlo coverage of nominal 95 % intervals (derivative Lorentzian, position / width; 300 data
+sets for the profile, 100 for the bootstrap, 40 for `mcmc`): see the B184 entry of the changelog.
+A single data set with `target='fcn'` gives the same numbers as before.
+
+Limits: noise correlated from point to point enters only through the `n_eff` argument of
+`profile_likelihood`, as before, and a parameter on a bound keeps the uncalibrated threshold (with a
+warning). `mcmc` and the calibration take one noise variance per block; a block whose noise level
+varies along the sweep is not modeled.
+
 ## Stochastic trajectories — reproducibility
 
 `DiffusionPar` and `JumpPar` now expose a `seed: Optional[int]` field that
