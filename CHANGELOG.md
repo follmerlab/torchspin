@@ -6,9 +6,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-**Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
-potential (B153). `chili` field sweeps with a Lorentzian width (B166) and
-`garlic` fast-motion spectra with a negative hyperfine coupling (B156).
+**Default results that change:**
+
+- `chili`: usually by less than 0.1 % of the maximum, up to 1 % with an orienting potential (B153); field sweeps with a
+  Lorentzian width (B166).
+- `garlic`: fast-motion spectra with a negative hyperfine coupling (B156).
+- `pepper`: `gStrain` widths of coupled electrons and of S > 1/2 with a zero-field splitting (B165), low-field frequency
+  sweeps (B163), powders with `Sys.initState` given as a density matrix or in a tilted frame (B164), and `Method='perturb*'`
+  with `Sys.n > 1` (B161).
+- `salt`: S > 1/2 with a zero-field splitting, large hyperfine couplings (B169) and single crystals (B170).
+- `esfit`: error bars of parameters of very different size, which were far too small (B157).
+- Batch functions: summed output with `Sys.weight` (B167).
 
 ### Fixed
 
@@ -18,11 +26,6 @@ potential (B153). `chili` field sweeps with a Lorentzian width (B166) and
 - **`chili`: a Lorentzian width in mT is the width of the line at every g** (B166). Field sweeps converted it at 28 MHz/mT
   (g = 2.0006), as EasySpin does: 1.0 mT gave 0.87 mT at g = 2.3 and 0.47 mT at g = 4.3. The mean g of the system
   is used now. For nitroxides the width changes by 0.3 %.
-potential (B153). `esfit` error bars of parameters of very
-different size, which were far too small (B157).
-
-### Fixed
-
 - **`esfit` and `lft` error bars do not depend on the units of the parameters** (B157). With parameters of very different
   size (a rate of 1e8 next to a g value) the covariance was computed from a numerically singular matrix, and an error bar could come
   out near zero (3e-22 where 2e4 is right). Parameters that the data do not determine are now reported as NaN. Error bars of fits with
@@ -33,11 +36,6 @@ different size, which were far too small (B157).
 - **`esfit` fits data in small units** (B159). For data with values well below 1 (a susceptibility of 1e-6), `levmar`, `trf`, `lbfgsb`
   and `swarm` stopped at the start values and reported success, and automatic scaling was wrong for models with small amplitudes.
   Absolute tolerances are now multiplied by the largest data value when it is below 1.
-potential (B153). `salt` for S > 1/2 with a zero-field splitting, for
-large hyperfine couplings (B169) and for single crystals (B170). Summed output of `batch_pepper` and its relatives with `Sys.weight` (B167).
-
-### Fixed
-
 - **`salt` includes the zero-field splitting and large hyperfine couplings** (B169). One electron with S > 1/2 was simulated with
   first-order theory without D (cosine 0.61 to the exact spectrum for S = 1, D = 2 GHz). The Hamiltonian is now diagonalized
   when D or Stevens terms are present, and when the second-order hyperfine shift exceeds 0.02 MHz (A above about 28 MHz at X band)
@@ -50,12 +48,6 @@ large hyperfine couplings (B169) and for single crystals (B170). Summed output o
   without a message, so a polarized triplet was simulated with thermal populations. Training sets made from such templates should be regenerated.
 - **`eprsave` keeps dots in file names** (B160). `cu_4.2K` and `cu_4.9K` were both saved as `cu_4.DTA`, the second over the first.
   Only `.DTA` and `.DSC` are now taken as extensions.
-potential (B153). `gStrain` widths of coupled electrons and of S > 1/2
-with a zero-field splitting (B165), low-field frequency sweeps (B163), powders with `Sys.initState` given as a density matrix or in a tilted
-frame (B164), and `Method='perturb*'` with `Sys.n > 1` (B161).
-
-### Fixed
-
 - **`Method='perturb1'`/`'perturb2'` count equivalent nuclei** (B161). `Sys.n` was ignored: `n=[2]` gave the spectrum of one nucleus.
   Also `resfields_perturb` and `resfreqs_perturb`.
 - **Perturbation spectra with many nuclei are no longer empty** (B162). `Options.Threshold` was compared with the intensity of one
