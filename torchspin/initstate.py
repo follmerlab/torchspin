@@ -156,3 +156,49 @@ def init_state_density(sys, H0: Optional[torch.Tensor] = None) -> Optional[tuple
         rho = V @ rho @ V.conj().T
         basis = 'uncoupled'
     return (torch.tensor(np.asarray(rho, dtype=complex), dtype=torch.complex128), basis)
+
+
+def state_grid_symmetry(sys, grid_sym: str, R_sym2mol: torch.Tensor) -> tuple[str, torch.Tensor]:
+    """Powder-grid symmetry of a system with ``Sys.initState``.
+
+    ``grid_sym`` and its frame describe the Hamiltonian only.  The spectrum has a symmetry
+    if the initial state has it too, so the group is reduced to D2h, C2h or Ci, whichever
+    the density matrix still obeys, or to C1 (B164).  Inversion of the field direction is
+    time reversal of the spins, a rotation is a rotation of all spins."""
+    from torchspin.spinops import sop
+    if grid_sym == 'C1':
+        return grid_sym, R_sym2mol
+    state, basis = parse_init_state(sys)
+    if basis in ('eigen', 'zerofield'):
+        # populations of (nondegenerate) levels: they follow the Hamiltonian
+        return ('D2h' if grid_sym == 'Dinfh' else grid_sym), R_sym2mol
+    spins = [float(v) for v in sys.S]
+    if state.shape[0] != int(np.prod([2 * v + 1 for v in spins])):
+        spins = [float(v) for v in sys.Spins]                # given for the nuclei too
+    rho = torch.tensor(np.diag(state) if state.ndim == 1 else state, dtype=torch.complex128)
+    J = [sum(sop(spins, [[k + 1, c]]) for k in range(len(spins))).to(torch.complex128) for c in (1, 2, 3)]
+    tol = 1e-8 * float(torch.linalg.norm(rho))
+
+    def same(other):
+        return float(torch.linalg.norm(other - rho)) <= tol
+
+    if grid_sym == 'O3':
+        if all(float(torch.linalg.norm(j @ rho - rho @ j)) <= tol * len(rho) for j in J):
+            return grid_sym, R_sym2mol
+        grid_sym = 'D2h'
+
+    def turned(axis):
+        """rho after a rotation of the spins by pi about ``axis`` (molecular frame)."""
+        U = torch.linalg.matrix_exp(-1j * np.pi * sum(float(a) * j for a, j in zip(axis, J)))
+        return U @ rho @ U.mH
+    # time reversal: exp(-i pi Jy) times complex conjugation (Sx, Sz real, Sy imaginary)
+    Uy = torch.linalg.matrix_exp(-1j * np.pi * J[1])
+    if not same(Uy @ rho.conj() @ Uy.mH):
+        return 'C1', torch.eye(3, dtype=torch.float64)
+    axes = torch.as_tensor(R_sym2mol, dtype=torch.float64)           # rows: symmetry axes in the molecular frame
+    if grid_sym in ('Ci', 'S6', 'C6h', 'C4h', 'D3d', 'Th') or not same(turned(axes[2])):
+        # (the rarer groups are not followed further)
+        return 'Ci', torch.eye(3, dtype=torch.float64)
+    if grid_sym == 'C2h' or not same(turned(axes[0])):
+        return 'C2h', R_sym2mol
+    return 'D2h', R_sym2mol

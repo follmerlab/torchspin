@@ -121,7 +121,6 @@ def _iter_orientations(c):
         "B84 deliberate deviation: EasySpin's element-wise square of the rotated g-strain "
         "matrix is not rotation covariant; max relative deviation 3.4e-4 -> 0.17 "
         "(tolerance 3e-3)"))),
-    'two_spinhalf_gstrain_second',
     'triplet_dstrain_tilted', 'two_triplets_dstrain_corr', 'triplet_dstrain_corr',
 ])
 def test_strain_widths_vs_easyspin(cases, name):
@@ -146,6 +145,31 @@ def test_strain_widths_vs_easyspin(cases, name):
             assert w is not None
             assert abs(float(w[0]) - wid[k]) <= 3e-3 * max(0.1, abs(wid[k])), \
                 f"{name} dir={o.dir} trans={u+1},{v+1}: torchspin {float(w[0]):.8f} vs EasySpin {wid[k]:.8f} mT"
+            n_checked += 1
+    assert n_checked > 0
+
+
+def test_easyspin_g_strain_of_coupled_electrons_is_understood(cases):
+    """Deliberate deviation (B165): EasySpin adds |m(kSzL_e)| |G_e n|^2 per electron, linear in the
+    spin projection.  A width is |dE/dg| * gStrain, so the projection must be squared, as
+    torchspin does (checked against dB/dg in test_review_cw.py)."""
+    from torchspin.spinops import sop
+    c = cases['two_spinhalf_gstrain_second']
+    sys = sys_from_mat(c.Sys)
+    ops = ham(sys)
+    H0, mu = ops[0].to(torch.complex128), [m.to(torch.complex128) for m in ops[1:]]
+    G2 = (np.asarray(c.Sys.gStrain, float) / np.asarray(sys.g))[1] * MWFREQ * 1e3
+    n_checked = 0
+    for o, pos, wid, trans in _iter_orientations(c):
+        n = np.asarray(_field_direction(c, o, *ops, pos, trans))
+        muL = sum(float(a) * m for a, m in zip(n, mu))
+        SL = sum(float(a) * sop(sys.Spins, [[2, k + 1]]).to(torch.complex128) for k, a in enumerate(n))
+        for B, w_ref, (u, v) in zip(pos, wid, trans - 1):
+            if not np.isfinite(B):
+                continue
+            V = torch.linalg.eigh(H0 - float(B) * muL)[1]
+            m = lambda op: abs(float((V[:, v].conj() @ op @ V[:, v] - V[:, u].conj() @ op @ V[:, u]).real))
+            assert np.sqrt(m(SL)) * np.linalg.norm(G2 * n) / m(muL) == pytest.approx(w_ref, rel=5e-3)
             n_checked += 1
     assert n_checked > 0
 

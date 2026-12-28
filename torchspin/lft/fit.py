@@ -835,7 +835,8 @@ class JointFit:
             xbest, success, message, nfev = x_full, True, "no free parameters", 0
         res = sub.residuals(xbest)
         J = sub.jacobian(xbest, free) if free.any() else np.zeros((len(res), 0))
-        cov = np.linalg.pinv(J.T @ J) if J.size else np.zeros((0, 0))
+        from torchspin._lm import scaled_inverse
+        cov = scaled_inverse(J) if J.size else np.zeros((0, 0))
         err = np.zeros(len(xbest))
         with np.errstate(invalid="ignore"):
             d = np.sqrt(np.clip(np.diag(cov), 0, None)) if J.size else np.zeros(0)

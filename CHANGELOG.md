@@ -6,10 +6,61 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-**Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
-potential (B153).
+**Default results that change:**
+
+- `chili`: usually by less than 0.1 % of the maximum, up to 1 % with an orienting potential (B153); field sweeps with a
+  Lorentzian width (B166).
+- `garlic`: fast-motion spectra with a negative hyperfine coupling (B156).
+- `pepper`: `gStrain` widths of coupled electrons and of S > 1/2 with a zero-field splitting (B165), low-field frequency
+  sweeps (B163), powders with `Sys.initState` given as a density matrix or in a tilted frame (B164), and `Method='perturb*'`
+  with `Sys.n > 1` (B161).
+- `salt`: S > 1/2 with a zero-field splitting, large hyperfine couplings (B169) and single crystals (B170).
+- `esfit`: error bars of parameters of very different size, which were far too small (B157).
+- Batch functions: summed output with `Sys.weight` (B167).
 
 ### Fixed
+
+- **`garlic` fast-motion line widths are assigned to the right lines for negative A** (B156). The lines of a nucleus with
+  A < 0 (15N, or 14N given with its sign) carried each other's widths, so the high-field and low-field lines were
+  exchanged. Spectra with positive A do not change. Correlation times fitted with a negative A should be refitted.
+- **`chili`: a Lorentzian width in mT is the width of the line at every g** (B166). Field sweeps converted it at 28 MHz/mT
+  (g = 2.0006), as EasySpin does: 1.0 mT gave 0.87 mT at g = 2.3 and 0.47 mT at g = 4.3. The mean g of the system
+  is used now. For nitroxides the width changes by 0.3 %.
+- **`esfit` and `lft` error bars do not depend on the units of the parameters** (B157). With parameters of very different
+  size (a rate of 1e8 next to a g value) the covariance was computed from a numerically singular matrix, and an error bar could come
+  out near zero (3e-22 where 2e4 is right). Parameters that the data do not determine are now reported as NaN. Error bars of fits with
+  parameters of similar size do not change.
+- **`esfit` fits parameters of the size of a correlation time in seconds** (B158). Finite-difference steps were at least 1e-7, larger
+  than the parameter itself, so such parameters did not move, or their fits failed and had no error bar. Steps, bounds and
+  stopping criteria are now relative for parameters below 1e-3.
+- **`esfit` fits data in small units** (B159). For data with values well below 1 (a susceptibility of 1e-6), `levmar`, `trf`, `lbfgsb`
+  and `swarm` stopped at the start values and reported success, and automatic scaling was wrong for models with small amplitudes.
+  Absolute tolerances are now multiplied by the largest data value when it is below 1.
+- **`salt` includes the zero-field splitting and large hyperfine couplings** (B169). One electron with S > 1/2 was simulated with
+  first-order theory without D (cosine 0.61 to the exact spectrum for S = 1, D = 2 GHz). The Hamiltonian is now diagonalized
+  when D or Stevens terms are present, and when the second-order hyperfine shift exceeds 0.02 MHz (A above about 28 MHz at X band)
+  with up to 64 states. Larger spin systems keep first order, with a warning above 0.1 MHz. Such calls take longer.
+- **`salt` simulates single crystals** (B170). `Exp.CrystalSymmetry` and `Exp.MolFrame` were ignored and the powder spectrum was
+  returned. `Exp.Ordering` and `Exp.Orientations`, also ignored before, now raise `NotImplementedError`.
+- **Summed batches apply `Sys.weight` once** (B167). `batch_pepper` and the other batch functions with `return_individual=False` applied
+  it twice (3 acted as 9). `weights=` replaces `Sys.weight`, and its length is checked. Individual spectra do not change.
+- **`torchspin.ml.simulate_batch` keeps every field of the template** (B168). `initState`, `gnscale` and others were dropped
+  without a message, so a polarized triplet was simulated with thermal populations. Training sets made from such templates should be regenerated.
+- **`eprsave` keeps dots in file names** (B160). `cu_4.2K` and `cu_4.9K` were both saved as `cu_4.DTA`, the second over the first.
+  Only `.DTA` and `.DSC` are now taken as extensions.
+- **`Method='perturb1'`/`'perturb2'` count equivalent nuclei** (B161). `Sys.n` was ignored: `n=[2]` gave the spectrum of one nucleus.
+  Also `resfields_perturb` and `resfreqs_perturb`.
+- **Perturbation spectra with many nuclei are no longer empty** (B162). `Options.Threshold` was compared with the intensity of one
+  hyperfine line, which falls with the number of nuclear states (63Cu + 4 14N + 8 1H gave zeros). It is now relative to the
+  strongest electron transition.
+- **Low-field frequency sweeps keep all transitions** (B163). Where the hyperfine coupling is not small against the Zeeman energy,
+  allowed transitions were taken for nuclear ones and dropped (57 % of the intensity left at 1 mT, 68 % at 20 mT).
+- **The automatic powder grid respects the symmetry of `Sys.initState`** (B164). It followed the Hamiltonian only, so populations tilted from
+  the D frame were averaged over too small a part of the sphere (integrals wrong by up to 28x). States that share the symmetry of the Hamiltonian
+  keep the small grid.
+- **`gStrain` widths are the derivative of the resonance field for coupled electrons and with a zero-field splitting** (B165).
+  They were up to sqrt(2) too wide for two coupled electrons and off by up to 3.8x for S > 1/2 with D. EasySpin has the same error. S = 1/2 does not change.
+  Fits of `gStrain` for such systems should be repeated.
 
 - **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
   (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`

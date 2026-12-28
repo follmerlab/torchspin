@@ -135,7 +135,7 @@ class TestBatchPepperWeightedSum:
         assert torch.allclose(total, expected, atol=1e-12)
 
     def test_sys_weight_attribute(self):
-        """When weights not provided, uses sys.weight attribute."""
+        """When weights not provided, uses sys.weight attribute, once (B167)."""
         sys1 = SpinSystem(S=[0.5], g=[[2.00, 2.05, 2.10]], lw=[0.5])
         sys1.weight = 0.7
         sys2 = SpinSystem(S=[0.5], g=[[2.01, 2.06, 2.11]], lw=[0.5])
@@ -147,8 +147,19 @@ class TestBatchPepperWeightedSum:
 
         x, total = batch_pepper(systems, exp, opt, return_individual=False)
         _, spectra = batch_pepper(systems, exp, opt)
-        expected = 0.7*spectra[0] + 0.3*spectra[1]
-        assert torch.allclose(total, expected, atol=1e-12)
+        # the individual spectra already carry the weights
+        assert torch.allclose(total, spectra.sum(dim=0), rtol=0, atol=1e-12)
+        assert torch.allclose(total, pepper(systems, exp, opt)[1], rtol=0, atol=1e-12)
+
+    def test_weights_argument_replaces_sys_weight(self):
+        systems = [SpinSystem(S=0.5, g=2.0, lw=0.5, weight=3.0), SpinSystem(S=0.5, g=2.05, lw=0.5)]
+        exp = Experiment(mwFreq=9.5, Range=[320, 350], Harmonic=0)
+        total = batch_pepper(systems, exp, weights=[2.0, 5.0], return_individual=False)[1]
+        ones = [SpinSystem(S=0.5, g=g, lw=0.5) for g in (2.0, 2.05)]
+        expected = 2.0 * pepper(ones[0], exp)[1] + 5.0 * pepper(ones[1], exp)[1]
+        assert torch.allclose(total, expected, rtol=1e-12, atol=0)
+        with pytest.raises(ValueError, match='1 entries for 2 systems'):
+            batch_pepper(systems, exp, weights=[1.0], return_individual=False)
 
 
 class TestBatchPepperEdgeCases:

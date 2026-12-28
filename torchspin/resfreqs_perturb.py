@@ -129,8 +129,12 @@ def resfreqs_perturb(
     A_list = []
 
     if n_nuclei > 0:
-        I_list = [float(sys.I[n]) for n in range(n_nuclei)]
-        for iNuc in range(n_nuclei):
+        # sets of equivalent nuclei are written out (B161)
+        counts = [1] * n_nuclei if sys.n is None else [int(v) for v in sys.n]
+        nuclei = [i for i, c in enumerate(counts) for _ in range(c)]
+        n_nuclei = len(nuclei)
+        I_list = [float(sys.I[n]) for n in nuclei]
+        for iNuc in nuclei:
             if sys.fullA:
                 A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt)
             else:
