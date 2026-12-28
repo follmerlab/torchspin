@@ -1644,7 +1644,8 @@ in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
   A was used as its transpose. torchspin now transposes a full A on entry. 15N with
   A = 3·[6 3 −2; −1 12 5; 8 0.5 20] MHz, one orientation: line positions 0.105 mT off before,
   0.0001 mT now; ENDOR 6.5 MHz → 0.0001 MHz (exact
-  diagonalization). Symmetric A, and A given as principal values with `AFrame`, are unchanged.
+  diagonalization). The `pepper(Method='perturb')` powder spectrum of that system was 9.9 % of
+  its maximum away from `Method='matrix'`, now 0.06 %. Symmetric A, and A given as principal values with `AFrame`, are unchanged.
   `garlic` is not covered by this entry.
 - **Parallel mode raises.** With B1 along B0 the perturbation intensities are (1 − ξ1²) × … = 0
   for every line, while matrix diagonalization gives a weak spectrum (63Cu, g = [2.05 2.06 2.2]:
@@ -1659,8 +1660,8 @@ in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
 - **Two port errors, now as in EasySpin and exact diagonalization.** (1) `resfields_perturb`
   used tr(D²) − (uDu)² for D1² instead of |Du|² − (uDu)², so second order was less accurate than
   first order for every S > 1/2 with D: S = 5/2, D = [−30 −50 80] MHz at 9.5 GHz, 0.85 mT off
-  (first order 0.26 mT), now 0.006 mT. This changes `pepper(Method='perturb')` spectra of
-  high-spin systems. (2) `resfreqs_perturb` had the D–A cross term with the opposite sign
+  (first order 0.26 mT), now 0.006 mT. Only direct calls change: `pepper`, `pepper_autograd` and
+  `salt` send S > 1/2 with D to the matrix solver. (2) `resfreqs_perturb` had the D–A cross term with the opposite sign
   (S = 3/2 with 63Cu: 7.9 MHz off, now 0.06 MHz).
 
 ## Perturbation theory — zero hyperfine principal values: deliberate deviation from EasySpin (0.9.29)

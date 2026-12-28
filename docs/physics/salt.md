@@ -41,7 +41,10 @@ manifold come from `endorfrq`, optionally with hyperfine enhancement.
 - `test_salt_first_order_matlab_validation.py::test_first_order_path_matches_easyspin_perturb1`:
   cosine > 0.999999, sum ratio within 1e-6.
 - `test_salt_narrowlw_matlab_validation.py`: 1e-9 of the peak.
-- `test_endorfrq_perturb_matlab_validation.py::test_elementwise_vs_easyspin`: rtol 1e-12.
+- `test_endorfrq_perturb_matlab_validation.py::test_elementwise_vs_easyspin`: rtol 1e-12 for the
+  intensities and for systems without Q, D or a non-symmetric A; the others are compared with
+  exact diagonalization, where `endorfrq_perturb` is closer than EasySpin (KNOWN_LIMITATIONS.md,
+  § ENDOR — `endorfrq_perturb`).
 - `test_endor_enhancement.py::test_endorfrq_vs_easyspin`.
 - `test_endor_tps_selection.py`.
 - `test_range_padding_matlab_validation.py`.
