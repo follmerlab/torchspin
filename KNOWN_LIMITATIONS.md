@@ -2290,3 +2290,13 @@ EasySpin references in `tests/data/`.
 - D of a multireference run is made traceless (the trace shifts all levels together); `OrcaData.Draw` keeps it.
 - Q from an ORCA 5 `_property.txt` is converted to MHz; EasySpin returns the field gradient in atomic units.
 - The `.property.txt` of ORCA 6.0 (before 6.1) was not available for testing.
+- Isotopes: a nucleus carries the isotope the ORCA calculation used (`2H`, `15N`, ...), also from an ORCA 5
+  `_property.txt`; EasySpin returns the bare element there. Binary `.prop` files do not record the isotope, so the
+  most abundant magnetic one is assumed. A spin-1/2 isotope still gets a `Q` row, computed with the quadrupole
+  moment of the element's reference isotope (as in EasySpin); it has no effect on a spectrum.
+- Multiplicity: an ORCA 5 scan `_property.txt` has no `$ Calculation_Info`; torchspin takes the multiplicity from
+  the tensor sections (EasySpin raises). A text file that states it nowhere raises; pass `multiplicity=`. An old
+  `.prop` file without the record is read as S = 1/2 with a warning (EasySpin leaves `S` unset, silently).
+- Several jobs (`$new_job`) in one main output: one job is read, the last unless `job=` is given, with a warning;
+  the jobs are never mixed. Of several runs appended to one file, the last is read, with a warning. The job split
+  was checked against an ORCA 4.1.2 output only; `%compound` outputs were not available for testing.
