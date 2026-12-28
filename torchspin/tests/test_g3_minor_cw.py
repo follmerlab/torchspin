@@ -30,8 +30,8 @@ def _spin_ops(S):
     return [(Sp + Sp.T.conj()) / 2, (Sp - Sp.T.conj()) / 2j, np.diag(m).astype(complex)]
 
 
-def _hamiltonian(S, g, D=None, I=None, A=None, nuc=None):
-    """H(B vector in mT) in MHz: muB B.g.S + S.D.S + S.A.I - gn muN B.I (S first)."""
+def _hamiltonian(S, g, D=None, I=None, A=None, nuc=None, Q=None):
+    """H(B vector in mT) in MHz: muB B.g.S + S.D.S + S.A.I + I.Q.I - gn muN B.I (S first)."""
     nI = 1 if I is None else int(2 * I + 1)
     Sop = [np.kron(o, np.eye(nI)) for o in _spin_ops(S)]
     g = np.diag(g) if np.ndim(g) == 1 else np.asarray(g, float)
@@ -44,6 +44,8 @@ def _hamiltonian(S, g, D=None, I=None, A=None, nuc=None):
         A = np.diag(A) if np.ndim(A) == 1 else np.asarray(A, float)
         H0 = H0 + sum(A[i, j] * Sop[i] @ Iop[j] for i in range(3) for j in range(3))
         bn = NMAGN * 1e-3 / PLANCK / 1e6 * nucgval(nuc)
+        if Q is not None:
+            H0 = H0 + sum(Q[i] * Iop[i] @ Iop[i] for i in range(3))
 
     def H(Bv):
         out = H0 + _BE * sum(Bv[i] * g[i, j] * Sop[j] for i in range(3) for j in range(3))
@@ -179,3 +181,66 @@ def test_perturb_symmetric_A_unchanged_by_transpose():
     b = resfields_perturb_batch(SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='14N', A=[20.0, 40.0, 110.0],
                                            AFrame=ang), _t(0.7), _t(1.1), exp)[0][0]
     assert torch.allclose(a, b, atol=1e-9, rtol=0)
+
+
+# ── P15 and neighbors: endorfrq_perturb at second order ──
+
+def _exact_endor(S, g, I, A, nuc, B, phi, theta, D=None, Q=None):
+    """Nuclear transition frequencies within each mS manifold (Zeeman >> everything else)."""
+    H, _ = _hamiltonian(S, g, D=D, I=I, A=A, nuc=nuc, Q=Q)
+    w = np.linalg.eigvalsh(H(B * _unit(phi, theta)))
+    return np.sort(np.diff(w.reshape(int(2 * S + 1), int(2 * I + 1)), axis=1).ravel())
+
+
+def _endor_err(B, phi, theta, order=2, **kw):
+    from torchspin.endorfrq_perturb import endorfrq_perturb
+    A = kw['A']
+    sys_kw = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in kw.items()
+              if k not in ('I', 'nuc')}
+    sys = SpinSystem(Nucs=kw['nuc'], **sys_kw)
+    exact = _exact_endor(kw['S'], kw['g'], kw['I'], A, kw['nuc'], B, phi, theta,
+                         D=kw.get('D'), Q=kw.get('Q'))
+    f = np.sort(endorfrq_perturb(sys, B, phi, theta, order=order)[0].numpy())
+    assert f.shape == exact.shape
+    return np.abs(f - exact).max()
+
+
+@pytest.mark.parametrize('A', [[60.0, 70.0, 90.0], [-60.0, -70.0, -90.0]])
+@pytest.mark.parametrize('phi,theta', [(0.6, 0.8), (1.0, 1.2)])
+def test_endorfrq_perturb_strong_coupling_with_zfs(A, phi, theta):
+    """P15: S = 3/2 with D and a strongly coupled 1H; the D-A term had the wrong relative sign."""
+    kw = dict(S=1.5, g=[2.0, 2.0, 2.0], D=[-100.0, -200.0, 300.0], I=0.5, nuc='1H', A=A)
+    e1, e2 = (_endor_err(1200.0, phi, theta, order=o, **kw) for o in (1, 2))
+    # old code, second order: 0.84, 0.35, 1.34, 0.63 MHz (worse than first order); fixed: <= 0.06
+    assert e2 < 0.1, (e1, e2)
+    assert e2 < 0.2 * e1, (e1, e2)
+
+
+def test_endorfrq_perturb_zfs_term_is_second_order_accurate():
+    """Halving D and A must cut the error about eightfold (third-order remainder)."""
+    full = _endor_err(1200.0, 0.6, 0.8, S=1.5, g=[2.0, 2.05, 2.2], D=[-100.0, -200.0, 300.0],
+                      I=1.0, nuc='14N', A=[60.0, 70.0, 90.0])
+    half = _endor_err(1200.0, 0.6, 0.8, S=1.5, g=[2.0, 2.05, 2.2], D=[-50.0, -100.0, 150.0],
+                      I=1.0, nuc='14N', A=[30.0, 35.0, 45.0])
+    assert full < 0.05 and half < full / 5, (full, half)     # old code: 0.91 and 0.22 MHz
+
+
+@pytest.mark.parametrize('label,B,A', [('strong', 340.0, [20.0, 30.0, 40.0]),
+                                       ('strong, A < 0', 340.0, [-20.0, -30.0, -40.0]),
+                                       ('weak', 3400.0, [0.5, 0.7, 1.5])])
+@pytest.mark.parametrize('phi,theta', [(0.6, 0.8), (1.0, 1.2), (2.5, 2.0)])
+def test_endorfrq_perturb_second_order_quadrupole(label, B, A, phi, theta):
+    """14N with Q: tr(Q^2) in the second-order term, and its sign at strong coupling."""
+    kw = dict(S=0.5, g=[2.0, 2.05, 2.2], I=1.0, nuc='14N', A=A, Q=[-0.4, -0.6, 1.0])
+    e1, e2 = (_endor_err(B, phi, theta, order=o, **kw) for o in (1, 2))
+    # old code: 0.025 to 0.064 MHz at second order (no better than first order); fixed: <= 0.006
+    assert e2 < 0.01, (label, e1, e2)
+    assert e2 < 0.3 * e1, (label, e1, e2)
+
+
+@pytest.mark.parametrize('phi,theta', [(0.6, 0.8), (1.0, 1.2)])
+def test_endorfrq_perturb_nonsymmetric_A_matches_exact(phi, theta):
+    """A non-symmetric full A (S.A.I) was used as its transpose: 6.5 and 2.0 MHz off."""
+    err = _endor_err(340.0, phi, theta, S=0.5, g=[2.0, 2.05, 2.2], I=0.5, nuc='1H',
+                     A=4.0 / 3.0 * _A_NONSYM)
+    assert err < 0.01, err

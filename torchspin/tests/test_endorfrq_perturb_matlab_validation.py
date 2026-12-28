@@ -59,6 +59,40 @@ def _sys_from_mat(S):
     return SpinSystem(**kw)
 
 
+# B190 (2026-12-28): torchspin no longer reproduces three things in
+# endorfrq_perturb.m, each checked against exact diagonalization:
+#   * the strong-coupling sign flip of the hyperfine terms (.m:239, 265), which
+#     leaves the quadrupole and D-A terms with the wrong relative sign;
+#   * tr(P)^2 (= 0 for a traceless P) instead of tr(P^2) in the second-order
+#     quadrupole term (.m:280);
+#   * a non-symmetric full A used as its transpose (EasySpin's own
+#     Hamiltonian is S.A.I).
+# Systems without Q, D or a non-symmetric A are unaffected and stay element by
+# element at RTOL.  For the others, first order gives the same set of
+# frequencies in another element order (mI is now the projection on the nuclear
+# quantization axis of each mS manifold), and second order is compared with
+# exact diagonalization, where torchspin must beat the EasySpin reference
+# (measured: 0.004 vs 0.049-0.057 MHz for 14N with Q, 0.66 vs 15.7 MHz for
+# 55Mn with Q, 0.19 vs 0.80 MHz for S = 3/2 with D and 14N).
+_ELEMENTWISE = ('H1_AFrame', 'H1_strong')
+_NONSYMMETRIC_A = ('H1_N14_fullA_fullQ',)
+
+
+def _exact_endor(sys, B, phi, theta):
+    """Sorted nuclear transition frequencies from the matrix Hamiltonian, one nucleus
+    at a time (perturbation theory treats the nuclei independently)."""
+    from torchspin.ham import ham
+    from torchspin.spinsystem import nucspinrmv
+    Bv = [B * np.sin(theta) * np.cos(phi), B * np.sin(theta) * np.sin(phi), B * np.cos(theta)]
+    out = []
+    for k in range(sys.nNuclei):
+        others = [j for j in range(sys.nNuclei) if j != k]
+        s1 = nucspinrmv(sys, others) if others else sys
+        w = np.linalg.eigvalsh(np.asarray(ham(s1, Bv)))
+        out.append(np.diff(w.reshape(-1, int(round(2 * float(sys.I[k]) + 1))), axis=1).ravel())
+    return np.sort(np.concatenate(out))
+
+
 @pytest.mark.skipif(not REF.exists(), reason=f'reference file missing: {REF}')
 @pytest.mark.parametrize('order', [2, 1])
 @pytest.mark.parametrize('name', sorted(_CASES) or ['none'])
@@ -68,13 +102,27 @@ def test_elementwise_vs_easyspin(name, order):
     fref = np.atleast_2d(c.f if order == 2 else c.f1)
     iref = np.atleast_2d(c.i if order == 2 else c.i1)
     oris = np.atleast_2d(c.ori)
+    err_new = err_es = 0.0
     for j, (phi, theta) in enumerate(oris):
         f, i = endorfrq_perturb(sys, float(c.Field), phi=float(phi), theta=float(theta),
                                 order=order)
-        np.testing.assert_allclose(f.numpy(), fref[:, j], rtol=RTOL, atol=0,
-                                   err_msg=f'{name} ori {j} frequencies')
         np.testing.assert_allclose(i.numpy(), iref[:, j], rtol=RTOL, atol=0,
                                    err_msg=f'{name} ori {j} intensities')
+        if name in _ELEMENTWISE:
+            np.testing.assert_allclose(f.numpy(), fref[:, j], rtol=RTOL, atol=0,
+                                       err_msg=f'{name} ori {j} frequencies')
+        elif order == 1 and name not in _NONSYMMETRIC_A:
+            np.testing.assert_allclose(np.sort(f.numpy()), np.sort(fref[:, j]), rtol=RTOL, atol=0,
+                                       err_msg=f'{name} ori {j} frequencies (as a set)')
+        else:
+            exact = _exact_endor(sys, float(c.Field), float(phi), float(theta))
+            err_new = max(err_new, np.abs(np.sort(f.numpy()) - exact).max())
+            err_es = max(err_es, np.abs(np.sort(fref[:, j]) - exact).max())
+    if name not in _ELEMENTWISE and (order == 2 or name in _NONSYMMETRIC_A):
+        if order == 2:
+            assert err_new < 0.3 * err_es, (name, err_new, err_es)
+        else:
+            assert err_new <= err_es + 1e-9, (name, err_new, err_es)
 
 
 @pytest.mark.skipif(not REF.exists(), reason=f'reference file missing: {REF}')
