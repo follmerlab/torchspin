@@ -274,7 +274,7 @@ def resfreqs_perturb(
                     # ZFS-hyperfine cross-term (high-spin only)
                     if high_spin and Du is not None:
                         DA = float(Du @ Ak) - u_Du * k_Au
-                        dE2DA = dE2DA + DA * (3 - 6 * mS) * mI_vals / E0
+                        dE2DA = dE2DA - DA * (3 - 6 * mS) * mI_vals / E0
             else:
                 dE2A = torch.tensor([0.0], dtype=dt, device=device)
                 dE2DA = torch.tensor([0.0], dtype=dt, device=device)

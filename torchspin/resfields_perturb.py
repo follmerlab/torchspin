@@ -224,7 +224,7 @@ def resfields_perturb_batch(
         DDu_batch = Du_batch @ D                             # (M, 3)  D symmetric
         u_D_Du_batch = (u_batch * DDu_batch).sum(dim=1)     # (M,)
         tr_DD = (D @ D).trace()
-        D1_sq_batch = tr_DD - u_Du_batch ** 2               # (M,)
+        D1_sq_batch = u_D_Du_batch - u_Du_batch ** 2         # (M,)  |Du|^2 - (uDu)^2
         D2_sq_batch = 2 * tr_DD + u_Du_batch ** 2 - 4 * u_D_Du_batch  # (M,)
 
     # Hyperfine: precompute per-nucleus quantities, vectorized over orientations
