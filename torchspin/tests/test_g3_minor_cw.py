@@ -492,3 +492,79 @@ def test_resonator_is_time_shift_invariant(option):
     assert t_a.shape == t_b.shape
     assert np.allclose(t_b - 0.25, t_a, atol=1e-12)
     assert np.allclose(s_b, s_a, rtol=1e-6, atol=1e-9 * abs(s_a).max())
+
+
+# ── R1-8: phi-dependent Ordering callables at the phi = 2 pi -> 0 border and the pole ──
+
+def _p2(c):
+    return (3 * c * c - 1) / 2
+
+
+def _order_along_x(alpha, beta, gamma):
+    """exp(3 P2) about the molecular x axis: peaked on the phi border of the Ci grid.
+    (-sin b cos g, sin b sin g, cos b) is the sample z axis in the molecular frame."""
+    return np.exp(3 * _p2(-np.sin(beta) * np.cos(gamma)))
+
+
+def _sphere_quadrature(nt, nphi):
+    c, wc = np.polynomial.legendre.leggauss(nt)
+    phi = (np.arange(nphi) + 0.5) * 2 * math.pi / nphi
+    C, PH = np.meshgrid(c, phi, indexing='ij')
+    st = np.sqrt(1 - C.ravel() ** 2)
+    n = np.stack([st * np.cos(PH.ravel()), st * np.sin(PH.ravel()), C.ravel()], axis=1)
+    return n, np.repeat(wc[:, None], nphi, axis=1).ravel()
+
+
+@pytest.mark.parametrize('N', [10, 19])
+def test_ordering_facet_weights_have_the_moments_of_the_distribution(N):
+    """<x^2>, <y^2>, <z^2> of the facet weights vs a quadrature of the same function."""
+    from torchspin.pepper import _facets
+    from torchspin.sphgrid import sphgrid
+    tri, w = _facets('Ci', N, None, ordering=(_order_along_x, np.eye(3)))
+    phi, theta, _, _ = sphgrid('Ci', N)
+    phi, theta = phi.numpy(), theta.numpy()
+    v = np.stack([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)], 1)
+    c = v[tri].mean(axis=1)
+    c /= np.linalg.norm(c, axis=1, keepdims=True)
+    got = np.array([(w * c[:, i] ** 2).sum() / w.sum() for i in range(3)])
+    n, wq = _sphere_quadrature(200, 400)
+    f = np.exp(3 * _p2(n[:, 0])) * wq
+    ref = np.array([(f * n[:, i] ** 2).sum() / f.sum() for i in range(3)])     # 0.7367 0.1316 0.1316
+    assert np.abs(got - ref).max() < 3e-3, (got, ref)
+
+
+def test_ordering_callable_peaked_on_phi_border_matches_brute_force():
+    """S = 1/2 powder with rhombic g, weights exp(3 P2(n_x)); reference: analytic resonance
+    fields on a dense quadrature grid."""
+    from torchspin import pepper
+    g, lw = np.array([1.95, 2.08, 2.25]), 3.0
+    x = np.linspace(280, 360, 601)
+    n, wq = _sphere_quadrature(200, 400)
+    geff = np.linalg.norm(n * g, axis=1)
+    u = n * g / geff[:, None]
+    B = PLANCK * 9.5e9 / (BMAGN * geff) * 1e3
+    amp = ((g ** 2).sum() - ((u * g) ** 2).sum(axis=1)) / geff * wq * np.exp(3 * _p2(n[:, 0]))
+    sig = lw / math.sqrt(8 * math.log(2))
+    ref = np.zeros_like(x)
+    for k in range(0, len(n), 20000):
+        ref += (amp[k:k + 20000, None]
+                * np.exp(-(x[None, :] - B[k:k + 20000, None]) ** 2 / (2 * sig ** 2))).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        y = pepper(SpinSystem(S=0.5, g=g.tolist(), lw=lw),
+                   Experiment(mwFreq=9.5, Range=[280, 360], nPoints=601, Harmonic=0,
+                              Ordering=_order_along_x),
+                   Options(GridSize=[19, 4]))[1].numpy()
+    dev = np.abs(y / y.sum() - ref / ref.sum()).max() / (ref / ref.sum()).max()
+    assert dev < 5e-3, dev          # old code: 0.0118; fixed: 0.0024
+
+
+def test_ordering_of_beta_alone_does_not_depend_on_the_phi_repair():
+    """Scalar lambda and the same function as a callable of beta give identical facet weights."""
+    from torchspin.ordering import ordering_function
+    from torchspin.pepper import _facets
+    a = _facets('Ci', 19, None, ordering=(ordering_function(3.0), np.eye(3)))[1]
+    b = _facets('Ci', 19, None, ordering=(lambda al, be, ga: np.exp(3 * _p2(np.cos(be))),
+                                          np.eye(3)))[1]
+    assert np.allclose(a, b, rtol=1e-12)
+    assert a.sum() == pytest.approx(4 * math.pi, rel=1e-12)
