@@ -673,6 +673,8 @@ def saffron(
     appended to the indirect axes otherwise -- and requires ``Exp.mwFreq``.
     See its docstring.
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys, exp = inputs_to_cpu(sys), inputs_to_cpu(exp)
     if opt is None:
         opt = SaffronOptions()
 

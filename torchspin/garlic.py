@@ -222,6 +222,8 @@ def garlic(
     >>> round(float(nu[0]), 3), round(float(nu[-1]), 3)
     (9.4, 9.6)
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys_or_list, exp = inputs_to_cpu(sys_or_list), inputs_to_cpu(exp)
     opt_ = opt if opt is not None else Options()
     from torchspin.experiment import require_positive_field
     require_positive_field(exp)          # Field = 0 is a pepper/salt-only option

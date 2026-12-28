@@ -415,6 +415,8 @@ def salt(
     :func:`pepper` with the default ``Options.QuadraticZeeman=False``
     (``QuadraticZeeman=True`` raises).  See KNOWN_LIMITATIONS.md.
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys, exp = inputs_to_cpu(sys), inputs_to_cpu(exp)
     if sys.nNuclei == 0:
         raise ValueError("salt: spin system must contain at least one nucleus.")
     # EasySpin salt.m:135-136 rejects sets of equivalent nuclei; the ENDOR
