@@ -1396,7 +1396,7 @@ EasySpin, by design:
   which is what torchspin's default matches (MATLAB: highField fast vs general
   direct, ratio 1.00000; 0.9.32 returned 0.5× with `highField=True`, B114).
 
-Lanczos stopping rule (B116).  EasySpin stops at the first check step (every
+Lanczos evaluation and stopping rule (B116, B153).  EasySpin stops at the first check step (every
 min(10, ⌈N/20⌉) steps) whose Lentz change is below `Opt.Threshold`.  In the
 pseudo-norm (complex-symmetric) recursion a near-breakdown makes that one-step
 change small while the continued fraction is far from converged: for the ¹⁴N
@@ -1404,11 +1404,14 @@ nitroxide at τc = 100 ns (default LLMK, plain basis, 256 points) EasySpin's
 general Lanczos and torchspin 0.9.32 both stop at step 40 with cosine 0.9648
 against the direct solve, and EasySpin's default `fast` output stops early in
 the same way (cosine 0.9647 against general-direct; with `Opt.Threshold=1e-10`
-it converges to cosine 0.999998).  torchspin accepts a Lentz-converged spectrum
-only if it then moves by less than 100 × `Threshold` (relative to its maximum)
-over the next interval, and returns that spectrum, so converged results are
-unchanged.  A full-length tridiagonalization (the Krylov space is the whole
-basis) or an exact breakdown counts as converged.  If the Lanczos does not
+it converges to cosine 0.999998).  With an orienting potential the continued
+fraction can also settle on a wrong value for some orientations at any
+`Threshold` (up to 1 % of the maximum for a ¹⁴N nitroxide at W band, B153): it
+assumes that the Lanczos vectors stay orthogonal, which roundoff destroys.
+torchspin computes the spectrum from the solution of the linear system, which
+does not need orthogonality, and stops when its residual is below
+10 × `Threshold` at every field point; the error was then below 1e-6 of the
+maximum in our tests.  If the Lanczos does not
 converge, EasySpin returns `ones(nPoints)` with a message; torchspin warns once
 (`RuntimeWarning`) and uses the direct solver.  On the stored EasySpin cases
 that use the plain basis on a powder grid (`simplepotential_grid19`,

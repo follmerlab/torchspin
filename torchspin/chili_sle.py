@@ -957,12 +957,13 @@ def pqorder(spins):
 
 
 # =============================================================================
-# Lanczos tridiagonalisation with Lentz continued fraction (chili_lanczos.m)
+# Pseudo-norm Lanczos recursion (chili_lanczos.m), spectrum from the solution vector
 # =============================================================================
 
-# A Lentz-converged candidate is accepted when the spectrum then moves by less than
-# LANCZOS_VERIFY_FACTOR * Threshold (relative to its maximum) over the next interval.
-LANCZOS_VERIFY_FACTOR = 100.0
+# The recursion stops when |b - (A + z) x| / |b| is below LANCZOS_RESIDUAL_FACTOR * Threshold for
+# every z.  The spectrum's error relative to its maximum was then below Threshold in all test cases.
+LANCZOS_RESIDUAL_FACTOR = 10.0
+_LANCZOS_RESIDUAL_FLOOR = 1e-12
 
 # Nonzeros from which the Lanczos mat-vec is split over row blocks in a thread pool
 # (scipy's CSR mat-vec releases the GIL; below this the pool overhead wins).
@@ -996,71 +997,65 @@ def _row_block_matvec(A):
     return matvec
 
 
-def chili_lanczos(A, b, z, threshold: float, max_steps: Optional[int] = None,
-                  verify_factor: float = LANCZOS_VERIFY_FACTOR):
-    """Spectrum s(z) = <b|(A + z)^-1|b> for a complex-symmetric A (pseudo-norm Lanczos).
+def chili_lanczos(A, b, z, threshold: float, max_steps: Optional[int] = None):
+    """Spectrum s(z) = b'(A + z)^-1 b / b'b for a complex-symmetric A (pseudo-norm Lanczos).
 
-    Lanczos tridiagonalization with the modified Lentz evaluation of the continued fraction
-    (EasySpin chili_lanczos.m).  Returns ``(spec, converged, steps)``.
+    Returns ``(spec, converged, steps)``.  The three-term recursion is EasySpin's
+    (chili_lanczos.m); the evaluation and the stopping rule are not (B153).
 
-    Stopping rule.  EasySpin stops at the first check step (every ``interval`` steps) whose
-    Lentz change max|Delta - 1| is below ``threshold``.  In the pseudo-norm recursion a
-    near-breakdown (|beta_k| much smaller than the Euclidean norm of the residual) makes
-    that one-step change small while the continued fraction is still far from converged:
-    for the 14N nitroxide at tcorr = 100 ns, default LLMK, plain basis, it stopped at step
-    40 with cosine 0.965 against the direct solve (B116).  Here a passing check only makes
-    the spectrum a candidate; the candidate is accepted when, one interval later, the
-    spectrum has moved by less than ``verify_factor * threshold`` (relative to its
-    maximum), and it is the candidate that is returned, so a converged result is the same
-    as with EasySpin's rule.  Otherwise iteration continues.
+    Evaluation.  EasySpin's continued fraction is the first component of ``y`` in
+    ``(T + z) y = |b| e1`` and equals ``b'x`` only while the Lanczos vectors stay
+    (pseudo-)orthogonal, which roundoff destroys: with an orienting potential it could
+    settle on a value 2 % off, at any threshold.  The solution ``x = Q y`` itself needs only
+    the recursion, which holds to roundoff, so ``b'x`` is accumulated from the actual
+    products ``b'q_k``.  With ``x_k = x_(k-1) + zeta_k p_k`` and
+    ``p_k = (q_k - beta_(k-1) p_(k-1)) / D_k`` only the numbers ``b'p_k`` are needed, no
+    stored vectors.
 
-    A full-length tridiagonalization (N steps: the Krylov space is the whole space) or an
-    exact breakdown (beta = 0) terminates the continued fraction, which is then exact in
-    exact arithmetic; both count as converged (EasySpin reports them as not converged and
-    returns ones).  ``converged`` is False only if ``max_steps < N`` stops the iteration.
+    Stopping rule.  The residual ``b - (A + z) x_k = -zeta_k beta_k q_(k+1)`` is known at every
+    step; iteration ends when it is below ``LANCZOS_RESIDUAL_FACTOR * threshold`` relative
+    to ``|b|`` for all ``z``.  EasySpin stops when one step changes the continued fraction by
+    less than ``threshold``, which can be far from convergence (B116, B153).
+
+    Without orthogonality the recursion may need more steps than A has rows, so ``max_steps``
+    defaults to ``3 N``.  ``converged`` is False when it runs out, or on a breakdown (a
+    residual vector with zero pseudo-norm).
     """
     N = b.size
     if max_steps is None:
-        max_steps = N
-    max_steps = min(int(max_steps), N)
-    interval = min(10, int(math.ceil(N / 20)))
-    verify_tol = verify_factor * threshold
-    tiny = 1e-30
-    spec = np.full(z.shape, tiny, dtype=complex)
-    C = spec.copy(); D = np.zeros_like(spec)
-    q = b / np.sqrt(b @ b)
+        max_steps = 3 * N
+    tol = max(LANCZOS_RESIDUAL_FACTOR * threshold, _LANCZOS_RESIDUAL_FLOOR)
+    tiny = 1e-300
+    norm_b = np.sqrt(b @ b)
+    q = (b / norm_b).astype(complex)
     bq = 0.0
-    alpha = np.zeros(max_steps, dtype=complex); beta = np.zeros(max_steps, dtype=complex)
-    candidate = None                      # (spectrum, step) that passed the Lentz test
-    k_done = 0
+    beta = 0.0
+    spec = np.zeros(z.shape, dtype=complex)
+    D = np.ones_like(spec); bp = np.zeros_like(spec)       # pivots of T + z; b'p_k
+    zeta = np.full(z.shape, -norm_b, dtype=complex)
     matvec = _row_block_matvec(A)
-    for k in range(max_steps):
+    k_done = 0
+    for k in range(int(max_steps)):
         y = matvec(q)
-        alpha[k] = q @ y
-        y = y - alpha[k] * q - bq
-        beta[k] = np.sqrt(y @ y)
+        alpha = q @ y
+        y = y - alpha * q - bq
+        m = beta / D
+        D = alpha + z - beta * m
+        D[D == 0] = tiny
+        zeta = -zeta / D if k == 0 else -beta * zeta / D
+        bp = (b @ q) - m * bp
+        spec = spec + zeta * bp
+        beta = np.sqrt(y @ y)
         k_done = k + 1
-        bb = alpha[k] + z
-        a = 1.0 if k == 0 else -beta[k - 1] ** 2
-        D = 1.0 / (bb + a * D)
-        C = bb + a / C
-        Delta = C * D
-        spec = spec * Delta
-        if (k + 1) % interval == 0:
-            if candidate is not None:
-                moved = np.max(np.abs(spec - candidate[0])) / np.max(np.abs(candidate[0]))
-                if moved < verify_tol:
-                    return candidate[0], True, candidate[1]
-                candidate = None
-            if np.max(np.abs(Delta - 1)) < threshold:
-                candidate = (spec.copy(), k_done)
-        if beta[k] == 0:
-            return spec, True, k_done
-        bq = beta[k] * q
-        q = y / beta[k]
-    if k_done == N:
-        return spec, True, k_done
-    return spec, False, k_done
+        if beta == 0 or k % 5 == 4 or k_done in (N, max_steps):
+            res = np.max(np.abs(zeta)) * np.linalg.norm(y) / abs(norm_b)
+            if res < tol:
+                return spec / (b @ b), True, k_done
+            if beta == 0 or not np.isfinite(res):
+                break
+        bq = beta * q
+        q = y / beta
+    return spec / (b @ b), False, k_done
 
 
 # Largest |residual| / |b| of (A + z) x = b at which the Krylov solutions x(z) are accurate enough
@@ -1129,7 +1124,7 @@ def krylov_derivatives(A, b, z, dA, dz, db, residual: float = KRYLOV_RESIDUAL):
     Y[n - 1] /= piv[n - 1]
     for k in range(n - 2, -1, -1):
         Y[k] = (Y[k] - beta[k] * Y[k + 1]) / piv[k]
-    s = norm_b * Y[0]
+    s = (b @ Q) @ Y                    # not |b| Y[0], which needs orthogonal vectors (B153)
     ds = np.zeros((z.size, len(dA)), dtype=complex)
     xx = None
     for i in range(len(dA)):
