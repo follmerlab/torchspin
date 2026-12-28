@@ -2243,8 +2243,10 @@ The documented xfails are:
    than the test budget". That reason was wrong: the test failed because the
    potential torque was wrong (B171). Fixed in 1.1.1; the test now runs without
    xfail and compares with the Boltzmann average.
-3. `test_cardamom.py::test_fast_motion` — stochastic fast-motion narrowing
-   needs more trajectories than the test budget
+3. `test_cardamom.py::test_fast_motion` — was marked "needs more trajectories than
+   the test budget". The cause was the test: its fast-motion FID was 20 ns long,
+   which cannot resolve a narrow line. Repaired in 1.1.1 (300 ns FID, compared with
+   chili and garlic); it runs without xfail.
 
 The 4 skips are environment-dependent, not unimplemented behavior:
 
@@ -2338,6 +2340,37 @@ The post-convolution uses the isotropic values of g and of the post-convolved A:
 value, or trace/3 of a full matrix. EasySpin's chili.m takes `mean(g(:))` and `mean(A(k,:),2)`, which for
 full matrices are a third of the isotropic g and the mean of one matrix row of the stacked A; torchspin
 did the same until 1.1.0 (and passed the wrong rows of a full A to the SLE for the remaining nuclei).
+
+### Position of the post-convolution kernel (1.1.1)
+
+The kernel (the isotropic multiplet of the post-convolved nuclei) is centered on a point of the output
+axis. EasySpin's chili.m centers it on the middle of the axis, which lies between two points when
+`nPoints` is even (the default 1024), so the post-convolved spectrum is shifted by half a point; in a
+frequency sweep it centers the kernel on the resonance at `Exp.Field`, so the spectrum is shifted by the
+distance of that resonance from the middle of `Exp.mwRange` (45 MHz in a test with the range 50 MHz
+off center). torchspin did the same until 1.1.0. Field sweeps with an odd `nPoints` are unchanged.
+What remains: each kernel line is put on its nearest axis point (as in EasySpin), an error of at most
+half a point per line.
+
+## chili: `Sys.Q` raises (1.1.1)
+
+The SLE Hamiltonian of chili has no nuclear quadrupole term. EasySpin's chili drops `Sys.Q` without a
+message (`includeNQI = false`), and so did torchspin until 1.1.0. From 1.1.1 a nonzero `Sys.Q` raises;
+zero or absent `Q` is unchanged.
+
+## cardamom: `MDInput` fields that are not used (1.1.1)
+
+`Model='MD-direct'` propagates along `MDInput.FrameTraj` exactly as given, for every value of
+`removeGlobal`. EasySpin's cardamom simulates `MD.FrameTrajwrtProt` instead when `MD.removeGlobal` is true
+(its default) and adds global diffusion from `MD.DiffGlobal`. torchspin does neither, and until 1.1.0
+ignored these fields without a message. From 1.1.1:
+
+- `FrameTrajwrtProt` given with `removeGlobal=True` (the default) raises: pass the protein-frame trajectory
+  as `FrameTraj` to leave out the global motion, or set `removeGlobal=False` to simulate `FrameTraj`;
+- `MDInput.DiffGlobal` raises: global diffusion on top of an MD trajectory is set with `Sys.DiffGlobal`;
+- `MDInput.tauR` (an output in EasySpin) warns that it is not used.
+
+A plain `MDInput(FrameTraj=..., dt=...)` runs as before.
 
 ## orca2torchspin: differences from EasySpin
 

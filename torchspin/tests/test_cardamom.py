@@ -9,6 +9,8 @@ Verifies:
 6. ISTOs propagation method (Oganesyan 2011)
 """
 import os
+import warnings
+
 import numpy as np
 import pytest
 
@@ -148,33 +150,54 @@ class TestCardamomDiffusion:
         assert np.max(np.abs(spc)) > 0
 
     @pytest.mark.slow
-    @pytest.mark.xfail(reason="Stochastic: fast-motion narrowing requires many more trajectories/longer propagation to converge reliably")
     def test_fast_motion(self):
-        """Very fast motion (small tcorr) → narrow spectrum.
-        Marked slow because reliable width comparison needs many trajectories.
+        """Fast motion narrows the spectrum to the line that chili (and Kivelson
+        theory, garlic) give.
+
+        g anisotropy at Q band with tcorr = 1 ns: one line, peak-to-peak 0.255 mT in
+        chili and 0.26 mT in garlic, where the slow-motion spectrum spans over 5 mT.
+
+        Until 1.1.1 this test was xfail ("needs many more trajectories").  The cause
+        was the test, not the physics: its fast-motion FID was 20 ns long, which
+        limits the resolution to about 1 mT, so the "fast" spectrum (5.4 mT at the
+        5 % level) looked wider than the slow one (1.5 mT).  The FID must cover
+        several T2 (here 300 ns for T2 = 26 ns).
         """
-        np.random.seed(42)
-        sys = SpinSystem(S=[0.5], g=[[2.009, 2.006, 2.002]],
-                         tcorr=1e-11, lw=[0.1])
-        exp = Experiment(mwFreq=9.5, Range=[330, 350], Harmonic=1)
-        par = CardamomPar(Model='diffusion', dtSpin=1e-11, nSteps=2000,
-                          dtSpatial=1e-12, nTraj=200, nOrients=50)
-        B, spc_fast, _, _ = cardamom(sys, exp, par)
+        from torchspin import chili, garlic, ChiliOptions
+        g = [2.009, 2.006, 2.002]
+        exp = Experiment(mwFreq=34.0, Range=[1208, 1215], Harmonic=1, nPoints=1401)
+        fast = SpinSystem(S=0.5, g=g, tcorr=1e-9, lw=[0, 0.02])
+        slow = SpinSystem(S=0.5, g=g, tcorr=1e-7, lw=[0, 0.02])
+        par = dict(Model='diffusion', dtSpin=2.5e-10, nSteps=1200, nTraj=80, nOrients=80, seed=2)
+        B, y_fast, _, _ = cardamom(fast, exp, CardamomPar(dtSpatial=1.25e-10, **par))
+        _, y_slow, _, _ = cardamom(slow, exp, CardamomPar(**par))
 
-        np.random.seed(99)
-        sys_slow = SpinSystem(S=[0.5], g=[[2.009, 2.006, 2.002]],
-                              tcorr=1e-7, lw=[0.1])
-        par_slow = CardamomPar(Model='diffusion', dtSpin=1e-9, nSteps=2000,
-                               dtSpatial=1e-10, nTraj=200, nOrients=50)
-        _, spc_slow, _, _ = cardamom(sys_slow, exp, par_slow)
+        def pp_width(y):
+            y = np.asarray(y)
+            return abs(B[np.argmax(y)] - B[np.argmin(y)])
 
-        # Fast-motion spectrum should be narrower
-        nz_fast = np.where(np.abs(spc_fast) > np.max(np.abs(spc_fast)) * 0.05)[0]
-        nz_slow = np.where(np.abs(spc_slow) > np.max(np.abs(spc_slow)) * 0.05)[0]
-        if len(nz_fast) > 0 and len(nz_slow) > 0:
-            width_fast = B[nz_fast[-1]] - B[nz_fast[0]]
-            width_slow = B[nz_slow[-1]] - B[nz_slow[0]]
-            assert width_fast < width_slow
+        def extent(y):
+            nz = np.where(np.abs(y) > 0.05 * np.max(np.abs(y)))[0]
+            return B[nz[-1]] - B[nz[0]]
+
+        def cosine(a, b):
+            a, b = np.asarray(a), np.asarray(b)
+            return float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            y_chili = chili(fast, exp, ChiliOptions(LLMK=[12, 0, 4, 4]))[1].numpy()
+            y_garlic = garlic(fast, exp)[1].numpy()
+        # the two references agree with each other
+        assert abs(pp_width(y_chili) - 0.255) < 0.011
+        assert abs(pp_width(y_garlic) - pp_width(y_chili)) < 0.02
+        # cardamom gives the same line (measured: cosine 0.991, peak-to-peak 0.28 mT;
+        # the Hann window on the 300 ns FID and the ensemble noise add a little width)
+        assert cosine(y_fast, y_chili) > 0.97, cosine(y_fast, y_chili)
+        assert 0.75 * pp_width(y_chili) < pp_width(y_fast) < 1.35 * pp_width(y_chili), pp_width(y_fast)
+        # ... which is far narrower than the slow-motion spectrum
+        assert extent(y_slow) > 4.0
+        assert extent(y_fast) < 0.4 * extent(y_slow), (extent(y_fast), extent(y_slow))
 
 
 # ---------------------------------------------------------------------------

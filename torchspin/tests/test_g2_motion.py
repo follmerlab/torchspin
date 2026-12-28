@@ -548,3 +548,98 @@ class TestB185GarlicNarrowLines:
         fd = (float((f(torch.tensor(-9.7 + h, dtype=torch.float64)) ** 2).sum())
               - float((f(torch.tensor(-9.7 - h, dtype=torch.float64)) ** 2).sum())) / (2 * h)
         np.testing.assert_allclose(float(lt.grad), fd, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up (reviewer 2, R2-9 and R2-10): post-convolution kernel position,
+# inputs that were dropped without a message
+# ---------------------------------------------------------------------------
+
+def _first_moment(x, y):
+    return float((x * y).sum() / y.sum())
+
+
+class TestPostConvolutionKernelPosition:
+    """chili PostConvNucs against the same system with both nuclei in the SLE
+    (isotropic 1H coupling, where post-convolution is accurate)."""
+    KW = dict(S=0.5, g=[2.0088, 2.0061, 2.0027], Nucs='14N,1H', A=[[16.0, 16.0, 95.0], [10.0, 10.0, 10.0]], tcorr=1e-9)
+
+    def _pair(self, exp, lw):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            sys = SpinSystem(lw=lw, **self.KW)
+            x, a = chili(sys, exp, ChiliOptions(LLMK=[6, 3, 2, 2], PostConvNucs=[2]))
+            _, b = chili(sys, exp, ChiliOptions(LLMK=[6, 3, 2, 2]))
+        return x.numpy(), a.numpy(), b.numpy()
+
+    @pytest.mark.parametrize("n", [400, 401, 1024])
+    def test_field_sweep_is_not_shifted(self, n):
+        """Old code: +0.50 points for an even number of points (the default 1024)."""
+        x, a, b = self._pair(Experiment(mwFreq=9.5, Range=[331, 346], nPoints=n, Harmonic=0), [0, 0.1])
+        shift = (_first_moment(x, a) - _first_moment(x, b)) / (x[1] - x[0])
+        assert abs(shift) < 0.05, shift
+
+    @pytest.mark.parametrize("n, rng", [(1000, [9.3, 9.7]), (1000, [9.35, 9.75]), (1001, [9.35, 9.75])])
+    def test_frequency_sweep_is_not_shifted(self, n, rng):
+        """Old code: shifted by the distance of the resonance from the middle of
+        mwRange (3.4 MHz for [9.3, 9.7], -45.5 MHz for [9.35, 9.75]).  What remains
+        is the nearest-point binning of the kernel lines, at most half a point
+        (0.2 MHz) each."""
+        x, a, b = self._pair(Experiment(Field=338.5, mwRange=rng, nPoints=n, Harmonic=0), [0, 3.0])
+        shift_MHz = (_first_moment(x, a) - _first_moment(x, b)) * 1e3
+        assert abs(shift_MHz) < 0.3, shift_MHz
+        assert np.abs(a - b).max() < 0.05 * b.max()
+
+
+class TestDroppedInputsRaise:
+
+    def test_chili_rejects_quadrupole_coupling(self):
+        """chili has no quadrupole term; nonzero Sys.Q used to be ignored silently."""
+        exp = Experiment(mwFreq=9.5, Range=[331, 346], nPoints=200, Harmonic=1)
+        kw = dict(S=0.5, g=[2.0088, 2.0061, 2.0027], Nucs='14N', A=[16.0, 16.0, 95.0], lw=[0, 0.1], tcorr=1e-9)
+        with pytest.raises(ValueError, match="quadrupole"):
+            chili(SpinSystem(Q=[-1.0, -1.0, 2.0], **kw), exp, ChiliOptions(LLMK=[4, 0, 2, 2]))
+        with pytest.raises(ValueError, match="quadrupole"):
+            chili([SpinSystem(**kw), SpinSystem(Q=[-1.0, -1.0, 2.0], **kw)], exp, ChiliOptions(LLMK=[4, 0, 2, 2]))
+        # zero or absent Q still runs, with the same result
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            y0 = chili(SpinSystem(**kw), exp, ChiliOptions(LLMK=[4, 0, 2, 2]))[1]
+            y1 = chili(SpinSystem(Q=[0.0, 0.0, 0.0], **kw), exp, ChiliOptions(LLMK=[4, 0, 2, 2]))[1]
+        assert torch.equal(y0, y1)
+
+    def _md_case(self):
+        from torchspin.cardamom import MDInput
+        _, R, _ = stochtraj_diffusion(1 / (6 * 3e-9), DiffusionPar(dt=1e-9, nSteps=60, nTraj=6, seed=1))
+        sys = SpinSystem(S=0.5, g=[2.009, 2.006, 2.002], lw=[0, 0.1])
+        exp = Experiment(mwFreq=9.5, Range=[332, 345], nPoints=200, Harmonic=1)
+        par = CardamomPar(Model='MD-direct', dtSpin=1e-9, nSteps=60, nTraj=6, nOrients=4)
+        return MDInput, R, sys, exp, par
+
+    def test_cardamom_md_default_and_remove_global_false_run_unchanged(self):
+        MDInput, R, sys, exp, par = self._md_case()
+        y0 = cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9))[1]
+        y1 = cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9, removeGlobal=False))[1]
+        y2 = cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9, removeGlobal=False, FrameTrajwrtProt=R))[1]
+        np.testing.assert_array_equal(y0, y1)
+        np.testing.assert_array_equal(y0, y2)
+        assert np.abs(y0).max() > 0
+
+    def test_cardamom_md_frametrajwrtprot_is_not_silently_dropped(self):
+        """EasySpin would simulate FrameTrajwrtProt (removeGlobal defaults to true);
+        torchspin simulated FrameTraj without a message."""
+        MDInput, R, sys, exp, par = self._md_case()
+        with pytest.raises(ValueError, match="FrameTrajwrtProt"):
+            cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9, FrameTrajwrtProt=R))
+
+    def test_cardamom_md_diffglobal_is_not_silently_dropped(self):
+        MDInput, R, sys, exp, par = self._md_case()
+        with pytest.raises(ValueError, match="Sys.DiffGlobal"):
+            cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9, DiffGlobal=1e8))
+
+    def test_cardamom_md_taur_warns(self):
+        MDInput, R, sys, exp, par = self._md_case()
+        y0 = cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9))[1]
+        with pytest.warns(UserWarning, match="tauR is not used"):
+            y1 = cardamom(sys, exp, par, None, MDInput(FrameTraj=R, dt=1e-9, tauR=1e-9))[1]
+        np.testing.assert_array_equal(y0, y1)

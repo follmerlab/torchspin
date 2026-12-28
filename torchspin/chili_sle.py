@@ -1577,15 +1577,25 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None, variations=None):
                 pc_kw['n'] = [int(full_sys.n[i]) for i in idx]
             dx = (x_axis[-1] - x_axis[0]) / (nPoints - 1) * (1.0 if field_sweep else 1e3)
             pc_kw['lw'] = [dx / 12, 0.0]
+            # The kernel is the isotropic multiplet of the post-convolved nuclei, simulated on
+            # the output axis with its center on the grid point i_c.  With an even number of
+            # points the middle of the axis lies between two points, and a kernel centered
+            # there (as in EasySpin's chili.m) shifts the spectrum by half a point; in a
+            # frequency sweep EasySpin centers the kernel on the resonance at Exp.Field, which
+            # shifts the spectrum by the distance of that resonance from the middle of
+            # Exp.mwRange.
+            i_c = nPoints // 2
+            x_c = float(np.mean(x_axis)) if nPoints % 2 else float(x_axis[i_c])
             if field_sweep:
-                pc_exp = Experiment(mwFreq=float(np.mean(x_axis)) * pc_kw['g'] * BMAGN / PLANCK * 1e-3 / 1e9,
+                pc_exp = Experiment(mwFreq=x_c * pc_kw['g'] * BMAGN / PLANCK * 1e-3 / 1e9,
                                     Range=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
             else:
-                pc_exp = Experiment(Field=float(exp.Field), mwRange=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
+                pc_exp = Experiment(Field=x_c * 1e9 * PLANCK / (pc_kw['g'] * BMAGN) * 1e3,
+                                    mwRange=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
             _, spc_pc = garlic(SpinSystem(**pc_kw), pc_exp)
             spc_pc = spc_pc.numpy()
             spc_pc = spc_pc / spc_pc.sum()
-            spec = np.convolve(spec, spc_pc, mode='same')
+            spec = np.convolve(spec, spc_pc, mode='full')[i_c:i_c + nPoints]
 
         # ---- temperature ------------------------------------------------------------
         if exp.Temperature is not None and np.isfinite(exp.Temperature):

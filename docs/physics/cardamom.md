@@ -32,6 +32,9 @@ of this test is unseeded, so each run is a new realization.
 **Consistency:** `test_cardamom_seeding.py::test_seeded_spectrum_independent_of_thread_count` and
 `test_cardamom_seed.py`.
 
+**Motional narrowing:** `test_cardamom.py::test_fast_motion` compares the fast-motion line with `chili`
+and `garlic` (peak-to-peak 0.255 mT at Q band, tcorr 1 ns). The FID must cover several T2 for this.
+
 **Against independent results** (`test_g2_motion.py`): Boltzmann averages for orienting potentials,
 `chili` for a potential and for a tilted g frame, two-site exchange theory for the jump model.
 
@@ -58,6 +61,6 @@ raises for them.
 **Weak or missing checks:**
 
 - `TestCardamomMATLABRef` in `test_cardamom.py` only loads Python-generated files.
-- `test_cardamom.py::test_fast_motion` (motional narrowing) is xfail.
 - `test_tier3e.py::test_istos_vs_fast_qualitative` compares nothing.
-- The MD-driven modes have smoke tests only.
+- The MD-driven modes have smoke tests only. `MDInput.FrameTraj` is used as given: `FrameTrajwrtProt`
+  (with `removeGlobal=True`) and `MDInput.DiffGlobal` raise instead of being ignored.

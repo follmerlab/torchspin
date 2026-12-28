@@ -78,12 +78,12 @@ class CardamomOptions:
 @dataclass
 class MDInput:
     """Molecular dynamics trajectory input."""
-    FrameTraj: np.ndarray = None         # (3, 3, nSteps, nTraj) rotation matrices
-    FrameTrajwrtProt: np.ndarray = None  # protein-frame rotations
+    FrameTraj: np.ndarray = None         # (3, 3, nSteps, nTraj) rotation matrices; used as given
+    FrameTrajwrtProt: np.ndarray = None  # protein-frame rotations; not used (raises unless removeGlobal=False)
     dt: float = None                     # MD time step (s), required
-    removeGlobal: bool = True
-    DiffGlobal: float | None = None
-    tauR: float | None = None            # rotational correlation time (s)
+    removeGlobal: bool = True            # cardamom never removes global motion itself: see FrameTrajwrtProt
+    DiffGlobal: float | None = None      # not used (raises if set); use Sys.DiffGlobal
+    tauR: float | None = None            # rotational correlation time (s); not used (warns if set)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +206,7 @@ def cardamom(
             raise ValueError("The MD trajectory time step MDInput.dt must be given.")
         if par.dtSpatial is not None:
             raise ValueError("CardamomPar.dtSpatial is not allowed for Model='MD-direct'; the time step is MDInput.dt.")
+        _check_md_input(md)
         dtSpatial = md.dt
     else:
         dtSpatial = par.dtSpatial if par.dtSpatial is not None else dtSpin
@@ -436,6 +437,27 @@ def _tensor_in_molframe(principal: np.ndarray, frame) -> np.ndarray:
     from torchspin.rotations import erot
     R = np.asarray(erot(ang.tolist()), dtype=np.float64)
     return R.T @ np.diag(principal) @ R
+
+
+def _check_md_input(md) -> None:
+    """Reject MD inputs that cardamom would silently not use.
+
+    cardamom propagates along ``FrameTraj`` exactly as given. EasySpin's cardamom
+    replaces it by ``FrameTrajwrtProt`` when ``removeGlobal`` is true (its default)
+    and adds global diffusion from ``MD.DiffGlobal``; torchspin does neither.
+    """
+    if getattr(md, 'DiffGlobal', None) is not None:
+        raise ValueError("MDInput.DiffGlobal is not used by cardamom. For global rotational diffusion on top of "
+                         "the MD trajectory set Sys.DiffGlobal.")
+    if getattr(md, 'FrameTrajwrtProt', None) is not None and getattr(md, 'removeGlobal', True):
+        raise ValueError(
+            "cardamom uses MDInput.FrameTraj as given and does not switch to MDInput.FrameTrajwrtProt. To leave "
+            "out the global motion of the protein, pass the protein-frame trajectory as FrameTraj (shape "
+            "(3, 3, nSteps, nTraj)); to use FrameTraj with the global motion, set removeGlobal=False.")
+    if getattr(md, 'tauR', None) is not None:
+        import warnings
+        warnings.warn("cardamom: MDInput.tauR is not used (Model='MD-direct' takes the motion from FrameTraj).",
+                      UserWarning, stacklevel=3)
 
 
 def _spiral_start(n_traj: int) -> np.ndarray:
