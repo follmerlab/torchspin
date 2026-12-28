@@ -136,7 +136,9 @@ def resfreqs_perturb(
         I_list = [float(sys.I[n]) for n in nuclei]
         for iNuc in nuclei:
             if sys.fullA:
-                A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt)
+                # The formulas below are written for I·A·S (K = A u); the package's full A
+                # is S·A·I (ham.py), so a non-symmetric A enters transposed (B190).
+                A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt).T
             else:
                 A_diag = torch.diag(sys.A[iNuc, :].to(dt))
                 R_A2M = erot(sys.AFrame[iNuc, :]).T

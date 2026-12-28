@@ -112,3 +112,70 @@ def test_resfreqs_perturb_zfs_hyperfine_cross_term_sign():
     assert nu.shape == exact.shape
     # old code: 7.86 MHz; fixed: 0.06 MHz (the nuclear Zeeman term, which the solver omits)
     assert np.abs(nu - exact).max() < 0.3
+
+
+# ── R1-6: a non-symmetric full hyperfine matrix in the perturbation solvers ──
+
+_A_NONSYM = 3.0 * np.array([[6.0, 3.0, -2.0], [-1.0, 12.0, 5.0], [8.0, 0.5, 20.0]])
+_G_RHOMBIC = [2.0, 2.05, 2.1]
+
+
+def test_full_A_convention_is_S_A_I():
+    """The reference of the tests below: ham() builds S.A.I from a full A matrix."""
+    from torchspin.ham import ham
+    sys = SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='15N', A=_A_NONSYM.tolist())
+    Bv = np.array([30.0, -50.0, 320.0])
+    H, _ = _hamiltonian(0.5, _G_RHOMBIC, I=0.5, A=_A_NONSYM, nuc='15N')
+    assert np.abs(np.asarray(ham(sys, Bv.tolist())) - H(Bv)).max() < 1e-9
+
+
+@pytest.mark.parametrize('phi,theta', [(0.7, 1.1), (2.0, 0.4), (4.0, 2.2)])
+def test_resfields_perturb_nonsymmetric_A_matches_exact(phi, theta):
+    from torchspin.resfields_perturb import resfields_perturb_batch
+    H, Sop = _hamiltonian(0.5, _G_RHOMBIC, I=0.5, A=_A_NONSYM, nuc='15N')
+    exact = _exact_fields(H, Sop, _unit(phi, theta), 9500.0, 2, 330.0, 250.0, 450.0)
+    sys = SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='15N', A=_A_NONSYM.tolist())
+    B = np.sort(resfields_perturb_batch(sys, _t(phi), _t(theta),
+                                        Experiment(mwFreq=9.5, Range=[200, 500]))[0][0].numpy())
+    # old code (A used as its transpose): 0.105, 0.111, 0.064 mT; fixed: at most 0.0002 mT
+    assert np.abs(B - exact).max() < 2e-3
+
+
+@pytest.mark.parametrize('phi,theta', [(0.7, 1.1), (2.0, 0.4), (4.0, 2.2)])
+def test_resfreqs_perturb_nonsymmetric_A_matches_exact(phi, theta):
+    from torchspin.resfreqs_perturb import resfreqs_perturb
+    H, Sop = _hamiltonian(0.5, _G_RHOMBIC, I=0.5, A=_A_NONSYM, nuc='15N')
+    _, exact = _allowed(H, Sop, 340.0 * _unit(phi, theta), 2)
+    sys = SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='15N', A=_A_NONSYM.tolist())
+    nu = np.sort(resfreqs_perturb(sys, phi, theta, Experiment(Field=340.0))[0].numpy()) * 1e3
+    err = np.abs(nu - exact).max()
+    assert err < 0.1, err
+
+
+def test_perturb_nonsymmetric_A_second_order_with_zfs():
+    """Second order (tr(A'A), adj(A), the D-A term) with a large non-symmetric A and D."""
+    from torchspin.resfields_perturb import resfields_perturb_batch
+    D, (phi, theta) = [-30.0, -50.0, 80.0], (0.7, 1.1)
+    A = 8.0 / 3.0 * _A_NONSYM
+    H, Sop = _hamiltonian(1.5, _G_RHOMBIC, D=D, I=1.5, A=A, nuc='63Cu')
+    exact = _exact_fields(H, Sop, _unit(phi, theta), 9500.0, 12, 340.0, 280.0, 400.0)
+    sys = SpinSystem(S=1.5, g=_G_RHOMBIC, D=D, Nucs='63Cu', A=A.tolist())
+    B = np.sort(resfields_perturb_batch(sys, _t(phi), _t(theta),
+                                        Experiment(mwFreq=9.5, Range=[100, 600]))[0][0].numpy())
+    err = np.abs(B - exact).max()
+    assert err < 0.02, err      # A used as its transpose: 0.87 mT; fixed: 0.005 mT
+
+
+def test_perturb_symmetric_A_unchanged_by_transpose():
+    """A symmetric full A and the same tensor as principal values + AFrame agree."""
+    from torchspin.resfields_perturb import resfields_perturb_batch
+    from torchspin.rotations import erot
+    ang = [0.3, 0.8, -0.5]
+    R = np.asarray(erot(ang)).T
+    Afull = R @ np.diag([20.0, 40.0, 110.0]) @ R.T
+    exp = Experiment(mwFreq=9.5, Range=[200, 500])
+    a = resfields_perturb_batch(SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='14N', A=Afull.tolist()),
+                                _t(0.7), _t(1.1), exp)[0][0]
+    b = resfields_perturb_batch(SpinSystem(S=0.5, g=_G_RHOMBIC, Nucs='14N', A=[20.0, 40.0, 110.0],
+                                           AFrame=ang), _t(0.7), _t(1.1), exp)[0][0]
+    assert torch.allclose(a, b, atol=1e-9, rtol=0)

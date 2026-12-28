@@ -146,7 +146,9 @@ def resfields_perturb_batch(
         n_nuclei = len(nuc_sets)
         for iNuc, _ in nuc_sets:
             if sys.fullA:
-                A_mat = sys.A[3 * iNuc: 3 * iNuc + 3, :].to(dtype=dtype, device=device)
+                # The formulas below are written for I·A·S (K = A u); the package's full A
+                # is S·A·I (ham.py), so a non-symmetric A enters transposed (B190).
+                A_mat = sys.A[3 * iNuc: 3 * iNuc + 3, :].to(dtype=dtype, device=device).T
             else:
                 A_diag = torch.diag(sys.A[iNuc, :].to(dtype=dtype, device=device))
                 R_A2M = erot(sys.AFrame[iNuc, :], device=device).T
@@ -243,7 +245,7 @@ def resfields_perturb_batch(
             k_batch_list.append(k_b)
             if order >= 2:
                 adjA_list_prep.append(_adjugate3(A_mat))         # once (tensor: on the graph)
-                tr_AA_list_prep.append((A_mat @ A_mat).trace())  # once (tensor: on the graph)
+                tr_AA_list_prep.append((A_mat.T @ A_mat).trace())  # once (tensor: on the graph)
 
         # nK_all: (M, n_nuclei)
         nK_all_batch = torch.stack(nK_batch_list, dim=1)
