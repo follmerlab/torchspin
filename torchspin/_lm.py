@@ -29,6 +29,26 @@ def _damped_step(x, g, H, damping, free, lb, ub):
     return np.clip(x + s, lb, ub) - x
 
 
+def scaled_inverse(J: np.ndarray, rtol: float = 1e-10) -> np.ndarray:
+    """``(J' J)^-1`` with the columns of ``J`` scaled to unit length for the inversion.
+
+    Without the scaling, parameters of very different size (a rate of 1e8 next to a g value)
+    make ``J' J`` numerically singular and a pseudo-inverse drops the variance of one of them.
+    A parameter that takes part in a direction the data do not determine (singular value
+    below ``rtol`` times the largest) gets NaN in its row and column."""
+    n = J.shape[1]
+    norms = np.linalg.norm(J, axis=0)
+    norms = np.where(norms > 0, norms, 1.0)
+    _, s, vt = np.linalg.svd(J / norms, full_matrices=True)
+    s = np.concatenate([s, np.zeros(n - len(s))])
+    ok = s > rtol * max(s.max(initial=0.0), 1e-300)
+    inv = (vt[ok].T / s[ok] ** 2) @ vt[ok]
+    lost = np.any(np.abs(vt[~ok]) > 1e-3, axis=0)
+    inv[lost, :] = np.nan
+    inv[:, lost] = np.nan
+    return inv / np.outer(norms, norms)
+
+
 def bounded_lm(fun, x0, jac, bounds, max_nfev: int = 100, ftol: float = 1e-8, xtol: float = 1e-8,
                gtol: float = 1e-8) -> OptimizeResult:
     """Minimize ``0.5 * sum(fun(x)**2)`` within ``bounds``.

@@ -120,7 +120,8 @@ class FitOptions:
         Function tolerance. SciPy's ``fatol`` (``'simplex'``) or ``ftol``
         (``'lbfgsb'``, ``'powell'``, ``'trf'``). For ``'swarm'`` and
         ``'genetic'`` the run stops once the best RMSD (in data units) falls
-        below ``tol_fun``.
+        below ``tol_fun``. For data whose largest value is below 1, absolute
+        tolerances are multiplied by that value.
     tol_x : float, default 1e-6
         Parameter-step tolerance: SciPy's ``xtol`` for ``'powell'`` and
         ``'trf'``, and the relative step threshold of ``'levmar'`` (in the
@@ -442,6 +443,9 @@ class FitOptions:
     # across runs — recommended for tutorials, regression tests, and
     # manuscript figures where the numbers must be citable.
     seed: Optional[int] = None
+    # Set by esfit: min(1, largest data value). Absolute tolerances are multiplied by it, so
+    # that data in small units (a susceptibility of 1e-6) are fitted as well as data near 1 (B159).
+    _tol_unit: float = field(default=1.0, repr=False)
     # Real-time progress and early stop (all methods).
     #   progress: None (silent) | 'text' (one flushed line per interval/every N
     #     evaluations: iteration, evaluations, current and best RMSD, elapsed,
@@ -1741,7 +1745,8 @@ def _fit_scale_baseline_lsq(
     n = len(sim)
 
     if baseline_order < 0:
-        scale = float((sim @ data) / (sim @ sim + 1e-12))
+        norm2 = float(sim @ sim)
+        scale = float(sim @ data) / norm2 if norm2 > 0 else 0.0
         baseline = np.zeros(n)
         negative = scale < 0
         if negative:
@@ -1826,7 +1831,8 @@ def _autoscale(sim: np.ndarray, data: np.ndarray, options: FitOptions):
             negative_scale=options.lsq_negative_scale, return_negative=True)
         fit = scale * sim + baseline
     elif options.autoscale == 'maxabs':
-        scale = np.max(np.abs(data)) / (np.max(np.abs(sim)) + 1e-12)
+        peak = np.max(np.abs(sim))
+        scale = np.max(np.abs(data)) / peak if peak > 0 else 0.0
         # polynomial baseline fitted to what the scaled model leaves over
         baseline = _fit_polynomial_baseline(data - scale * sim, options.baseline)
         fit = scale * sim + baseline
@@ -2114,7 +2120,7 @@ def _optimize_simplex(
     n_params = len(p0)
 
     def transform(x):
-        return 2 * (x - lb) / (ub - lb + 1e-12) - 1
+        return 2 * (x - lb) / np.where(ub > lb, ub - lb, 1.0) - 1
 
     def untransform(x_scaled):
         return lb + (ub - lb) * (x_scaled + 1) / 2
@@ -2151,7 +2157,7 @@ def _optimize_simplex(
         options={
             'maxiter': options.max_iter,
             'xatol': 1e-4,
-            'fatol': options.tol_fun,
+            'fatol': options.tol_fun * options._tol_unit,
             'disp': options.verbosity > 0,
             'adaptive': True,
             'initial_simplex': initial_simplex,
@@ -2178,8 +2184,8 @@ def _optimize_lbfgsb(
     fun = objective_fn
     opts = {
         'maxiter': options.max_iter,
-        'ftol': options.tol_fun,
-        'gtol': 1e-5,
+        'ftol': options.tol_fun * options._tol_unit,
+        'gtol': 1e-5 * options._tol_unit,
         'disp': options.verbosity > 0
     }
     # the n forward-difference probes of each gradient are independent
@@ -2586,6 +2592,32 @@ class _TrackedObjective:
         raise TypeError('_TrackedObjective is not picklable; pass .raw to worker processes')
 
 
+class _ScaledObjective:
+    """``fn(u * size)``: an objective in rescaled parameters (picklable for worker pools)."""
+
+    def __init__(self, fn: Callable, size: np.ndarray):
+        self.fn, self.size = fn, size
+
+    def __call__(self, u):
+        return self.fn(np.asarray(u) * self.size)
+
+
+class _ScaledTracker:
+    """Passes rescaled parameters on to a :class:`_FitProgress` in their own units."""
+
+    def __init__(self, tracker, size: np.ndarray):
+        self._tracker, self._size = tracker, size
+
+    def record(self, u, f, *args, **kw):
+        return self._tracker.record(np.asarray(u) * self._size, f, *args, **kw)
+
+    def record_batch(self, U, F, *args, **kw):
+        return self._tracker.record_batch([np.asarray(u) * self._size for u in U], F, *args, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._tracker, name)
+
+
 def _tracker_of(fn) -> _FitProgress:
     """The tracker behind an objective, or a disabled one for bare callables."""
     t = getattr(fn, 'tracker', None)
@@ -2965,8 +2997,8 @@ def _optimize_montecarlo(
 
     # Phase 2: simulated annealing refinement around best point
     n_sa = max(1, options.max_iter - n_random)
-    T_start = options.mc_temp_start
-    T_end = options.mc_temp_end
+    T_start = options.mc_temp_start * options._tol_unit
+    T_end = options.mc_temp_end * options._tol_unit
     T_ratio = (T_end / T_start) ** (1.0 / n_sa) if n_sa > 1 else 1.0
 
     current_x = best_x.copy()
@@ -3059,7 +3091,7 @@ def _optimize_genetic(
                        best_f, best_x, _tracker_of(objective_fn))
         _tracker_of(objective_fn).iteration(gen, options.max_iter)
 
-        if best_f < options.tol_fun:
+        if best_f < options.tol_fun * options._tol_unit:
             break
 
         # Build next generation
@@ -3180,7 +3212,7 @@ def _optimize_swarm(
                        gbest_fit, gbest_pos, _tracker_of(objective_fn))
         _tracker_of(objective_fn).iteration(it, options.max_iter)
 
-        if gbest_fit < options.tol_fun:
+        if gbest_fit < options.tol_fun * options._tol_unit:
             break
 
     return OptimizeResult(
@@ -3275,7 +3307,7 @@ def _optimize_levmar(
     xlb, xub = transform(lb), transform(ub)
     delta = float(options.lm_delta)
     tol_step = float(options.tol_x)
-    tol_grad = float(options.lm_gradient_tol)
+    tol_grad = float(options.lm_gradient_tol) * options._tol_unit ** 2
 
     n_eval = [0]
     tracker = _tracker_of(objective_fn)
@@ -3472,15 +3504,25 @@ def _optimize_trf(
         else:
             warnings.warn("esfit: parallel trf Jacobians need SciPy >= 1.16; evaluating them sequentially")
     x0 = np.clip(np.asarray(p0, dtype=float), lb, ub)
+    diff_step = options.trf_diff_step
+    if diff_step is None and np.any(_parameter_sizes(x0, lb, ub) < _SMALL_PARAMETER):
+        # SciPy's default step is at least 1.5e-8, more than a correlation time in s: use
+        # steps relative to every parameter instead (B158)
+        diff_step = 1e-7
+    # gtol is absolute; the other two criteria are relative and remain when it is off
+    gtol = options.trf_gradient_tol
+    if gtol is not None:
+        gtol = gtol * options._tol_unit ** 2
+        gtol = gtol if gtol > np.finfo(float).eps else None
     fit = least_squares(residual, x0, bounds=(lb, ub), method='trf',
-                        x_scale=options.trf_x_scale, diff_step=options.trf_diff_step,
+                        x_scale=options.trf_x_scale, diff_step=diff_step,
                         max_nfev=int(options.max_iter), ftol=options.tol_fun, xtol=options.tol_x,
-                        gtol=options.trf_gradient_tol, **kw)
+                        gtol=gtol, **kw)
     # SciPy reports no iteration count for 'trf'; each trust-region iteration
     # evaluates the Jacobian once, so njev is the closest measure.
     n_iter = fit.njev if getattr(fit, 'njev', None) is not None else fit.nfev
     if getattr(fit, 'jac', None) is not None:
-        _warn_dead_jacobian_columns(fit.jac, 'trf')
+        _warn_dead_jacobian_columns(fit.jac, 'trf', size=_parameter_sizes(fit.x, lb, ub))
     return OptimizeResult(x=fit.x, fun=float(np.sqrt(np.mean(fit.fun ** 2))), success=bool(fit.success),
                           message=str(fit.message), nfev=int(fit.nfev), nit=int(n_iter))
 
@@ -3499,10 +3541,11 @@ _FLAT_MODEL_HINT = (
     "A model that returns a constant, or garlic's AccumMethod='binning', does the same.")
 
 
-def _dead_jacobian_columns(J: np.ndarray, rel_tol: float = 1e-12) -> np.ndarray:
+def _dead_jacobian_columns(J: np.ndarray, rel_tol: float = 1e-12, size=1.0) -> np.ndarray:
     """Boolean mask of Jacobian columns that are zero, or negligible relative to
-    the largest column (the parameter has no effect at the finite-difference step)."""
-    J = np.asarray(J, dtype=float)
+    the largest column (the parameter has no effect at the finite-difference step).
+    ``size``: parameter magnitudes, so that the comparison does not depend on their units."""
+    J = np.asarray(J, dtype=float) * size
     if J.ndim != 2 or J.shape[1] == 0:
         return np.zeros(0, dtype=bool)
     norms = np.linalg.norm(J, axis=0)
@@ -3510,9 +3553,9 @@ def _dead_jacobian_columns(J: np.ndarray, rel_tol: float = 1e-12) -> np.ndarray:
     return ~(norms > rel_tol * ref) if ref > 0 else np.ones(J.shape[1], dtype=bool)
 
 
-def _warn_dead_jacobian_columns(J: np.ndarray, where: str, names=None) -> np.ndarray:
+def _warn_dead_jacobian_columns(J: np.ndarray, where: str, names=None, size=1.0) -> np.ndarray:
     """Warn if any Jacobian column is dead (see _dead_jacobian_columns); return the mask."""
-    dead = _dead_jacobian_columns(J)
+    dead = _dead_jacobian_columns(J, size=size)
     if dead.any():
         idx = np.flatnonzero(dead)
         label = ', '.join(str(names[i]) if names is not None else f'#{i}' for i in idx)
@@ -3562,7 +3605,7 @@ def _estimate_uncertainties(
     # which reads as perfectly determined. Report it as undetermined (nan)
     # instead and leave it out of the covariance of the others.
     names = param_handler.get_names()
-    dead = _warn_dead_jacobian_columns(J_all, 'uncertainties', names)
+    dead = _warn_dead_jacobian_columns(J_all, 'uncertainties', names, _parameter_sizes(pfit, lb, ub))
     # A parameter that ended on a bound is not at a minimum of the objective in
     # that direction, so the curvature-based error bar does not apply to it: report
     # nan and treat it as fixed for the covariance of the others.
@@ -3598,7 +3641,11 @@ def _estimate_uncertainties(
 
     # Compute covariance matrix (HC1 estimator)
     try:
-        JtJ_inv = np.linalg.pinv(J.T @ J)
+        # Work with unit-length columns: parameters may differ by many orders of magnitude (B157)
+        from torchspin._lm import scaled_inverse
+        col = np.linalg.norm(J, axis=0)
+        J = J / col
+        JtJ_inv = scaled_inverse(J)
         # HC1 sandwich estimator: avoid building O(n²) diagonal matrix
         # (M.T @ diag(r²) @ M) == (M.T * r²) @ M, M = T' J
         W   = residuals ** 2                          # (n_data,)
@@ -3632,15 +3679,23 @@ def _estimate_uncertainties(
                 n_eff += n_b
         JtWJ = (M.T * W) @ M                          # (n_params, n_params)
         cov  = JtJ_inv @ JtWJ @ JtJ_inv
+        lost = np.isnan(np.diag(JtJ_inv))
+        if lost.any():       # undetermined combinations: NaN for their parameters only
+            A = np.where(np.isnan(JtJ_inv), 0.0, JtJ_inv)
+            cov = A @ JtWJ @ A
+            cov[lost, :] = np.nan
+            cov[:, lost] = np.nan
         cov *= n_data / max(n_data - n_params, 1)     # degrees-of-freedom correction
 
         # Standard deviations — clamp to avoid sqrt(negative) from float noise
         diag_cov = np.maximum(np.diag(cov), 0.0)
 
-        # Correlation matrix — use same clamped diagonal to avoid NaN
-        D_inv = np.diag(1.0 / (np.sqrt(diag_cov) + 1e-12))
-        corr = _embed(D_inv @ cov @ D_inv)
-        cov = _embed(cov)
+        # Correlation matrix (0 where the residuals and with them the variance vanish)
+        sd = np.sqrt(diag_cov)
+        d_inv = np.where(sd > 0, 1.0 / np.where(sd > 0, sd, 1.0), np.where(np.isnan(sd), np.nan, 0.0))
+        corr = _embed(cov * np.outer(d_inv, d_inv))
+        cov = _embed(cov / np.outer(col, col))
+        diag_cov = diag_cov / col ** 2
         pstd = np.full(n_params, np.nan)
         pstd[live] = np.sqrt(diag_cov)
 
@@ -3692,9 +3747,10 @@ def _jacobian_finite_diff(
     n_params = len(x)
     lb = np.full(n_params, -np.inf) if lb is None else np.asarray(lb, dtype=float)
     ub = np.full(n_params, np.inf) if ub is None else np.asarray(ub, dtype=float)
+    sizes = _parameter_sizes(x, lb, ub)
     steps, sides, probes_a, probes_b = [], [], [], []
     for i in range(n_params):
-        step = eps * max(abs(x[i]), 1.0)
+        step = eps * sizes[i]
         up_ok = x[i] + step <= ub[i]
         down_ok = x[i] - step >= lb[i]
         if up_ok and down_ok:
@@ -3731,10 +3787,25 @@ def _jacobian_finite_diff(
     return J
 
 
+_SMALL_PARAMETER = 1e-3
+
+
+def _parameter_sizes(x: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Magnitude that finite-difference steps and the bound tolerance are relative to.
+
+    ``max(abs(x), 1)``, except for parameters that are small by their value and their bounds
+    (a correlation time in s): there the larger of ``abs(x)`` and the bound range (B158)."""
+    x = np.abs(np.asarray(x, dtype=float))
+    width = np.asarray(ub, dtype=float) - np.asarray(lb, dtype=float)
+    size = np.where(np.isfinite(width) & (width > 0), np.maximum(x, width), x)
+    size = np.where(size < 1e-13, 1.0, size)
+    return np.where(size < _SMALL_PARAMETER, size, np.maximum(x, 1.0))
+
+
 def _at_bounds(x: np.ndarray, lb: np.ndarray, ub: np.ndarray, eps: float = 1e-7) -> np.ndarray:
     """Boolean mask of parameters within one finite-difference step of a bound."""
     x = np.asarray(x, dtype=float)
-    step = eps * np.maximum(np.abs(x), 1.0)
+    step = eps * _parameter_sizes(x, lb, ub)
     return (x - np.asarray(lb, dtype=float) <= step) | (np.asarray(ub, dtype=float) - x <= step)
 
 
@@ -4009,6 +4080,18 @@ def _run_method(method: str, objective_fn: Callable, p0: np.ndarray, bounds, opt
                             model_wrapper=model_wrapper, param_handler=param_handler)
     if method == 'simplex':
         return _optimize_simplex(objective_fn, p0, bounds, options)
+    if method in ('lbfgsb', 'powell'):
+        # both use absolute steps and tolerances in the parameters (B158)
+        size = _parameter_sizes(p0, *bounds)
+        size = np.where((size < _SMALL_PARAMETER) | (size > 1e4), size, 1.0)
+        if np.any(size != 1.0):
+            tracker = _tracker_of(objective_fn)
+            scaled = _TrackedObjective(_ScaledObjective(getattr(objective_fn, 'raw', objective_fn), size),
+                                       _ScaledTracker(tracker, size))
+            run = _optimize_lbfgsb if method == 'lbfgsb' else _optimize_powell
+            result = run(scaled, np.asarray(p0) / size, tuple(np.asarray(b) / size for b in bounds), options)
+            result.x = np.clip(result.x * size, *bounds)
+            return result
     if method == 'lbfgsb':
         return _optimize_lbfgsb(objective_fn, p0, bounds, options)
     if method == 'powell':
@@ -4408,6 +4491,12 @@ def esfit(
         if options.verbosity > 0:
             print(f"  Target (auto-detected): {options.target} "
                   f"(|mean|/std = {data_mean / max(data_std, 1e-30):.3g})")
+
+    peak = float(np.max(np.abs(data))) if blocks is None else \
+        max(w * float(np.max(np.abs(b))) for b, w in zip(blocks.split(data), blocks.norm_weights))
+    if 0 < peak < 1:
+        from dataclasses import replace
+        options = replace(options, _tol_unit=peak)
 
     if options.verbosity > 0:
         print("Starting esfit...")

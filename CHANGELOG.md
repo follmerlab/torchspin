@@ -18,6 +18,21 @@ potential (B153). `chili` field sweeps with a Lorentzian width (B166) and
 - **`chili`: a Lorentzian width in mT is the width of the line at every g** (B166). Field sweeps converted it at 28 MHz/mT
   (g = 2.0006), as EasySpin does: 1.0 mT gave 0.87 mT at g = 2.3 and 0.47 mT at g = 4.3. The mean g of the system
   is used now. For nitroxides the width changes by 0.3 %.
+potential (B153). `esfit` error bars of parameters of very
+different size, which were far too small (B157).
+
+### Fixed
+
+- **`esfit` and `lft` error bars do not depend on the units of the parameters** (B157). With parameters of very different
+  size (a rate of 1e8 next to a g value) the covariance was computed from a numerically singular matrix, and an error bar could come
+  out near zero (3e-22 where 2e4 is right). Parameters that the data do not determine are now reported as NaN. Error bars of fits with
+  parameters of similar size do not change.
+- **`esfit` fits parameters of the size of a correlation time in seconds** (B158). Finite-difference steps were at least 1e-7, larger
+  than the parameter itself, so such parameters did not move, or their fits failed and had no error bar. Steps, bounds and
+  stopping criteria are now relative for parameters below 1e-3.
+- **`esfit` fits data in small units** (B159). For data with values well below 1 (a susceptibility of 1e-6), `levmar`, `trf`, `lbfgsb`
+  and `swarm` stopped at the start values and reported success, and automatic scaling was wrong for models with small amplitudes.
+  Absolute tolerances are now multiplied by the largest data value when it is below 1.
 
 - **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
   (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`
