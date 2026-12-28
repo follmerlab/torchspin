@@ -2132,13 +2132,14 @@ differentiable through the same approach (`test_salt_autograd.py`,
 `test_garlic_autograd.py`); `garlic` switches its nearest-bin stick spectrum to
 the two-bin linear split for grad tensors (sub-bin quantisation difference).
 `saffron` is differentiable for ESEEM/HYSCORE with grad tensors (returns tensors
-and uses `TimeDomain=True` accumulation; Mims-ENDOR raises). `chili` has no
-differentiable path yet (needs a torch SLE solve); `curry` is pure torch and
-differentiable.
+and uses `TimeDomain=True` accumulation; Mims-ENDOR raises). `chili` has
+first derivatives with respect to the spin system since 1.1.0 (`chili_grad.py`), not for
+`Potential` coefficients, with `PostConvNucs` or with a solver other than the default;
+`curry` is pure torch and differentiable.
 
 ## Platform and dependency support
 
-`pyproject.toml` declares Python >= 3.10, `torch>=2.0,<3`, `numpy>=1.23,<3`,
+`pyproject.toml` declares Python >= 3.10, `torch>=2.3,<3`, `numpy>=1.23,<3`,
 `scipy>=1.10`.  Two combinations are exercised directly:
 
 | | development host | clean-room host |

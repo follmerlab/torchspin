@@ -2,7 +2,8 @@
 
 `esfit` fits any torchspin simulator, or any user model, to data. It offers these optimizers:
 
-- local: `levmar` (a port of EasySpin's `esfit_levmar.m`), `simplex`, `lbfgsb`, `powell` and `trf`;
+- local: `lm` (Levenberg–Marquardt with exact derivatives where the model has them; the default `'auto'` selects
+  it for pepper and chili fits, and `simplex` otherwise), `levmar` (a port of EasySpin's `esfit_levmar.m`), `simplex`, `lbfgsb`, `powell` and `trf`;
 - global: `global` (swarm plus simplex polish), `swarm`, `genetic`, `montecarlo` and `grid`.
 
 It has residual targets (`'fcn'`, the default as in EasySpin 6, `'int'`, `'diff'` and an automatic

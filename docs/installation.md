@@ -1,6 +1,6 @@
 # Installing torchspin
 
-torchspin is a pure-Python package on PyPI. Its dependencies are PyTorch, NumPy and SciPy, and the only
+torchspin is on PyPI. Its dependencies are PyTorch, NumPy and SciPy, and the only
 real decision during installation is **which PyTorch build you get**: CPU-only, or CUDA for an NVIDIA
 GPU. torchspin cannot make that choice for you (see
 [What the package metadata can and cannot enforce](#what-the-package-metadata-can-and-cannot-enforce)),
@@ -36,12 +36,37 @@ one created with `uv venv`. See [Environments: who creates them](#environments-w
   matters only if you keep an existing one.
 - NumPy 1.23 or newer, SciPy 1.10 or newer (installed automatically).
 
+- No C compiler is needed for the PyPI wheels. See [Compiled kernels](#compiled-kernels).
+
 The version on PyPI can lag the repository. Check `pip index versions torchspin` or
 <https://pypi.org/project/torchspin/>. To install the current `main` branch instead:
 
 ```bash
 pip install "torchspin @ git+https://github.com/follmerlab/torchspin"
 ```
+
+## Compiled kernels
+
+From 1.1.0 torchspin contains a small C extension that speeds up `pepper` and its gradients, typically by a factor of 2 to 3.
+It is optional:
+
+- **Wheels from PyPI** already contain it. There is one wheel per platform.
+- **Installing from source** (a clone, GitHub, or the sdist) builds it if a C compiler is present: Xcode
+  command line tools on macOS, gcc or clang on Linux, Microsoft C++ Build Tools on Windows.
+- **Without a compiler** the installation still succeeds, and torchspin runs the same calculations in PyTorch.
+  Spectra and gradients agree to about 1e-10 of the maximum; only the speed differs.
+
+To see which one you have:
+
+```bash
+python -c "from torchspin import _native; print(_native.available())"
+```
+
+`False` after installing from source means that the extension was not built. Install a compiler and run
+`pip install --force-reinstall --no-deps .` in the clone (add `-e` for an editable install). Do the same after
+updating an editable install from a version before 1.1.0: pulling the new source does not build the extension.
+
+Set the environment variable `TORCHSPIN_NATIVE=0` before starting Python to use the PyTorch code, for example to compare the two.
 
 ## Environments: who creates them
 
