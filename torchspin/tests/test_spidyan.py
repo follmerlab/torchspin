@@ -274,19 +274,32 @@ class TestDensityMatrixProperties:
 class TestSpidyanRelaxation:
 
     def test_T2_decay(self):
-        """Signal with T1/T2 relaxation should run successfully."""
-        sys = simple_sys(T1=10.0, T2=2.0)
-        exp = {
-            'Field': 340.0,
-            'Sequence': [
-                {'tp': 0.016, 'Flip': np.pi / 2},
-                2.0,  # 2 µs delay
-            ],
-        }
-        opt = SpidyanOptions(Relaxation=True)
-        t, signal, info = spidyan(sys, exp, opt)
-        assert len(signal) > 0
-        assert info.FinalState is not None
+        """After a resonant pi/2 pulse the transverse magnetization decays as
+        exp(-t/T2); without relaxation it stays at 1/2."""
+        f0 = 2.0 * BMAGN * 0.340 / PLANCK / 1e9            # GHz: the pulse is on resonance
+        tp, delay = 0.016, 2.0
+        for T2 in (2.0, 1.0, None):
+            sys = simple_sys(T1=10.0, T2=T2) if T2 else simple_sys()
+            exp = {
+                'Field': 340.0,
+                'mwFreq': f0,
+                'Sequence': [
+                    {'tp': tp, 'Flip': np.pi / 2},
+                    delay,  # 2 µs delay
+                ],
+            }
+            opt = SpidyanOptions(Relaxation=bool(T2))
+            t, signal, info = spidyan(sys, exp, opt)
+            t = np.asarray(t)
+            amp = np.abs(np.asarray(signal)).ravel()
+            assert amp.size == t.size
+            i0 = int(np.searchsorted(t, tp))                # end of the pulse
+            assert t[-1] - t[i0] == pytest.approx(delay, abs=2e-3)
+            assert amp[i0] == pytest.approx(0.5, abs=0.01)  # 0.498 (T2 = 2), 0.496 (T2 = 1)
+            decay = np.exp(-(t[i0:] - t[i0]) / T2) if T2 else np.ones(t.size - i0)
+            np.testing.assert_allclose(amp[i0:], amp[i0] * decay, rtol=2e-3)
+            # the coherence left in the final state: 1/2 * exp(-delay/T2) = 0.184, 0.068, 0.5
+            assert abs(info.FinalState[0, 1]) == pytest.approx(amp[i0] * decay[-1], rel=2e-3)
 
     def test_T1_relaxation_runs(self):
         """T1 relaxation should run without error."""

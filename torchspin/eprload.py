@@ -109,6 +109,19 @@ def eprload(
         return _load_bruker_esp(filepath, scaling)
     elif ext == '.D01':
         return _load_specman(filepath)
+    elif ext == '.EXP':
+        # Parameter file of a SpecMan (.d01) or ESE Weizmann/ETH (.d00) data set:
+        # load the data file that sits next to it.
+        for data_ext, loader in (('.d01', _load_specman), ('.D01', _load_specman),
+                                 ('.d00', _load_d00_wis_eth), ('.D00', _load_d00_wis_eth)):
+            data_file = filepath.with_suffix(data_ext)
+            if data_file.exists():
+                return loader(data_file)
+        raise FileNotFoundError(
+            f"'{filepath}' is a parameter file; no data file "
+            f"'{filepath.with_suffix('.d01').name}' (SpecMan) or "
+            f"'{filepath.with_suffix('.d00').name}' (ESE Weizmann/ETH) was found next to it."
+        )
     elif ext == '.SPE':
         return _load_magnettech_binary(filepath)
     elif ext == '.XML':
@@ -151,7 +164,7 @@ def eprload(
                 ) from e
         raise ValueError(
             f"Unsupported file extension '{filepath.suffix}' (normalized to '{ext}').\n"
-            f"Supported: .DTA/.DSC, .SPC/.PAR, .D01, .SPE, .XML, .ESR, "
+            f"Supported: .DTA/.DSC, .SPC/.PAR, .D01/.EXP, .SPE, .XML, .ESR, "
             f".EPR, .DAT, .JSON, .ECO, .PLT, .SPK/.REF, .D00, JEOL formats."
         )
 
@@ -833,6 +846,20 @@ def _load_varian_e9_eth(
     return x, y, {}
 
 
+def _warn_unverified_axis_order(fmt: str, shape) -> None:
+    """Multi-dimensional .eco/.d00: there is no format definition and no genuine
+    multi-dimensional file to test against (B190)."""
+    warnings.warn(
+        f"Multi-dimensional {fmt} data, shape {tuple(int(d) for d in shape)}: the "
+        f"data are arranged with the first index running fastest, as EasySpin's "
+        f"eprload does, but this order has not been checked against a real "
+        f"multi-dimensional file of this format. Check the result against a "
+        f"known feature of your data (if it looks scrambled, try "
+        f"y.reshape(y.shape[::-1]).T) and see KNOWN_LIMITATIONS.md.",
+        stacklevel=4,
+    )
+
+
 # ---------------------------------------------------------------------------
 # d00 Weizmann/ETH (.d00)
 # ---------------------------------------------------------------------------
@@ -851,9 +878,13 @@ def _load_d00_wis_eth(
     y = raw[0::2][:n_complex] + 1j * raw[1::2][:n_complex]
 
     # Reshape to dims
+    # Column-major (first index fastest), as EasySpin's reader
+    # (``reshape(Data,Dims)`` in MATLAB).
     shape = tuple(int(d) for d in dims if d > 0)
     if shape and np.prod(shape) == len(y):
-        y = y.reshape(shape)
+        y = y.reshape(shape, order='F')
+    if sum(1 for d in y.shape if d > 1) > 1:
+        _warn_unverified_axis_order('.d00 (ESE Weizmann/ETH)', y.shape)
 
     x = np.arange(y.shape[0] if y.ndim >= 1 else len(y), dtype=float)
     return x, y, {}
@@ -899,7 +930,11 @@ def _load_qese_eth(
         y = raw
 
     if dims[1] > 1:
-        y = y.reshape(dims)
+        # Column-major (first index fastest), as EasySpin's reader
+        # (``reshape(Data,Dims)`` in MATLAB).
+        y = y.reshape(dims, order='F')
+    if dims[0] > 1 and dims[1] > 1:
+        _warn_unverified_axis_order('.eco (qese/tryscore)', tuple(dims))
 
     x = np.arange(dims[0], dtype=float)
     return x, y, {}
@@ -1227,9 +1262,18 @@ def _load_specman(
     """Load SpecMan .d01 binary data with .exp parameter file."""
     d01_file = filepath.with_suffix('.d01') if filepath.suffix.upper() != '.D01' else filepath
     exp_file = filepath.with_suffix('.exp')
+    if not exp_file.exists() and filepath.with_suffix('.EXP').exists():
+        exp_file = filepath.with_suffix('.EXP')
 
     if not d01_file.exists():
         raise FileNotFoundError(f"Data file not found: {d01_file}")
+    if not exp_file.exists():
+        warnings.warn(
+            f"SpecMan parameter file '{exp_file.name}' not found next to "
+            f"'{d01_file.name}': the axes are not known, so x is the point index "
+            f"(0, 1, 2, ...) and params is empty.",
+            stacklevel=3,
+        )
 
     with open(d01_file, 'rb') as f:
         ndim1 = struct.unpack('<I', f.read(4))[0]

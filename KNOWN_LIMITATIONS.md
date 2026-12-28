@@ -1953,6 +1953,85 @@ divide by 10.  The `eprload` docstring now states the units per format and shows
 that conversion in a worked example, and `eprload_info` prints the unit and
 flags a gauss axis, so this no longer has to be found here first.
 
+### Multi-dimensional `.eco` and `.d00` files: axis order not verified (B190)
+
+The qese/tryscore `.eco` and ESE Weizmann/ETH `.d00` formats have no published
+definition, and `tests/eprfiles` holds only one-dimensional files of each
+(`strong1.eco` is 1 x 1024, `03060101.d00` is 201 x 1 x 1), for which the order
+of the values cannot matter.  For files with more than one dimension longer
+than 1, `eprload` arranges the values with the **first index running fastest**
+(column-major), which is what EasySpin's readers do (`reshape(Data,Dims)` in
+`eprload_qeseETH.m` and `eprload_d00WISETH.m`).  Up to 1.1.0 torchspin used the
+opposite (row-major) order, which gave an array of the same shape with the
+values in different places.  Neither order has been checked against a real
+multi-dimensional file, so `eprload` warns when it reads one.  If a 2D data set
+looks scrambled, `y.reshape(y.shape[::-1]).T` gives the other arrangement.
+
+The x axis of these two formats is the point index (the files carry no axis),
+and for an `.eco` file with a `1 N` header it has length 1 while `y` is
+`1 x N`.
+
+### SpecMan and ESE parameter files (`.exp`) (B190)
+
+`eprload('name.exp')` loads the data file next to it (`name.d01` for SpecMan,
+else `name.d00`); EasySpin lists `.exp` as an input but does not dispatch on
+it.  A `.d01` whose `.exp` is missing is still read, with a warning: the axes
+are then the point index and `params` is empty.
+
+---
+
+## `eprsave` writes a one-dimensional file with a linear axis (B190)
+
+`eprsave` writes BES3T files with a linear x axis (`XMIN`, `XWID`, `XPTS`).
+An x axis that is not uniformly spaced (to within 0.1 % of a step) now raises
+`ValueError` instead of being written as a linear axis between its first and
+last value; interpolate onto a uniform axis first.  The file is always
+one-dimensional: when `params` comes from a 2D file, its `Y*`/`Z*` axis entries
+(`YPTS`, `YMIN`, `YWID`, `YNAM`, `YUNI`, `YFMT`, `YTYP` and the `Z` equivalents)
+are left out, because a carried-over `YPTS` made the saved file unreadable.
+
+---
+
+## Data processing helpers: deviations from EasySpin (B190)
+
+* **`fieldmod(..., harmonic=0)`** returns the spectrum averaged over one
+  modulation cycle, `mean(spc(B + ModAmp/2 cos θ))`: the modulation-broadened
+  absorption, equal to the input for a small amplitude.  EasySpin's `fieldmod`
+  accepts harmonic 0 (its error message asks for a positive integer) and returns
+  half of that plus a constant offset of half the mean of the zero-padded
+  spectrum (for a unit Gaussian on 801 points: maximum 0.511 and wing 0.011, in
+  place of 1 and 0); torchspin did the same up to 1.1.0.  `pepper`, `garlic`
+  and `chili` reject `ModAmp` with `Harmonic=0`, so no simulated spectrum
+  changes.  For harmonics >= 1 the EasySpin convention is kept unchanged (the
+  result is half the Fourier cosine coefficient, e.g. `ModAmp/8 · dspc/dB` for
+  the first harmonic at small amplitude).
+* **`fieldmod`, negative-frequency cutoff.**  Up to 1.1.0 the port kept one
+  negative-frequency FFT bin that EasySpin zeroes (an index off by one).  It
+  is now zeroed as in EasySpin.  For the smooth spectra the simulators pass in,
+  the change is between 3e-16 and 2e-7 of the maximum (measured: `pepper` Cu(II)
+  with a 1 mT line width, `pepper` with a 0.05 mT line width on 1024 points,
+  `chili` nitroxide on 512 points); for a noisy trace passed to `fieldmod` directly it was up to about 0.8 % of
+  the maximum (second harmonic).
+* **`rescaledata(y, yref, 'lsq')`** follows EasySpin: the *reference* is fitted
+  to the data (`b·yref ≈ y`) and the scale is `1/b = (yref·yref)/(yref·y)`.
+  This is not the `a` that minimizes `|a·y − yref|²`, although EasySpin's help
+  text ("least-squares fit of a*y to yref") and torchspin's docstring up to
+  1.1.0 described it that way.  The two agree for noise-free proportional data.
+  With noise in `y` they differ, and EasySpin's choice is the better estimate:
+  for `y = 2·yref + noise` (noise sd 0.8, 400 points) it gives 0.524, the
+  literal least-squares scale gives 0.248, and the true value is 0.5.  The
+  docstring now says what is computed.  `esfit` does not use `rescaledata`.
+* **`mlpsvd(method2d='stack')`.**  EasySpin stacks the Hankel matrices of the
+  spectra on top of each other and then uses the shift structure of the left
+  singular vectors (`'ss'`, `'tls'`), which mixes rows of neighboring spectra,
+  and its `'kt'` branch does not run for stacked data.  torchspin (which did
+  the same up to 1.1.0) now places the Hankel matrices side by side for
+  `'ss'`/`'tls'` (HTLSstack, Vanhamme and Van Huffel 1998) and solves the
+  stacked linear-prediction equations for `'kt'`.  Two noise-free decays with
+  common poles (damping 5 and 8) are now recovered exactly by all three
+  methods; before, `'ss'` gave 6.27 and 7.41, `'tls'` gave 5.11 and 1.03, and
+  `'kt'` raised.
+
 ---
 
 ## esfit — uncertainties of parameters on a bound (0.9.40)
@@ -2224,24 +2303,17 @@ torchspin's matrix path is not the slower of the two.
 
 ---
 
-## Test counts (v0.3.0, 2026-10-04, clean-room host)
+## Test counts (2026-12-28, after 1.1.0)
 
-| Outcome | Count |
-|---|---|
-| Passed | 2659 |
-| Failed | 0 |
-| Skipped | 4 |
-| xfailed (documented known issues) | 3 |
+`pytest --collect-only -q torchspin/tests` collects **7325 tests** (it was 2666
+at v0.3.0, the last time this section was updated).  The suite is not summarized
+here as pass/xfail/skip totals any more, because those depend on the machine
+(CUDA, optional packages, `TORCHSPIN_RUN_EXPENSIVE`, the stored EasySpin
+references) and went stale; `pytest -rxs` lists every expected failure and skip
+with its reason.  The largest group of expected failures is the centered-bin
+deviation from EasySpin (§ Centered projection bins, B85).
 
-The documented xfails are:
-1. `test_pepper_round3_matlab_validation.py::[septrans_CuN_matrix]` — EasySpin's
-   matrix-path eigenvector interpolation (see § Pepper — round 3)
-2. `test_potential_biases_distribution` — stochastic Wigner-potential biasing
-   requires longer equilibration than the test budget
-3. `test_cardamom.py::test_fast_motion` — stochastic fast-motion narrowing
-   needs more trajectories than the test budget
-
-The 4 skips are environment-dependent, not unimplemented behavior:
+Skips are environment-dependent, not unimplemented behavior, for example:
 
 * `test_fitgui.py` used to skip because `ipywidgets` shipped only in the `gui`
   extra; it is now in `test` and `dev` as well, so those tests run.  A missing
@@ -2251,10 +2323,8 @@ The 4 skips are environment-dependent, not unimplemented behavior:
 * 1 in `test_gpu_consistency.py` — it exercises the CPU fallback taken when
   CUDA is *missing*, so it skips on a machine that has a GPU.
 
-Counts come from the clean-room host described above, with `pip install
--e ".[test]"` and both GPUs visible.  On a CPU-only machine the CUDA-variant
-tests skip instead of running, so the skip count rises and the pass count
-falls correspondingly; no test fails.
+On a CPU-only machine the CUDA-variant tests skip instead of running; no test
+fails.
 
 ---
 
