@@ -40,6 +40,11 @@ from `eprload`. Each entry below says how to get the previous behavior where the
   reference. Without a C compiler torchspin installs and runs on that fallback;
   `TORCHSPIN_NATIVE=0` selects it. Wheels are now platform-specific (one per platform, CPython >= 3.10).
 
+- **The first gradient on a fine rhombic grid no longer takes many seconds (B154).** It built a dense interpolation matrix
+  column by column, once per process and grid: 63Cu at 45 knots 6.6 s before, 0.9 s now; at 91 knots more than 50 s
+  before, about 2 s now, without a matrix of 2 GB. Spectra and gradients equal the previous ones to 2e-14. Also applies to
+  `esfit` fits with exact derivatives and to `salt` gradients.
+
 - **`esfit` fits of a spin system use exact derivatives by default.** `FitOptions.method` is now
   `'auto'`: for `pepper` with `p0 = {'Sys': ..., 'Exp': ...}` and varied fields of `Sys` it selects
   the new `'lm'` (Levenberg-Marquardt with bounds) with the exact Jacobian of the spectrum (about 2-5 simulations for all parameters
