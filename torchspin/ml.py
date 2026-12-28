@@ -48,7 +48,7 @@ import numpy as np
 import torch
 
 from torchspin.experiment import Experiment, Options
-from torchspin.spinsystem import SpinSystem
+from torchspin.spinsystem import SpinSystem, _ALTERNATIVE_FIELDS, _init_kwargs
 
 __all__ = ['ParamSpec', 'simulate', 'simulate_batch', 'SpectrumDataset', 'cosine_loss', 'rmsd',
            'normalize', 'resample']
@@ -143,6 +143,8 @@ class ParamSpec:
         kwargs = _template_kwargs(template)
         on_graph = vec.requires_grad
         for field, t in fields.items():
+            for other in _ALTERNATIVE_FIELDS.get(field, ()):
+                kwargs.pop(other, None)
             if field in ('lw', 'lwpp'):
                 kwargs[field] = [t.reshape(-1)[j] if on_graph else float(t.reshape(-1)[j]) for j in range(t.numel())]
             elif field in ('tcorr', 'logtcorr'):
@@ -163,27 +165,20 @@ class ParamSpec:
         return torch.stack(rows, dim=1) if rows else torch.zeros(n, 0, dtype=_F64)
 
 
-_SYS_FIELDS = ('S', 'g', 'gFrame', 'Nucs', 'n', 'A', 'AFrame', 'Q', 'QFrame', 'D', 'DFrame', 'ee', 'eeFrame',
-               'lw', 'lwpp', 'lwEndor', 'tcorr', 'logtcorr', 'HStrain', 'HStrainL', 'gStrain', 'AStrain', 'DStrain',
-               'Potential', 'T1', 'T2', 'weight')
+def _detached(v):
+    """Copy of a field value without its autograd graph (tensors, also inside containers)."""
+    if torch.is_tensor(v):
+        return v.detach().clone()
+    if isinstance(v, (list, tuple)):
+        return type(v)(_detached(e) for e in v)
+    if isinstance(v, dict):
+        return {k: _detached(e) for k, e in v.items()}
+    return copy.deepcopy(v)
 
 
 def _template_kwargs(template: SpinSystem) -> dict:
-    """Constructor arguments reproducing ``template`` (fields torchspin parses)."""
-    kw = {}
-    for f in _SYS_FIELDS:
-        v = getattr(template, f, None)
-        if v is None:
-            continue
-        if f == 'Nucs':
-            kw[f] = v if isinstance(v, str) else ','.join(v) if isinstance(v, (list, tuple)) else v
-        elif f == 'n' and all(int(x) == 1 for x in v):
-            continue
-        elif torch.is_tensor(v):
-            kw[f] = v.detach().clone()
-        else:
-            kw[f] = copy.deepcopy(v)
-    return kw
+    """Constructor arguments reproducing every field of ``template`` (B168)."""
+    return {f: _detached(v) for f, v in _init_kwargs(template).items() if v is not None}
 
 
 # =============================================================================

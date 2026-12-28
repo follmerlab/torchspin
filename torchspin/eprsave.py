@@ -22,6 +22,14 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 
+def _bes3t_paths(filename) -> tuple[Path, Path]:
+    """``(.DTA, .DSC)`` paths.  Only these two extensions are stripped: any other
+    dot belongs to the name (``cu_4.2K`` and ``cu_4.9K`` are two files; B160)."""
+    path = Path(filename)
+    name = path.name[:-4] if path.suffix.upper() in ('.DTA', '.DSC') else path.name
+    return path.with_name(name + '.DTA'), path.with_name(name + '.DSC')
+
+
 def eprsave(
     filename: Union[str, Path],
     x: ArrayLike,
@@ -35,8 +43,9 @@ def eprsave(
     Parameters
     ----------
     filename:
-        Output file path.  The extension is replaced with ``.DTA`` and
-        ``.DSC`` automatically — do not include the extension.
+        Output file path.  ``.DTA`` and ``.DSC`` are appended; either of
+        them (any case) may be given and is replaced.  Everything else is part
+        of the name, so ``'cu_4.2K'`` gives ``cu_4.2K.DTA``.
     x:
         Abscissa axis (field in mT, or time/frequency in other units).
         Must be uniformly spaced.
@@ -80,10 +89,8 @@ def eprsave(
     xmin = float(x[0])
     xwid = float(x[-1]) - xmin   # sweep width
 
-    base = Path(filename).with_suffix("")  # strip any extension
-    dta_path = base.with_suffix(".DTA")
-    dsc_path = base.with_suffix(".DSC")
-    base.parent.mkdir(parents=True, exist_ok=True)
+    dta_path, dsc_path = _bes3t_paths(filename)
+    dta_path.parent.mkdir(parents=True, exist_ok=True)
 
     # ── Write binary .DTA ─────────────────────────────────────────────────
     with open(dta_path, "wb") as f:
@@ -152,9 +159,7 @@ def eprsave_info(filename: Union[str, Path]) -> None:
     filename:
         Base path (with or without extension).
     """
-    base = Path(filename).with_suffix("")
-    dsc_path = base.with_suffix(".DSC")
-    dta_path = base.with_suffix(".DTA")
+    dta_path, dsc_path = _bes3t_paths(filename)
 
     print(f"DTA: {dta_path}  ({dta_path.stat().st_size} bytes)")
     print(f"DSC: {dsc_path}")

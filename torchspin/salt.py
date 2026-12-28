@@ -246,8 +246,9 @@ def _fixed_field_transitions(
 
 def _o3_lines(Pdat: torch.Tensor, Idat: torch.Tensor, weights: torch.Tensor, total_weight: float,
               freq_axis: torch.Tensor, df: float, lw_mhz) -> torch.Tensor:
-    """Fixed-field spectrum of an isotropic system (one orientation, B86): every line
-    (row of ``Pdat``/``Idat``, NaN = outside the window) with amplitude
+    """Fixed-field spectrum of an isotropic system (one orientation, B86) or a single
+    crystal (one orientation per site): every line
+    (entry of ``Pdat``/``Idat``, NaN = outside the window) with amplitude
     ``I · w / sum(w)`` (the per-bin, orientation-averaged scale of the other paths).
     ``lw_mhz > 0``: bin-integrated Gaussian of FWHM ``lw_mhz`` at the exact position
     (EasySpin lisum1i template, min width df/100); ``lw_mhz = 0``: the line is split
@@ -256,8 +257,8 @@ def _o3_lines(Pdat: torch.Tensor, Idat: torch.Tensor, weights: torch.Tensor, tot
     from torchspin._projection import hat_points_t
     from torchspin.pepper_autograd import gaussian_bins_t
     n = freq_axis.shape[0]
-    pos = Pdat.reshape(Pdat.shape[0], -1)[:, 0]
-    amp = Idat.reshape(Idat.shape[0], -1)[:, 0] * (weights[0] / total_weight)
+    pos = Pdat.reshape(-1)
+    amp = (Idat.reshape(Idat.shape[0], -1) * (weights / total_weight)).reshape(-1)
     ok = ~torch.isnan(pos.detach())
     pos, amp = pos[ok], amp[ok]
     lw = torch.as_tensor(lw_mhz, dtype=torch.float64, device=pos.device)
@@ -265,6 +266,52 @@ def _o3_lines(Pdat: torch.Tensor, Idat: torch.Tensor, weights: torch.Tensor, tot
         return gaussian_bins_t(freq_axis, pos, lw * torch.ones_like(pos), amp, df / 100.0)
     f0 = float(freq_axis[0])
     return hat_points_t(n, (pos - f0) / df, amp)
+
+
+def _has_zfs(sys: SpinSystem) -> bool:
+    """S > 1/2 with D or Stevens terms (or a D that gradients are wanted for)."""
+    if all(float(v) < 1.0 for v in sys.S):
+        return False
+    terms = [sys.D, *(sys.B if isinstance(sys.B, (list, tuple)) else [sys.B])]
+    return any(t is not None and (t.requires_grad or bool(torch.any(t != 0)))
+               for t in (torch.as_tensor(v) if v is not None else None for v in terms))
+
+
+# largest Hilbert space that is sent to diagonalization because of a large hyperfine coupling
+_MAX_SECOND_ORDER_DIM = 64
+_MAX_SECOND_ORDER_SHIFT = 0.02   # MHz
+
+
+def _second_order_matters(sys: SpinSystem, exp) -> bool:
+    """Whether the second-order hyperfine shift of an ENDOR line, about
+    ``A^2 / (4 nu_e)``, exceeds ``_MAX_SECOND_ORDER_SHIFT`` (A of about 28 MHz at X band).
+    The line width plays no part, so changing it never changes the method.
+    Spin systems too large to diagonalize quickly keep first order, with a warning."""
+    from torchspin.constants import BMAGN, PLANCK
+    if sys.nElectrons != 1 or sys.nNuclei == 0 or sys.A is None:
+        return False
+    A = torch.as_tensor(sys.A).detach().to(torch.float64)
+    A_max = float(torch.linalg.matrix_norm(A.reshape(-1, 3, 3), ord=2).max()) if sys.fullA else float(A.abs().max())
+    if getattr(exp, 'is_fixed_field', False):
+        g = torch.as_tensor(sys.g).detach().to(torch.float64)
+        g_min = float(torch.linalg.svdvals(g).min()) if sys.fullg else float(g.abs().min())
+        nu_e = g_min * BMAGN * float(exp.Field) * 1e-3 / PLANCK / 1e6
+    else:
+        nu_e = float(exp.mwFreq) * 1e3
+    shift = A_max ** 2 / (4.0 * nu_e) if nu_e > 0 else 0.0
+    if shift <= _MAX_SECOND_ORDER_SHIFT:
+        return False
+    dim = math.prod(int(round(2 * float(v) + 1)) for v in [*sys.S, *sys.I])
+    if dim <= _MAX_SECOND_ORDER_DIM:
+        return True
+    if shift > 0.1:
+        import warnings
+        warnings.warn(f'salt: first-order ENDOR theory misplaces lines by up to about {shift:.2g} MHz for this '
+                      "hyperfine coupling. Options.Transitions='all' diagonalizes the Hamiltonian instead (slow for "
+                      'this many nuclei); or leave out the nuclei whose lines are outside the range.',
+                      UserWarning, stacklevel=3)
+    return False
+
 
 def _first_order_weights(sys: SpinSystem) -> list[float]:
     """Per-nucleus ENDOR intensity of one first-order ``(nucleus, mS)`` row.
@@ -389,7 +436,8 @@ def salt(
     spec:
         ENDOR spectrum, shape ``(n_points,)``.  Line intensities are
         ``abs(<i|mu_perp|j>)**2`` in (MHz/mT)^2 on every path (first-order perturbation
-        theory for one electron without Q, matrix diagonalization otherwise).
+        theory for one electron with small A and without Q or D, matrix diagonalization
+        otherwise).
         In fixed-field mode this is the per-bin, orientation-averaged amplitude,
         EasySpin's ``salt`` output times ``dx / (8 pi^2)`` (``dx`` = bin width, MHz).
 
@@ -473,6 +521,28 @@ def salt(
     spec = torch.zeros(n_points, dtype=torch.float64, device=device)
     df = (f_hi - f_lo) / (n_points - 1)  # MHz per point
 
+    # ── ENDOR method ───────────────────────────────────────────────────────
+    # First-order theory leaves out the zero-field splitting, which tilts and mixes the
+    # electron states for S > 1/2, and the second-order hyperfine shift (B169).
+    zfs_present = _has_zfs(sys)
+    first_order_ok = (sys.nElectrons == 1
+                      and (sys.Q is None or not torch.any(sys.Q.abs() > 0))
+                      and not enhancement and not ham_present and not use_user_pairs
+                      and not zfs_present
+                      and not _second_order_matters(sys, exp))
+
+    # ── Sample type ────────────────────────────────────────────────────────
+    crystal = getattr(exp, 'CrystalSymmetry', None) is not None or getattr(exp, 'MolFrame', None) is not None
+    for name in ('Ordering', 'Orientations'):
+        if getattr(exp, name, None) is not None:
+            raise NotImplementedError(f'salt does not support Experiment.{name}.')
+    if getattr(exp, 'SampleFrame', None) is not None and not crystal:
+        import warnings
+        warnings.warn("salt: Experiment.SampleFrame has no effect on a powder. For a single crystal, set "
+                      "Experiment.CrystalSymmetry (e.g. 'P1') or Experiment.MolFrame.", UserWarning, stacklevel=2)
+    if crystal and zero_field:
+        raise NotImplementedError('salt: Options.ZeroField is not supported for single crystals.')
+
     # ── Grid symmetry ──────────────────────────────────────────────────────
     grid_sym = opt.GridSymmetry
     R_sym2mol = torch.eye(3, dtype=torch.float64)
@@ -501,6 +571,15 @@ def salt(
         v_mol = (R_sym2mol.T @ v_sym.T).T
         theta_arr = torch.acos(v_mol[:, 2].clamp(-1.0, 1.0))
         phi_arr   = torch.atan2(v_mol[:, 1], v_mol[:, 0])
+
+    if crystal:
+        # one orientation per symmetry-related site (and sample orientation), averaged as in
+        # pepper; the grid above is not used (B170)
+        from torchspin.sitetransforms import crystal_orientations
+        angles = torch.as_tensor(crystal_orientations(exp.SampleFrame, exp.CrystalSymmetry, exp.MolFrame),
+                                 dtype=torch.float64)
+        phi_arr, theta_arr = angles[:, 0], angles[:, 1]
+        weights_arr = torch.full_like(phi_arr, 4.0 * math.pi / phi_arr.shape[0])
 
     n_orient = phi_arr.shape[0]
     total_weight = weights_arr.sum().item()
@@ -564,10 +643,8 @@ def salt(
         if zero_field and not (grid_sym != 'O3' and n_orient > 2):
             raise ValueError('salt: Options.ZeroField needs a powder grid with more than two '
                              'orientations (increase Options.GridSize).')
-        if grid_sym != 'O3' and n_orient > 2:
-            _perturb_ok = (sys.nElectrons == 1
-                           and (sys.Q is None or not torch.any(sys.Q.abs() > 0))
-                           and not enhancement and not ham_present and not use_user_pairs)
+        if grid_sym != 'O3' and n_orient > 2 and not crystal:
+            _perturb_ok = first_order_ok
             if zero_field:
                 if enhancement:
                     raise NotImplementedError(
@@ -635,10 +712,8 @@ def salt(
         # two nearest points (the centered convention of the projection, B85).  Before,
         # they went through the stick paths below (.item(), nearest-bin rounding):
         # not differentiable, and a stick spectrum convolved afterwards.
-        if grid_sym == 'O3':
-            _perturb_ok = (sys.nElectrons == 1
-                           and (sys.Q is None or not torch.any(sys.Q.abs() > 0))
-                           and not enhancement and not ham_present and not use_user_pairs)
+        if grid_sym == 'O3' or crystal:
+            _perturb_ok = first_order_ok
             Pdat, Idat = _fixed_field_transitions(
                 sys, (H0, mux, muy, muz, snmux, snmuy, snmuz),
                 phi_arr, theta_arr, float(exp.Field), orisel_w,
@@ -659,7 +734,7 @@ def salt(
         # and would otherwise return a silently partial gradient.
         raise NotImplementedError('salt: the field-swept (Experiment.Range) ENDOR mode bins sticks and is not '
                                   'differentiable; use the fixed-field mode (Experiment.Field) for gradients.')
-    elif sys.nElectrons == 1 and not ham_present:
+    elif sys.nElectrons == 1 and not ham_present and not zfs_present:
         B_res_all, intens_all = resfields_perturb_batch(
             sys, phi_arr, theta_arr, exp, opt
         )
@@ -699,10 +774,7 @@ def salt(
     #   intensity = EasySpin perturb1 transition moment summed over the
     #               mI manifold (_first_order_weights), (MHz/mT)^2
     # This replaces batched eigh on the full Hilbert space.
-    _use_perturb_endor = (sys.nElectrons == 1
-                          and (sys.Q is None
-                               or not torch.any(sys.Q.abs() > 0))
-                          and not enhancement and not ham_present and not use_user_pairs)
+    _use_perturb_endor = first_order_ok
 
     if _use_perturb_endor:
         # Fully vectorized first-order perturbation theory ENDOR.

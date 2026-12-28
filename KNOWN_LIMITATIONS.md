@@ -1467,9 +1467,11 @@ points over 10 MHz 2.6 / 7.8 / 15 % -> 0.10 / 0.88 / 3.4 % of the maximum (lw 0.
 at width dx/100 and convolves; it skips a Gaussian lw of at most two increments, which the
 template does not.
 
-- **Method choice.** `salt` ignores `Options.Method`. For one electron without Q and without
-  `Sys.Ham` it uses first-order perturbation theory (EasySpin `Opt.Method='perturb1'`),
-  otherwise the matrix path; EasySpin's default is always `'matrix'`. Since 0.8.1 both give the same intensity
+- **Method choice.** `salt` ignores `Options.Method`. For one electron without Q, D, Stevens terms and
+  `Sys.Ham`, and with a second-order hyperfine shift A²/(4 ν_e) of at most 0.02 MHz (A up to about 28 MHz at
+  X band), it uses first-order perturbation theory (EasySpin `Opt.Method='perturb1'`),
+  otherwise the matrix path (B169). Spin systems with more than 64 states keep first order for a large A and
+  warn above 0.1 MHz; `Options.Transitions='all'` forces the matrix path; EasySpin's default is always `'matrix'`. Since 0.8.1 both give the same intensity
   scale (|⟨i|μ⊥|j⟩|² in (MHz/mT)²); the first-order path matches EasySpin `perturb1` to
   round-off and EasySpin's default to the first-order error (0.3 % in area for 1H and
   1H+14N with |A| ≤ 7 MHz at 326.5 mT, about 1 % for 1H with |A| up to 16 MHz).
@@ -1479,6 +1481,9 @@ template does not.
   nuclear-sublevel polarization, as EasySpin's resfields and resfields_perturb do; before, the
   matrix path was prod(2I+1) times too large (6x for 1H + 14N). The ENDOR step sums the nuclear
   transitions of all levels, so a spectator electron spin doubles them.
+- **Single crystals (B170).** `Exp.CrystalSymmetry`, `MolFrame` and `SampleFrame` give the average over the
+  symmetry-related sites on the scale of the powder. `Exp.Ordering`, `Exp.Orientations`, and
+  `Options.ZeroField` with a crystal, raise `NotImplementedError`.
 - **Absolute scale vs EasySpin.** The fixed-field spectrum is the per-bin,
   orientation-averaged amplitude: EasySpin's `salt` output times Δx/(8π²) (Δx = rf bin width
   in MHz; EasySpin integrates over χ with 2π and returns a density), for every path.

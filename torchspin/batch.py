@@ -45,6 +45,20 @@ from torchspin.experiment import Experiment, Options
 from torchspin.spinsystem import SpinSystem
 
 
+def _split_weights(systems, weights):
+    """``(systems with weight 1, weights)`` for a weighted sum.
+
+    Some simulators apply ``Sys.weight`` to a single system and some do not, so it is
+    taken out of the simulation and applied once, in the sum (B167)."""
+    from torchspin.spinsystem import _replace
+    if weights is None:
+        weights = [getattr(s, 'weight', 1.0) for s in systems]
+    elif len(weights) != len(systems):
+        raise ValueError(f'weights has {len(weights)} entries for {len(systems)} systems.')
+    w_arr = torch.stack([torch.as_tensor(w, dtype=torch.float64).reshape(()) for w in weights])
+    return [_replace(s, weight=1.0) for s in systems], w_arr
+
+
 def batch_pepper(
     systems: Sequence[SpinSystem],
     exp: Experiment,
@@ -68,8 +82,8 @@ def batch_pepper(
     opt:
         Computational options.  Defaults to ``Options()``.
     weights:
-        Per-system weights for summing.  Defaults to each system's
-        ``weight`` attribute (1.0 if not set).  Only used when
+        Per-system weights for summing, used in place of each system's
+        ``weight`` attribute (the default).  Only used when
         ``return_individual=False``.
     return_individual:
         If ``True`` (default), return ``(x, spectra)`` where
@@ -98,6 +112,9 @@ def batch_pepper(
             return x, torch.zeros(0, exp.nPoints, dtype=torch.float64)
         return x, torch.zeros(exp.nPoints, dtype=torch.float64)
 
+    if not return_individual:
+        systems, w_arr = _split_weights(systems, weights)
+
     # Simulate each system
     all_spectra = []
     x_out = None
@@ -113,13 +130,6 @@ def batch_pepper(
         return x_out, spectra
 
     # Weighted sum
-    w_arr = torch.zeros(N, dtype=torch.float64)
-    if weights is not None:
-        for i, w in enumerate(weights):
-            w_arr[i] = w
-    else:
-        for i, sys in enumerate(systems):
-            w_arr[i] = getattr(sys, 'weight', 1.0)
     return x_out, (w_arr.unsqueeze(1) * spectra).sum(dim=0)
 
 
@@ -195,6 +205,9 @@ def _batch_sequential(
     if N == 0:
         raise ValueError("systems list must not be empty")
 
+    if not return_individual:
+        systems, w_arr = _split_weights(systems, weights)
+
     results = []
     for sys in systems:
         if opt is not None:
@@ -215,11 +228,4 @@ def _batch_sequential(
     if return_individual:
         return x_out, all_spectra
 
-    w_arr = torch.zeros(N, dtype=torch.float64)
-    if weights is not None:
-        for i, w in enumerate(weights):
-            w_arr[i] = w
-    else:
-        for i, sys in enumerate(systems):
-            w_arr[i] = getattr(sys, 'weight', 1.0)
     return x_out, (w_arr.unsqueeze(1) * all_spectra).sum(dim=0)
