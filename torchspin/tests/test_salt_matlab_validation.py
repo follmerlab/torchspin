@@ -43,7 +43,8 @@ def _cosine(a, b):
     b = np.asarray(b, dtype=float).ravel()
     n = min(len(a), len(b))
     a, b = a[:n], b[:n]
-    return float(abs(np.dot(a, b)) /
+    # signed: a spectrum of the wrong sign must not pass (B189)
+    return float(np.dot(a, b) /
                  (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
 
