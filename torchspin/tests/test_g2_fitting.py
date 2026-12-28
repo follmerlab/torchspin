@@ -377,3 +377,45 @@ def test_b184_plain_fit_keeps_the_classical_threshold():
     from scipy.stats import chi2
     z = np.sqrt(chi2.ppf(0.95, 1))
     np.testing.assert_allclose(prof.ci, np.column_stack([b - z * se, b + z * se]), rtol=2e-3)
+
+
+# ---------------------------------------------------------------------------------------
+# R4-15: autoscale='maxabs' is a biased estimator on noisy data (documented, warned)
+# ---------------------------------------------------------------------------------------
+
+def test_r4_15_maxabs_bias_is_in_the_estimator_and_is_warned():
+    # the same 120 data sets fitted with both scalings; truth: the parameters they were made with
+    rng = np.random.default_rng(7)
+    x = np.linspace(-10, 10, 201)
+
+    def model(p):
+        u = (x - p[0]) / p[1]
+        return -u * np.exp(-u * u / 2)
+
+    true = np.array([0.7, 1.3])
+    sets = [model(true) + 0.1 * rng.standard_normal(x.size) for _ in range(120)]
+    fits = {}
+    for auto in ('lsq', 'maxabs'):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            res = [esfit(d, model, [0.6, 1.4], vary=[2.0, 1.0],
+                         options=FitOptions(method='levmar', autoscale=auto)) for d in sets]
+        p = np.array([r.pfit for r in res])
+        fits[auto] = ((p.mean(axis=0) - true) / p.std(axis=0, ddof=1),
+                      np.mean([r.scale for r in res]),
+                      np.mean([(r.ci95[1, 0] < true[1]) & (true[1] < r.ci95[1, 1]) for r in res]))
+    z_lsq, scale_lsq, cover_lsq = fits['lsq']
+    z_max, scale_max, cover_max = fits['maxabs']
+    assert np.all(np.abs(z_lsq) < 0.4) and abs(scale_lsq - 1) < 0.02 and cover_lsq > 0.88
+    # maxabs: scale 28 % too large, width 2.5 standard deviations too small, position unbiased
+    assert scale_max > 1.15
+    assert z_max[1] < -1.5 and abs(z_max[0]) < 0.4
+    assert cover_max < 0.85
+    # so a fit that reports uncertainties with it says so (was: silent) ...
+    with pytest.warns(UserWarning, match="autoscale='maxabs' takes the scale"):
+        esfit(sets[0], model, [0.6, 1.4], vary=[2.0, 1.0],
+              options=FitOptions(method='levmar', autoscale='maxabs'))
+    # ... and the default scaling does not warn
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        esfit(sets[0], model, [0.6, 1.4], vary=[2.0, 1.0], options=FitOptions(method='levmar'))

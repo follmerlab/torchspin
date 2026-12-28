@@ -74,7 +74,14 @@ class FitOptions:
         formed. ``'lsq'``: least-squares scale (constrained to be
         non-negative, as in EasySpin), solved jointly with the baseline.
         ``'maxabs'``: ``max|data| / max|model|``. ``'none'``: scale 1. Other
-        values raise ``ValueError``. With ``'lsq'`` the model must
+        values raise ``ValueError``. ``'maxabs'`` is for noise-free or
+        nearly noise-free data only: the largest of many noisy points lies
+        above the true peak, so the scale comes out too large (28 % at a
+        peak-to-noise ratio of 6, 4 % at 30, 201 points) and the fitted
+        line widths too small by one to 2.5 times their scatter. ``pstd`` and
+        ``ci95`` do not contain this bias (a nominal 95 % interval of a width
+        covered 22 to 83 % in tests), so esfit warns when uncertainties are
+        computed with it. Use ``'lsq'`` on noisy data. With ``'lsq'`` the model must
         carry the sign of the signal: fit an inversion-recovery curve with
         ``-exp(-t/T)``, not ``exp(-t/T)``.
     lsq_negative_scale : {'clip', 'abs'}, default 'clip'
@@ -4399,7 +4406,8 @@ def esfit(
     -----
     UserWarning
         If ``autoscale='lsq'`` finds a negative scale at the fitted
-        parameters; if a parameter has no effect on the residuals at the
+        parameters; if ``autoscale='maxabs'`` is used with uncertainties (its
+        scale is biased on noisy data, see ``FitOptions.autoscale``); if a parameter has no effect on the residuals at the
         finite-difference step (its ``pstd`` is then ``nan``); if parallel
         ``'trf'``/``'lbfgsb'`` probes are requested with SciPy < 1.16.
 
@@ -4532,6 +4540,14 @@ def esfit(
     if isinstance(p0, dict) and getattr(p0.get('Opt'), 'GridSize', None) == 'adaptive':
         return _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume)
     _validate_fit_options(options)
+    if options.autoscale == 'maxabs' and options.compute_uncertainties:
+        # R4-15: the estimator is biased on noisy data; no error bar repairs that
+        warnings.warn(
+            "esfit: autoscale='maxabs' takes the scale from the single largest data point, "
+            "which noise pushes above the true peak; the scale is then too large and line "
+            "widths come out too small, by more than their reported uncertainty at ordinary "
+            "noise levels (pstd and ci95 do not include this bias). Use autoscale='lsq' "
+            "(the default) on noisy data.", UserWarning, stacklevel=2)
     blocks = None
     if _is_block_list(data):
         blocks = _DataBlocks(data, options.weights)

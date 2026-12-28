@@ -2027,6 +2027,31 @@ Limits: noise correlated from point to point enters only through the `n_eff` arg
 warning). `mcmc` and the calibration take one noise variance per block; a block whose noise level
 varies along the sweep is not modeled.
 
+## esfit — `autoscale='maxabs'` is biased on noisy data (R4-15, measured)
+
+`'maxabs'` (an EasySpin option, not the default) scales the model so that its largest absolute value
+equals the largest absolute data value. The largest of many noisy points lies above the true peak, so
+the scale is too large, and the fit compensates with a narrower line. This is a property of the
+estimator, not of the error estimate: no error bar centered on the fitted value can repair it, and
+the bias stays comparable to the scatter when the noise goes down. Measured on 300 data sets each
+(201 points, true width 1.3, the same data sets fitted with both settings; coverage of the nominal
+95 % `ci95` for position / width):
+
+| Line, peak-to-noise | autoscale | mean scale (true 1) | width bias | bias / scatter | coverage |
+|---|---|---|---|---|---|
+| derivative Gaussian, 6 | `'lsq'` | 1.004 | −0.001 | −0.02 | 0.94 / 0.95 |
+| derivative Gaussian, 6 | `'maxabs'` | 1.277 | −0.096 | −2.5 | 1.00 / 0.62 |
+| derivative Gaussian, 30 | `'lsq'` | 1.001 | −0.0001 | −0.02 | 0.93 / 0.96 |
+| derivative Gaussian, 30 | `'maxabs'` | 1.043 | −0.015 | −1.8 | 0.99 / 0.83 |
+| Lorentzian, 10 | `'lsq'` | 0.999 | −0.001 | −0.01 | 0.96 / 0.95 |
+| Lorentzian, 10 | `'maxabs'` | 1.122 | −0.147 | −1.9 | 0.98 / 0.22 |
+| Lorentzian, 50 | `'lsq'` | 1.000 | −0.0002 | −0.01 | 0.96 / 0.95 |
+| Lorentzian, 50 | `'maxabs'` | 1.015 | −0.020 | −1.0 | 0.98 / 0.46 |
+
+The position, which does not trade against the scale, is unbiased (its interval is too wide instead).
+`esfit` warns when uncertainties are computed with `'maxabs'`. Use the default `'lsq'` on measured
+data; `'maxabs'` is appropriate for noise-free curves.
+
 ## Stochastic trajectories — reproducibility
 
 `DiffusionPar` and `JumpPar` now expose a `seed: Optional[int]` field that
