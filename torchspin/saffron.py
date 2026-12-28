@@ -460,6 +460,15 @@ def _build_nuclear_subspaces(
     list of _NuclearSubspace
     """
     dtype = torch.complex128
+    if not shf_nuclei:
+        # No nuclei: a one-state nuclear space with zero Hamiltonian, so that the
+        # unmodulated echo comes out (the limit of vanishing couplings).  An
+        # empty list made the orientation loop add nothing and the signal was 0
+        # (4 pi with the product rule, the right value) (P19).
+        z = torch.zeros(1, 1, dtype=dtype, device=device)
+        return [_NuclearSubspace(Hnzx=z, Hnzy=z, Hnzz=z, Hhfx=z, Hhfy=z, Hhfz=z, Hnq=z,
+                                 Ix=z if is_endor else None, Iy=z if is_endor else None,
+                                 Iz=z if is_endor else None)]
     I_all = sys.I  # list of nuclear spins for shf nuclei (0-based indexing)
     I_shf = [I_all[i] for i in shf_nuclei]
 
@@ -1790,10 +1799,14 @@ def saffron(
                         # Build BlockL/BlockR by walking through intervals
                         blocks_l = []
                         blocks_r = []
+                        # Product rule: the subspace signals are multiplied, so
+                        # the pathway prefactor goes into the first one only
+                        # (the orientation weight is applied to the product).
+                        pf_ip = pf[ip] if (not opt.ProductRule or i_space == 0) else 1.0
                         if torch.is_tensor(prefactor):       # transition weight on the graph
-                            Left = pf[ip] * prefactor.to(dtype=dtype, device=device)
+                            Left = pf_ip * prefactor.to(dtype=dtype, device=device)
                         else:
-                            Left = torch.tensor(pf[ip] * prefactor, dtype=dtype, device=device)
+                            Left = torch.tensor(pf_ip * prefactor, dtype=dtype, device=device)
                         Right = torch.tensor(1.0, dtype=dtype, device=device)
                         i_block = 0
 
@@ -1877,11 +1890,24 @@ def saffron(
                         fl_inc = custom_pathways['idx_inc_l'][ip].tolist()
                         fr_inc = custom_pathways['idx_inc_r'][ip].tolist()
 
+                        # With the product rule the signal of each (pathway,
+                        # subspace) is kept apart, as for the predefined
+                        # sequences; this branch used to write into buffers
+                        # that only exist without it (KeyError or
+                        # UnboundLocalError, P19).
                         if opt.TimeDomain:
                             td_ = sf_evolve(inc_scheme_id, exp.nPoints, exp.dt,
                                             fl_inc, fr_inc, Ea, Eb, G_cust, D_cust,
                                             *mixing_args)
-                            total_td = total_td + td_
+                            if opt.ProductRule:
+                                pw_td[(ip, i_space)] = td_
+                            else:
+                                total_td = total_td + td_
+                        elif opt.ProductRule:
+                            sf_peaks(inc_scheme_id, pw_buff_re[(ip, i_space)],
+                                     pw_buff_im[(ip, i_space)], exp.dt,
+                                     fl_inc, fr_inc, Ea, Eb, G_cust, D_cust,
+                                     *mixing_args)
                         else:
                             sf_peaks(inc_scheme_id, buff_re, buff_im, exp.dt,
                                      fl_inc, fr_inc, Ea, Eb, G_cust, D_cust,
@@ -2040,5 +2066,14 @@ def saffron(
 # =====================================================================
 
 def _fdaxis(dt: float, n: int) -> np.ndarray:
-    """Frequency axis for FFT output (after fftshift), in MHz."""
-    return np.linspace(-0.5 / dt, 0.5 / dt, n, endpoint=False)
+    """Frequency axis for FFT output (after fftshift), in MHz.
+
+    ``(k - n // 2) / (n dt)``, the axis of ``fftshift(fft(...))`` and of
+    EasySpin's ``fdaxis``.  For an odd ``n`` (odd ``nPoints`` with an odd
+    ``Opt.ZeroFillFactor``) the former ``linspace(-1/(2 dt), 1/(2 dt), n)``
+    was half a bin too low everywhere and had no point at 0 (P19); for an even
+    ``n`` it is this axis and is kept, bit for bit.
+    """
+    if n % 2 == 0:
+        return np.linspace(-0.5 / dt, 0.5 / dt, n, endpoint=False)
+    return (np.arange(n) - n // 2) / (n * dt)

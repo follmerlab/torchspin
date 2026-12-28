@@ -733,3 +733,88 @@ def test_b188_easyspin_width_convention_conversion():
     c = 2 * math.sqrt(math.log(2))
     for off in (20., 60., 110.):
         assert _excite_ratio(off, 100. * c) == pytest.approx(math.exp(-(off / 100.) ** 2), rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# P19 (reviewer 3, minor): no nuclei, custom sequence with the product rule,
+# odd-length frequency axis
+# ---------------------------------------------------------------------------
+
+_P19_OPTS = [dict(), dict(TimeDomain=True), dict(ProductRule=True), dict(ProductRule=True, TimeDomain=True)]
+_P19_IDS = ['binned', 'td', 'binned-product', 'td-product']
+_P19_SEQS = [('2pESEEM', {}), ('3pESEEM', dict(T=.05)), ('4pESEEM', dict(T=.05)), ('HYSCORE', dict(nPoints=4)),
+             ('custom', dict(Flip=[1, 2], Inc=[1, 1], t=[.1, .1], tau=0.))]
+
+
+@pytest.mark.parametrize('opt', _P19_OPTS, ids=_P19_IDS)
+@pytest.mark.parametrize('seq, kw', _P19_SEQS, ids=[s for s, _ in _P19_SEQS])
+def test_p19_no_nuclei_gives_the_unmodulated_echo(seq, kw, opt):
+    """Without nuclei nothing modulates the echo: 1 per orientation, 4 pi for a
+    powder, which is also the limit of a vanishing hyperfine coupling."""
+    e = PulseExperiment(Sequence=seq, **{**dict(Field=350., dt=.02, nPoints=8, tau=.1), **kw})
+    o = SaffronOptions(GridSize=5, **opt)
+    y = np.asarray(saffron(SpinSystem(S=[.5], g=[2, 2, 2]), e, o)[1])
+    assert np.allclose(y, 4 * np.pi, rtol=1e-12, atol=0), y.ravel()[:2]
+    weak = np.asarray(saffron(SpinSystem(S=[.5], g=[2, 2, 2], Nucs=['1H'], A=[[1e-7] * 3]), e, o)[1])
+    assert np.allclose(weak, 4 * np.pi, rtol=1e-9, atol=0)
+
+
+def test_p19_no_nuclei_high_spin_and_endor():
+    e = PulseExperiment(Sequence='2pESEEM', Field=350., dt=.02, nPoints=8, tau=.1)
+    o = SaffronOptions(GridSize=5, TimeDomain=True)
+    y = np.asarray(saffron(SpinSystem(S=[1.], g=[2, 2, 2], D=[[100, 0]]), e, o)[1])
+    weak = np.asarray(saffron(SpinSystem(S=[1.], g=[2, 2, 2], D=[[100, 0]], Nucs=['1H'], A=[[1e-7] * 3]), e, o)[1])
+    assert np.abs(weak).min() > 1.
+    assert _rel(y, weak) < 1e-9
+    # Mims ENDOR without nuclei has no lines
+    e = PulseExperiment(Sequence='MimsENDOR', Field=350., tau=.1, Range=[10, 20], nPoints=50)
+    x, spc, _ = saffron(SpinSystem(S=[.5], g=[2, 2, 2], lwEndor=.1), e, SaffronOptions(GridSize=5))
+    assert spc.shape == (50,) and np.abs(spc).max() == 0.
+
+
+_P19_TWO = dict(S=[.5], g=[2, 2.1, 2.2], Nucs=['1H', '13C'], A=[[2, 3, 6.], [1, 1, 4.]])
+
+
+@pytest.mark.parametrize('custom', [
+    dict(Flip=[1, 2], Inc=[1, 1], t=[.1, .1], dt=.02, nPoints=16),
+    dict(Flip=[1, 1, 2, 1], Inc=[0, 1, 2, 0], t=[.08, 0, 0, .08], dt=[.02, .02], nPoints=[6, 6]),
+], ids=['two-pulse', 'hyscore-like'])
+def test_p19_custom_sequence_with_product_rule(custom):
+    """Without nucleus-nucleus couplings the product rule is exact for every
+    pathway: the same signal as the full nuclear space."""
+    e = PulseExperiment(Sequence='custom', Field=350., **custom)
+    s = SpinSystem(**_P19_TWO)
+    full = saffron(s, e, SaffronOptions(GridSize=7, TimeDomain=True))[1]
+    prod = saffron(s, e, SaffronOptions(GridSize=7, TimeDomain=True, ProductRule=True))[1]
+    assert _rel(prod, full) < 1e-12
+    binned = saffron(s, e, SaffronOptions(GridSize=7, ProductRule=True))[1]      # frequencies on a grid
+    assert _rel(binned, full) < 2e-2
+    # one nucleus and S > 1/2 as well
+    s1 = SpinSystem(S=[1.], g=[2, 2, 2], D=[[100, 0]], Nucs=['1H', '13C'], A=[[2, 3, 6.], [1, 1, 4.]])
+    full = saffron(s1, e, SaffronOptions(GridSize=5, TimeDomain=True))[1]
+    prod = saffron(s1, e, SaffronOptions(GridSize=5, TimeDomain=True, ProductRule=True))[1]
+    assert _rel(prod, full) < 1e-12
+
+
+@pytest.mark.parametrize('n, zff', [(65, 1), (33, 3), (64, 1), (65, 2), (32, 3)])
+def test_p19_frequency_axis_is_the_fft_axis(n, zff):
+    one = SpinSystem(S=[.5], g=[2, 2, 2], Nucs=['1H'], A=[[2, 2, 6.]])
+    dt = .02
+    info = saffron(one, PulseExperiment(Sequence='2pESEEM', Field=350., dt=dt, nPoints=n, tau=.1),
+                   SaffronOptions(GridSize=5, ZeroFillFactor=zff))[2]
+    N = n * zff
+    f = np.asarray(info['f'])
+    assert f.shape == (N,) == np.asarray(info['fd']).shape
+    ref = np.fft.fftshift(np.fft.fftfreq(N, dt))            # also EasySpin fdaxis: (k - fix(N/2))/(N dt)
+    assert np.abs(f - ref).max() < 1e-9 / (N * dt)          # old, odd N: half a bin, 0.5 / (N dt)
+    assert f[N // 2] == 0.0
+    if N % 2 == 0:                                           # even axes are unchanged, bit for bit
+        assert np.array_equal(f, np.linspace(-0.5 / dt, 0.5 / dt, N, endpoint=False))
+
+
+def test_p19_frequency_axis_2d_odd():
+    one = SpinSystem(S=[.5], g=[2, 2, 2], Nucs=['1H'], A=[[2, 2, 6.]])
+    info = saffron(one, PulseExperiment(Sequence='HYSCORE', Field=350., dt=[.02, .03], nPoints=[9, 8], tau=.1),
+                   SaffronOptions(GridSize=3, ZeroFillFactor=1))[2]
+    assert np.allclose(info['f1'], np.fft.fftshift(np.fft.fftfreq(9, .02)), rtol=0, atol=1e-12)
+    assert np.allclose(info['f2'], np.fft.fftshift(np.fft.fftfreq(8, .03)), rtol=0, atol=1e-12)
