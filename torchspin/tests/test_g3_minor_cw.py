@@ -568,3 +568,67 @@ def test_ordering_of_beta_alone_does_not_depend_on_the_phi_repair():
                                           np.eye(3)))[1]
     assert np.allclose(a, b, rtol=1e-12)
     assert a.sum() == pytest.approx(4 * math.pi, rel=1e-12)
+
+
+# ── R1-9: integrated intensity with looping transitions (documented, not fixed) ──
+
+def _field_sweep_integral_brute(S, D, E, nu_mhz, B, nt=64, sig=120.0):
+    """Integral over the field axis B (mT) of a powder field sweep, isotropic g = 2, without
+    a resonance search: at every field, sum over level pairs and orientations of
+    (chi-averaged perpendicular rate) x Gaussian(nu_ij - nu).  Integrating over B turns each
+    Gaussian into rate/|d nu_ij/dB| at its resonances, looping transitions included.
+    pepper's integral is 8 pi^2 times this orientation average."""
+    Sop = [torch.tensor(o) for o in _spin_ops(S)]
+    Dt = [-D / 3 + E, -D / 3 - E, 2 * D / 3]
+    H0 = sum(Dt[i] * Sop[i] @ Sop[i] for i in range(3))
+    c, wc = np.polynomial.legendre.leggauss(nt)
+    c, wc = (c + 1) / 2, wc / 2                                    # one octant (D2h)
+    phi = (np.arange(nt) + 0.5) * (math.pi / 2) / nt
+    C, PH = (a.ravel() for a in np.meshgrid(c, phi, indexing='ij'))
+    w = torch.tensor(np.repeat(wc, nt) / nt)
+    st = np.sqrt(1 - C ** 2)
+    zl = np.stack([st * np.cos(PH), st * np.sin(PH), C], axis=1)
+    xl = np.stack([C * np.cos(PH), C * np.sin(PH), -st], axis=1)
+    yl = np.cross(zl, xl)
+    op = lambda v: _BE * 2.0 * sum(torch.tensor(v[:, i])[:, None, None] * Sop[i] for i in range(3))
+    Mz, Mx, My = op(zl), op(xl), op(yl)
+    iu, ju = np.triu_indices(H0.shape[0], 1)
+    total = 0.0
+    for b in B:
+        Ev, V = torch.linalg.eigh(H0[None] + b * Mz)
+        rate = ((V.mH @ Mx @ V).abs() ** 2 + (V.mH @ My @ V).abs() ** 2) / 2
+        f = Ev[:, ju] - Ev[:, iu]
+        total += float((w[:, None] * rate[:, iu, ju]
+                        * torch.exp(-(f - nu_mhz) ** 2 / (2 * sig ** 2))).sum())
+    return total / (sig * math.sqrt(2 * math.pi)) * (B[1] - B[0])
+
+
+def _pepper_integral(S, D, E, rng, lw, grid, n=401):
+    from torchspin import pepper
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        x, y = pepper(SpinSystem(S=S, g=2.0, D=[D, E], lw=lw),
+                      Experiment(mwFreq=9.5, Range=list(rng), nPoints=n, Harmonic=0),
+                      Options(GridSize=grid))
+    return float(y.sum() * (x[1] - x[0]))
+
+
+def test_integrated_intensity_without_looping_transitions_is_exact():
+    """S = 1, D = 300 MHz: no looping transitions; pepper's integral is 8 pi^2 x brute force."""
+    B = np.linspace(250, 430, 401)
+    ref = 8 * math.pi ** 2 * _field_sweep_integral_brute(1.0, 300.0, 30.0, 9500.0, B, sig=40.0)
+    assert _pepper_integral(1.0, 300.0, 30.0, (250, 430), 3.0, [19, 4]) == pytest.approx(ref, rel=2e-3)
+
+
+def test_looping_transitions_lose_a_documented_share_of_the_intensity():
+    """KNOWN_LIMITATIONS, 'Looping transitions': S = 2, D = 6000, E = 600 MHz at 9.5 GHz keeps
+    0.90 of the integrated intensity at GridSize [19, 4] and 0.94 at [61, 4] (facets with a
+    knot where the transition does not resonate are dropped).  This test documents the size
+    of the loss; raise the lower bounds if partial facets are ever integrated."""
+    B = np.linspace(0, 900, 401)
+    ref = 8 * math.pi ** 2 * _field_sweep_integral_brute(2.0, 6000.0, 600.0, 9500.0, B)
+    r19 = _pepper_integral(2.0, 6000.0, 600.0, (0, 900), 15.0, [19, 4]) / ref
+    r61 = _pepper_integral(2.0, 6000.0, 600.0, (0, 900), 15.0, [61, 4]) / ref
+    assert 0.88 < r19 < 0.92, r19
+    assert 0.92 < r61 < 0.96, r61
+    assert r61 > r19
