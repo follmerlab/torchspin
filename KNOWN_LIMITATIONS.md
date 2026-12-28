@@ -1367,6 +1367,12 @@ its continued fraction early (with `Opt.Threshold=1e-10` EasySpin's own output
 moves by cosine 0.9979 / amplitude 1.069 and matches torchspin to cosine
 0.9999966, tested separately).
 
+**Lorentzian width in field sweeps: deliberate deviation from EasySpin (B166).** `Sys.lw(2)`
+in mT enters the Liouvillian as a rate in MHz. EasySpin converts with 28 MHz/mT for every
+system, which is right at g = 2.0006 only (requested 1.0 mT, obtained 0.87 mT at g = 2.3 and
+0.47 mT at g = 4.3). torchspin converts at the mean g of the system. At g = 2.006 the width
+differs from EasySpin's by 0.3 %.
+
 M–pS–pI symmetry basis (`MpSymm`; derived rule since the B114/B115 fix,
 replacing the empirical rule of 2026-09-02).  Without director tilt, and with
 an orienting potential that has only M = 0 terms, the Liouvillian conserves
