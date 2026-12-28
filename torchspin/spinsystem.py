@@ -1221,6 +1221,66 @@ class SpinSystem:
         n_pairs = sum(1 for _ in combinations(range(self.nNuclei), 2))
         return n_pairs > 0 and self.nn.shape[0] == 3 * n_pairs
 
+    # ------------------------------------------------------------------
+    # Serialization
+    # ------------------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        """Plain, JSON-serializable dict of the constructor fields.
+
+        ``SpinSystem.from_dict(sys.to_dict())`` rebuilds an equal system
+        (same stored tensors, same Hamiltonian).  Fields that are ``None``
+        and empty tensors are omitted; a field derived from an alternative input is given
+        through its source only (``D_`` rather than ``D``, ``A_`` rather
+        than ``A``).  Tensors become nested lists of float (detached, so the
+        dict does not carry autograd history); complex arrays (``H0Extra``
+        operators, complex ``initState``) are tagged
+        ``{"__complex__": {"real": ..., "imag": ...}}`` and tuples
+        ``{"__tuple__": [...]}``.
+
+        Returns
+        -------
+        dict
+            Field name -> value of plain Python types (``json.dumps`` works).
+
+        Raises
+        ------
+        TypeError
+            If a field holds a value that has no plain representation.
+
+        See Also
+        --------
+        from_dict, torchspin.easyspin_io.save_easyspin
+
+        Examples
+        --------
+        >>> sys = SpinSystem(S=1, D=[300.0, 30.0])
+        >>> SpinSystem.from_dict(sys.to_dict()).D.tolist() == sys.D.tolist()
+        True
+        """
+        from torchspin.easyspin_io import _jsonify
+        # Empty tensors (e.g. AFrame without nuclei) are the constructor's own
+        # default and are omitted: a plain [] would lose their shape.
+        return {k: _jsonify(v) for k, v in _init_kwargs(self).items()
+                if v is not None and not (torch.is_tensor(v) and v.numel() == 0)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'SpinSystem':
+        """Build a system from a dict made by :meth:`to_dict`.
+
+        Parameters
+        ----------
+        d : dict
+            Field name -> value, as returned by :meth:`to_dict` (possibly
+            after a JSON round trip).
+
+        Returns
+        -------
+        SpinSystem
+        """
+        from torchspin.easyspin_io import _unjsonify
+        return cls(**{k: _unjsonify(v) for k, v in d.items()})
+
     def get_lw(self) -> list[float]:
         """Return the line width as ``[GaussianFWHM, LorentzianFWHM]``.
 

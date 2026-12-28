@@ -552,7 +552,11 @@ def chili(
         Field axis in mT, shape (nPoints,).
     spec:
         EPR spectrum, shape (nPoints,). Harmonic 0 = absorption,
-        1 = first derivative (default), 2 = second derivative.
+        1 = first derivative (default), 2 = second derivative.  On the
+        autograd graph if fields of ``sys`` require grad (g, A, D, ee and
+        their frames, lw/lwpp, tcorr/Diff or their logarithms, weight; not
+        ``Potential``): exact first derivatives, for all parameters together
+        with one Lanczos run; no second derivatives.
     """
     if opt is None:
         opt = ChiliOptions()
@@ -566,10 +570,15 @@ def chili(
     # components × isotopologues (EasySpin compisoloop), weighted by Sys.weight·abundance
     from torchspin.isotopologues import expand_components
     components = expand_components(sys, getattr(opt, 'IsoCutoff', 1e-4) if opt is not None else 1e-4)
+    from torchspin.autograd import inputs_require_grad
+    grad = inputs_require_grad(sys, exp)
+    if grad:
+        from torchspin.chili_grad import chili_on_graph
     x_out, total = None, None
     for s_ in components:
-        x_out, y_ = chili_sle(s_, exp, sle_opt)
-        y_ = y_ * float(getattr(s_, 'weight', 1.0))
+        x_out, y_ = (chili_on_graph if grad else chili_sle)(s_, exp, sle_opt)
+        w = getattr(s_, 'weight', 1.0)
+        y_ = y_ * (w if torch.is_tensor(w) and w.requires_grad else float(w))
         total = y_ if total is None else total + y_
     return x_out, total
 

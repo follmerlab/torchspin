@@ -25,7 +25,7 @@ try:
     __version__ = _pkg_version("torchspin")
 except _PkgNotFound:
     # Editable install during development, or version metadata unavailable.
-    __version__ = "1.0.0+dev"
+    __version__ = "1.1.0+dev"
 
 # Idle OpenMP threads must sleep, not spin-wait (see torchspin/_omp.py and
 # docs/pitfalls.md, "Threads and performance"). This has to run before anything
@@ -61,8 +61,11 @@ from torchspin.constants import (BMAGN, BOLTZMANN, CLIGHT, EVOLT, GFREE, NMAGN, 
                                    ANGSTROM, DEGREE, BARN, MOLGAS)
 from torchspin.convspec import convspec
 from torchspin.eprload import eprload, eprload_info
+from torchspin.cwdata import CWData, load_cw
 from torchspin.eprsave import eprsave, eprsave_info
-from torchspin.esfit import esfit, FitOptions, FitResult
+from torchspin.esfit import esfit, FitOptions, FitResult, reduce_bounds
+from torchspin.fitstats import (profile_likelihood, residual_bootstrap,
+                                 effective_sample_size, correlation_corrected)
 from torchspin.experiment import Experiment, Options
 from torchspin.curry import curry
 from torchspin.fastmotion import fastmotion
@@ -83,7 +86,7 @@ from torchspin.ham_so import ham_so
 from torchspin.ham_zf import ham_zf, zfsframes
 from torchspin.hamsymm import hamsymm
 from torchspin.makespec import makespec
-from torchspin.pepper import pepper
+from torchspin.pepper import pepper, adaptive_grid_size
 from torchspin.gridcheck import GridConvergence, grid_convergence
 from torchspin.pepper_autograd import pepper_autograd
 from torchspin.rotations import erot
@@ -116,6 +119,7 @@ from torchspin.spinsystem import SpinSystem, nucspinrmv, nucspinkeep, nucspinadd
 # B104: the public isotopologues is the EasySpin port (all isotope combinations,
 # natural or custom abundances); spinsystem.isotopologues is a legacy helper
 from torchspin.isotopologues import isotopologues
+from torchspin.easyspin_io import save_easyspin, load_easyspin
 from torchspin.sigeq import sigeq
 from torchspin.fdaxis import fdaxis
 from torchspin.plegendre import plegendre
@@ -143,6 +147,8 @@ __all__ = [
     'pepper_autograd',
     # Core
     'SpinSystem',
+    'save_easyspin',
+    'load_easyspin',
     'nucspinrmv',
     'nucspinkeep',
     'nucspinadd',
@@ -167,7 +173,7 @@ __all__ = [
     'blochsteady',
     'BlochOptions',
     'pepper',
-    'grid_convergence',
+    'grid_convergence', 'adaptive_grid_size',
     'GridConvergence',
     'garlic',
     'fastmotion',
@@ -275,6 +281,8 @@ __all__ = [
     # Data I/O
     'eprload',
     'eprload_info',
+    'load_cw',
+    'CWData',
     'orca2torchspin',
     'OrcaData',
     # Pulse EPR
@@ -291,6 +299,11 @@ __all__ = [
     'esfit',
     'FitOptions',
     'FitResult',
+    'reduce_bounds',
+    'profile_likelihood',
+    'residual_bootstrap',
+    'effective_sample_size',
+    'correlation_corrected',
     # Batch simulation
     'batch_pepper',
     'batch_simulate',

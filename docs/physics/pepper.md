@@ -144,7 +144,9 @@ Which method to use, and what each costs, is in
 **Approximations.**
 
 - Rigid limit, with thermal or user-set populations.
-- Transitions are pre-selected by an intensity threshold, which drops weak transitions in both codes.
+- Transitions are pre-selected by an intensity threshold, which drops weak transitions. torchspin tests them at
+  every knot of the powder grid, EasySpin at a few fixed orientations (`Options.TransitionGrid`), so systems with
+  several nuclei keep intensity that EasySpin loses.
 - Strain widths are linear in each strain parameter.
 - AStrain uses EasySpin's effective-mI labels, fixed per level index
   ([§ AStrain](../../KNOWN_LIMITATIONS.md#astrain--easyspins-effective-mi-model-followed-deliberately-0925)).

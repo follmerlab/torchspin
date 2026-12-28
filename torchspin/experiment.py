@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import warnings
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
@@ -229,6 +230,52 @@ class Experiment:
     Orientations: Optional[object] = None        # (N, 2) [phi, theta] (rad), molecular frame; pepper, orisel
     OrientationWeights: Optional[object] = None  # (N,) weights, fraction of the sphere (default 1/N); pepper only
 
+    def to_dict(self) -> dict:
+        """Plain, JSON-serializable dict of the fields.
+
+        ``Experiment.from_dict(exp.to_dict())`` rebuilds an equal experiment.
+        ``None`` fields are omitted; ``Range``/``mwRange`` are omitted when
+        they were derived from ``CenterSweep``/``mwCenterSweep``.  Arrays
+        become nested lists, tuples ``{"__tuple__": [...]}``.
+
+        Returns
+        -------
+        dict
+
+        Raises
+        ------
+        TypeError
+            For a callable ``Ordering``, which has no plain representation.
+        """
+        from dataclasses import fields as _fields
+        from torchspin.easyspin_io import _jsonify
+        d = {}
+        for f in _fields(self):
+            v = getattr(self, f.name)
+            if v is None:
+                continue
+            if f.name == 'Range' and self.CenterSweep is not None:
+                continue
+            if f.name == 'mwRange' and self.mwCenterSweep is not None:
+                continue
+            d[f.name] = _jsonify(v)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'Experiment':
+        """Build an experiment from a dict made by :meth:`to_dict`.
+
+        Parameters
+        ----------
+        d : dict
+
+        Returns
+        -------
+        Experiment
+        """
+        from torchspin.easyspin_io import _unjsonify
+        return cls(**{k: _unjsonify(v) for k, v in d.items()})
+
     @property
     def is_freq_swept(self) -> bool:
         """True when Field and mwRange are both set (frequency-swept mode)."""
@@ -284,6 +331,11 @@ class Experiment:
                 raise ValueError("Experiment.Range[1] must be larger than Range[0].")
             if self.mwFreq is None or self.mwFreq <= 0:
                 raise ValueError("mwFreq must be positive (GHz) for field-swept mode.")
+            if self.mwFreq > 3000:
+                warnings.warn(f"Experiment.mwFreq is in GHz; {float(self.mwFreq):g} looks like MHz or Hz.", stacklevel=3)
+            elif self.Range is not None and 71.44773 * self.mwFreq < 0.3 * self.Range[0]:
+                warnings.warn(f"Experiment.Range is in mT; at {float(self.mwFreq):g} GHz the range starts at g = "
+                              f"{71.44773 * float(self.mwFreq) / float(self.Range[0]):.2g}. Is it in gauss?", stacklevel=3)
         if self.Temperature is not None:
             # B102: pepper and salt used to treat T <= 0 as infinite temperature
             # (no Boltzmann factor) while garlic raised
@@ -451,7 +503,11 @@ class Options:
         (``N_coarse >= 2``, ``N_interp >= 1``).  The default gives 73 fine
         knots; increase ``N_coarse`` for strongly anisotropic or narrow-line
         spectra (:func:`~torchspin.grid_convergence` checks
-        convergence).
+        convergence).  ``'adaptive'`` (pepper only): start from the default
+        and refine until the knots resolve the resonance positions or the
+        spectrum changes by less than 1 % of its maximum; costs a second
+        simulation or more where the default is too coarse, and warns if the
+        finest grid (181 knots, at most 8000 orientations) is not enough.
     GridSymmetry : str, default 'auto'
         Symmetry of the powder grid, i.e. which part of the sphere is
         sampled.  ``'auto'`` or ``''``: the symmetry of the spin Hamiltonian
@@ -485,6 +541,12 @@ class Options:
         pepper's matrix method that is 96 orientations per batch at
         dimension 36 and 24 at dimension 72.  ``1`` processes orientations
         one at a time (debugging, low memory).
+    TransitionGrid : {'powder', 'easyspin'}, default 'powder'
+        pepper's matrix and hybrid methods: orientations at which transitions
+        are tested against ``Threshold`` before the simulation.  ``'powder'``:
+        every knot of the powder grid.  ``'easyspin'``: EasySpin's fixed grid
+        of a few orientations, which loses transitions of systems with several
+        nuclei; for comparisons with EasySpin.
     EquivalentNuclei : bool, default True
         pepper, ``Method='matrix'``: nuclei with the same isotope, hyperfine
         tensor and frame, and without quadrupole coupling, enter the
@@ -606,8 +668,8 @@ class Options:
     ------
     ValueError
         On construction, if ``Method`` or ``AccumMethod`` is not one of the
-        accepted names; ``GridSize`` is not an integer ``>= 2`` or a list
-        ``[N_coarse >= 2, N_interp >= 1]``; ``PaddingMultiplier`` is not a
+        accepted names; ``GridSize`` is not an integer ``>= 2``, a list
+        ``[N_coarse >= 2, N_interp >= 1]`` or ``'adaptive'``; ``PaddingMultiplier`` is not a
         finite number ``>= 0``; or ``GridSymmetry`` is not ``'auto'``, ``''``
         or one of the grid symmetries listed above.
 
@@ -637,11 +699,12 @@ class Options:
     AccumMethod: Optional[str] = None
     Accuracy: float = 1e-12
     MaxIterations: int = 15
-    GridSize: Union[int, List[int]] = field(default_factory=lambda: [19, 4])
+    GridSize: Union[int, List[int], str] = field(default_factory=lambda: [19, 4])
     GridSymmetry: str = 'auto'
     Threshold: float = 1e-4
     Verbosity: int = 0
     BatchSize: Optional[int] = None
+    TransitionGrid: str = 'powder'    # pepper: orientations for the transition pre-selection ('powder' or 'easyspin')
     EquivalentNuclei: bool = True     # pepper matrix method: simulate sets of equivalent nuclei as total-spin blocks (see docstring)
     Sites: Optional[list] = None      # crystal sites to include (1-based), EasySpin Opt.Sites
     separate: str = ''                # '', 'components', 'transitions', 'orientations', 'sites' (see docstring)
@@ -661,6 +724,9 @@ class Options:
     @property
     def grid_size_coarse(self) -> int:
         """Coarse grid knot count (N_coarse from GridSize)."""
+        if self.GridSize == 'adaptive':
+            raise ValueError("Options.GridSize='adaptive' is supported by pepper only; give an integer or "
+                             "[N_coarse, N_interp] (torchspin.adaptive_grid_size finds one).")
         if isinstance(self.GridSize, (list, tuple)):
             return int(self.GridSize[0])
         return int(self.GridSize)
@@ -682,8 +748,13 @@ class Options:
             raise ValueError(
                 f"Options.AccumMethod must be None, 'binning', 'linear' or 'explicit'; got '{self.AccumMethod}'."
             )
-        # Validate GridSize — accept int or [N_coarse, N_interp]
-        if isinstance(self.GridSize, (list, tuple)):
+        if self.TransitionGrid not in ('powder', 'easyspin'):
+            raise ValueError(f"Options.TransitionGrid must be 'powder' or 'easyspin'; got {self.TransitionGrid!r}.")
+        # Validate GridSize — accept int, [N_coarse, N_interp] or 'adaptive'
+        if isinstance(self.GridSize, str):
+            if self.GridSize != 'adaptive':
+                raise ValueError(f"GridSize must be an int N, [N_coarse, N_interp] or 'adaptive'; got {self.GridSize!r}.")
+        elif isinstance(self.GridSize, (list, tuple)):
             if len(self.GridSize) < 1 or len(self.GridSize) > 2:
                 raise ValueError(
                     "GridSize must be an int N or a two-element list [N_coarse, N_interp]."

@@ -19,6 +19,7 @@ input requires grad.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import math
 import threading
@@ -983,6 +984,192 @@ def _interp_slot(vals: np.ndarray, symmetry: str, N_c: int, N_f: int,
     return _interp_grid(vals, symmetry, N_c, N_f)
 
 
+_COARSE_GRID_LIMIT = 0.28
+
+
+@functools.lru_cache(maxsize=32)
+def _nested_grid(symmetry: str, N: int):
+    """The grid that keeps every 2nd or 3rd knot of ``sphgrid(symmetry, N)``: its knot count, its
+    unit vectors, those of the full grid, the indices of its knots in the full grid and the step.
+    ``None`` when there is no such grid."""
+    step = next((k for k in (2, 3) if (N - 1) % k == 0), None)
+    if step is None or (N - 1) // step < 3:
+        return None
+    M = (N - 1) // step + 1
+    vc, vf = (torch.as_tensor(v if v.shape[0] == 3 else v.T) for v in (sphgrid(symmetry, n)[3] for n in (M, N)))
+    cosines, idx = (vc.T @ vf).max(dim=1)
+    if float(cosines.min()) < 1 - 1e-10:
+        return None
+    return M, vc, vf, idx.numpy(), step
+
+
+def _grid_miss(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm, stop_at: float = np.inf) -> float:
+    """How far the resonance positions are from what the knots of the powder grid resolve (B144);
+    above 1 the grid is probably too coarse.
+
+    Every slot is interpolated from every 2nd (or 3rd) knot and compared with the knots left out.
+    The largest miss inside the field range, over the peak-to-peak width of the line there and
+    scaled to a step of two knots (cubic interpolation: step**4), is the criterion.  It measures
+    the interpolation error itself, not the field step between knots, which says little (see
+    ``torchspin.gridcheck``).  Over 423 random systems (S = 1/2 to 5/2, with and without strain) on the
+    default grid, one value above 1 was for a spectrum less than 1 % wrong, and three spectra more than
+    3 % wrong (at most 7.3 % of the maximum) stayed below 1.
+    """
+    nested = _nested_grid(symmetry, N)
+    if nested is None or not slot_B:
+        return 0.0
+    M, vc, vf, idx, step = nested
+    peak = [np.nanmax(np.abs(i)) if np.isfinite(i).any() else 0.0 for i in slot_I]
+    width0 = fwhm[0] / 1.17741 + fwhm[1] / 1.73205
+    limit = _COARSE_GRID_LIMIT * (step / 2) ** 4
+    worst = 0.0
+    for k, B in enumerate(slot_B):
+        if peak[k] < 0.05 * max(peak):
+            continue
+        inside = (B >= x_range[0]) & (B <= x_range[1])
+        if not inside.any():
+            continue
+        B_i = _interp_slot(B[idx], symmetry, M, N, vc, vf)
+        if B_i is None:
+            continue
+        width = width0 if slot_W is None else np.hypot(width0, np.nan_to_num(slot_W[k]) / 1.17741)
+        miss = np.where(inside, np.abs(B_i - B) / (limit * width), 0.0)
+        worst = max(worst, float(np.nanmax(miss, initial=0.0)))
+        if worst > stop_at:
+            break
+    return worst
+
+
+# While pepper looks for the grid of GridSize='adaptive': list that collects _grid_miss values
+_GRID_PROBE: contextvars.ContextVar = contextvars.ContextVar('torchspin_grid_probe', default=None)
+
+
+def _warn_coarse_grid(slot_B, slot_I, slot_W, symmetry: str, N: int, x_range, fwhm) -> None:
+    """Warn when :func:`_grid_miss` finds the powder grid too coarse (B144).  The text does not
+    depend on the parameters, so a fit shows it once."""
+    probe = _GRID_PROBE.get()
+    if probe is not None:
+        probe.append((_grid_miss(slot_B, slot_I, slot_W, symmetry, N, x_range, fwhm), symmetry))
+        return
+    if _grid_miss(slot_B, slot_I, slot_W, symmetry, N, x_range, fwhm, stop_at=1.0) > 1.0:
+        warnings.warn(
+            f"pepper: the powder grid (GridSize [{N}, ...]) is probably too coarse for this spin system and "
+            f"linewidth, and the spectrum may be wrong by several percent or more. Increase the first number of "
+            f"Options.GridSize (e.g. [{2 * N - 1}, 4] or [{5 * N - 4}, 4]), or use GridSize='adaptive', and check with "
+            "torchspin.grid_convergence. "
+            "If refining does not help, energy levels cross between knots: see KNOWN_LIMITATIONS.md, B135.",
+            stacklevel=4)
+
+
+# GridSize='adaptive': coarse knots tried in turn, the largest number of orientations, the
+# _grid_miss below which a grid is accepted at once, and the change of the spectrum from one grid
+# to the next (relative to its maximum) below which the finer one is accepted
+_ADAPTIVE_KNOTS = (19, 31, 61, 91, 121, 181)
+_ADAPTIVE_MAX_ORIENTATIONS = 8000
+_ADAPTIVE_MISS = 0.2
+_ADAPTIVE_CHANGE = 0.01
+# list that collects the grids chosen (adaptive_grid_size)
+_GRID_CHOICES: contextvars.ContextVar = contextvars.ContextVar('torchspin_grid_choices', default=None)
+
+
+def _pepper_adaptive(sys: SpinSystem, exp: Experiment, opt: Options) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`_pepper_single` with ``GridSize='adaptive'``.
+
+    Starts from the default grid. A grid whose knots resolve the resonance positions
+    (:func:`_grid_miss`) is accepted without a second simulation; otherwise the grid is refined
+    until the spectrum stops changing."""
+    from dataclasses import replace
+    previous, change = None, None
+    for k, N in enumerate(_ADAPTIVE_KNOTS):
+        token = _GRID_PROBE.set([])
+        try:
+            B, spec = _pepper_single(sys, exp, replace(opt, GridSize=[N, 4]))
+            probe = _GRID_PROBE.get()
+        finally:
+            _GRID_PROBE.reset(token)
+        done = not probe or max(m for m, _ in probe) <= _ADAPTIVE_MISS      # no probe: no powder grid
+        if not done and previous is not None and previous[1].shape == spec.shape and torch.equal(previous[0], B):
+            change = float((spec - previous[1]).abs().max() / spec.abs().max().clamp_min(1e-300))
+            done = change <= _ADAPTIVE_CHANGE
+        if done:
+            break
+        if k + 1 == len(_ADAPTIVE_KNOTS) or \
+                len(sphgrid(probe[0][1], _ADAPTIVE_KNOTS[k + 1])[0]) > _ADAPTIVE_MAX_ORIENTATIONS:
+            if change is None or change > 3 * _ADAPTIVE_CHANGE:
+                warnings.warn(
+                    "pepper: GridSize='adaptive' stopped at its finest grid before the spectrum had settled; it may "
+                    "be wrong by several percent. Check with torchspin.grid_convergence and an explicit GridSize. "
+                    "Where energy levels cross between knots, refining helps only slowly: see KNOWN_LIMITATIONS.md, "
+                    "B135.", stacklevel=3)
+            break
+        previous = (B, spec)
+    choices = _GRID_CHOICES.get()
+    if choices is not None:
+        choices.append(N)
+    return B, spec
+
+
+def _detached(obj):
+    """Copy of a spin system or experiment (or a list of them) with its tensors off the graph."""
+    import copy
+
+    def strip(v):
+        if torch.is_tensor(v):
+            return v.detach()
+        if isinstance(v, dict):
+            return {k: strip(u) for k, u in v.items()}
+        if type(v) in (list, tuple):
+            return type(v)(strip(u) for u in v)
+        return v
+    if isinstance(obj, (list, tuple)):
+        return [_detached(o) for o in obj]
+    out = copy.copy(obj)
+    for name, v in vars(obj).items():
+        object.__setattr__(out, name, strip(v))
+    return out
+
+
+def adaptive_grid_size(sys, exp: Experiment, opt: Optional[Options] = None) -> list:
+    """The powder grid ``GridSize='adaptive'`` chooses for a simulation, as ``[N, 4]``.
+
+    Use it to keep the grid fixed over several simulations, for example inside a model function
+    for :func:`~torchspin.esfit`: a grid that changes from one evaluation to the next makes the
+    spectrum jump. (A fit of ``pepper`` with ``p0['Opt'] = Options(GridSize='adaptive')`` does this
+    by itself.)
+
+    Parameters
+    ----------
+    sys : SpinSystem or list of SpinSystem
+        As for :func:`pepper`; for several components or isotopologues the finest grid any of them needs.
+    exp : Experiment
+        As for :func:`pepper`.
+    opt : Options, optional
+        Options of the simulation; ``GridSize`` is ignored.
+
+    Returns
+    -------
+    list of int
+        ``[N, 4]``, at least ``[19, 4]``.
+
+    Examples
+    --------
+    >>> from torchspin import SpinSystem, Experiment, adaptive_grid_size
+    >>> exp = Experiment(mwFreq=9.5, Range=[250, 360], nPoints=1024)
+    >>> adaptive_grid_size(SpinSystem(S=0.5, g=[2.05, 2.05, 2.25], lwpp=2.0), exp)
+    [19, 4]
+    >>> adaptive_grid_size(SpinSystem(S=0.5, g=[2.05, 2.05, 2.25], Nucs='63Cu',
+    ...                               A=[50, 50, 600], lwpp=0.4), exp)[0] > 19
+    True
+    """
+    from dataclasses import replace
+    token = _GRID_CHOICES.set([])
+    try:
+        pepper(_detached(sys), _detached(exp), replace(opt if opt is not None else Options(), GridSize='adaptive'))
+        return [max(_GRID_CHOICES.get(), default=_ADAPTIVE_KNOTS[0]), 4]
+    finally:
+        _GRID_CHOICES.reset(token)
+
+
 def _facets(symmetry: str, N: int, theta_sym: torch.Tensor, ordering=None):
     """(tri_idx or None, facet weights summing to 4π) for projection/summation.
 
@@ -1180,20 +1367,37 @@ def _finish_field_sweep(spec: torch.Tensor, x: torch.Tensor, dx: float, exp,
     return out[0] if spec.ndim == 1 else torch.stack(out)
 
 
+def _selection_fields(field_range):
+    """Fields besides the center at which transitions are pre-selected: 1/6 and 5/6 of the range."""
+    lo, hi = float(field_range[0]), float(field_range[1])
+    return tuple(lo + f * (hi - lo) for f in (1 / 6, 5 / 6))
+
+
 def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=False, zeeman_ho=None,
-                     zero_field=False):
-    """EasySpin resfields transition pre-selection: transition rates of all level
-    pairs at the center field on a small D2h grid (TPSGridSize 4); keep the pairs
-    whose maximum rate reaches Opt.Threshold × the largest; pure nuclear
-    transitions are dropped when the hyperfine interaction is weak
-    (HFIStrength = max|A|·(I+1/2)/ν < 0.5).  Returns a list of (u, v) pairs.
+                     zero_field=False, knots=None, fields=()):
+    """Transition pre-selection: transition rates of all level pairs at the center
+    field; keep the pairs whose maximum rate over the orientations reaches
+    Opt.Threshold × the largest; pure nuclear transitions are dropped when the
+    hyperfine interaction is weak (HFIStrength = max|A|·(I+1/2)/ν < 0.5).
+    Returns a list of (u, v) pairs.
+
+    Orientations: EasySpin resfields' small D2h grid (TPSGridSize 4) and, unless
+    ``Options.TransitionGrid = 'easyspin'``, every knot ``(phi, theta)`` of the
+    powder grid (``knots``).  Pairs are labeled by energy order, so where the
+    nuclear levels reorder a pair can be strong at a few knots only; the small
+    grid alone misses it, and its intensity is lost on every powder grid (B135).
+    Levels can also reorder between the center field and the resonance, so the
+    knots are tested at the further ``fields`` (mT) as well.
+
     With ``zeeman_ho`` (Options.QuadraticZeeman) the eigenvectors are those of the
     full H(B_center) including B² n·G2·n + B³ G3[n,n,n].
 
     ``zero_field`` (B_center = 0, Options.ZeroField): the rates are summed over
     degenerate level clusters before the maximum and the threshold, and the
     pairs returned are the cluster labels of :func:`resfreqs_batch`
-    (first level of each cluster)."""
+    (first level of each cluster); the levels do not depend on the orientation
+    there, so the small grid is enough."""
+    from torchspin._linalg import eigh
     from torchspin.excitation import excitation_geometry, exp_mw_mode
     thr = float(opt.Threshold)
     n = H0.shape[0]
@@ -1202,32 +1406,39 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     if zero_field:
         return _preselect_pairs_zero_field(H0, mux, muy, muz, sys, exp, thr)
     phi_t, theta_t, _, _ = sphgrid('D2h', 4)
+    todo = [(float(B_center), phi_t, theta_t)]
+    if knots is not None and opt.TransitionGrid == 'powder':
+        phi_k, theta_k = knots[0].detach().to(phi_t), knots[1].detach().to(theta_t)
+        todo = [(float(B_center), torch.cat([phi_t, phi_k]), torch.cat([theta_t, theta_k]))]
+        todo += [(float(b), phi_k, theta_k) for b in fields]
     geom = excitation_geometry(exp_mw_mode(exp))
-    Ex, Ey, Ez = -mux, -muy, -muz
     dev = H0.device
+    H0, E = H0.detach(), -torch.stack([mux, muy, muz]).detach()
     max_rate = torch.zeros(n, n, dtype=torch.float64, device=dev)
-    for ph, th in zip(phi_t.tolist(), theta_t.tolist()):
-        st, ct, sp, cp = math.sin(th), math.cos(th), math.sin(ph), math.cos(ph)
-        muzL = st * (cp * mux + sp * muy) + ct * muz
-        H_c = H0 - float(B_center) * muzL
+    chunk = max(8, 2_000_000 // (n * n))
+    for B, ph, th in ((b, p, t) for b, ps, ts in todo for p, t in zip(ps.split(chunk), ts.split(chunk))):
+        st, ct, sp, cp = torch.sin(th), torch.cos(th), torch.sin(ph), torch.cos(ph)
+        zL = torch.stack([st * cp, st * sp, ct], dim=1)
+
+        def along(v):
+            return torch.einsum('ok,kij->oij', v.to(dev, E.dtype), E)
+        EzL = along(zL)
+        H_c = H0 + B * EzL
         if zeeman_ho is not None:
             from torchspin.ham_ezho import project_field_nonlinear_zeeman
-            Q2, Q3 = project_field_nonlinear_zeeman(
-                zeeman_ho, torch.tensor([[st * cp, st * sp, ct]], dtype=torch.float64))
-            if Q2 is not None:
-                H_c = H_c + float(B_center) ** 2 * Q2[0].to(device=dev, dtype=H_c.dtype)
-            if Q3 is not None:
-                H_c = H_c + float(B_center) ** 3 * Q3[0].to(device=dev, dtype=H_c.dtype)
-        _, V = torch.linalg.eigh(H_c)
-        Exy = cp * Ex + sp * Ey
+            Q2, Q3 = project_field_nonlinear_zeeman(zeeman_ho, zL)
+            for power, Q in ((2, Q2), (3, Q3)):
+                if Q is not None:
+                    H_c = H_c + B ** power * Q.detach().to(device=dev, dtype=H_c.dtype)
+        V = eigh(H_c)[1]
+        Vh = V.mH
         if geom.parallel:
-            EzL = st * Exy + ct * Ez
-            rate = (V.conj().T @ EzL @ V).abs() ** 2
+            rate = (Vh @ EzL @ V).abs() ** 2
         else:
-            EyL = -sp * Ex + cp * Ey
-            ExL = ct * Exy - st * Ez
-            rate = ((V.conj().T @ ExL @ V).abs() ** 2 + (V.conj().T @ EyL @ V).abs() ** 2) / 2
-        max_rate = torch.maximum(max_rate, rate.real.to(torch.float64))
+            xL = torch.stack([ct * cp, ct * sp, -st], dim=1)
+            yL = torch.stack([-sp, cp, torch.zeros_like(sp)], dim=1)
+            rate = ((Vh @ along(xL) @ V).abs() ** 2 + (Vh @ along(yL) @ V).abs() ** 2) / 2
+        max_rate = torch.maximum(max_rate, rate.amax(dim=0).to(torch.float64))
     keep = torch.triu(torch.ones(n, n, dtype=torch.bool, device=dev), diagonal=1)
     if sys.nNuclei > 0:
         nu = float(exp.mwFreq) * 1e3 if not freq_sweep else 1e9   # MHz (frequency sweeps: no exclusion)
@@ -1751,7 +1962,11 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
     # Inputs on the autograd graph: run the differentiable forward path, as
     # garlic does, instead of returning a silently detached spectrum.
     from torchspin.autograd import inputs_require_grad
+    adaptive = opt_.GridSize == 'adaptive'
     if inputs_require_grad(sys_or_list, exp):
+        if adaptive:                                 # the grid is chosen off the graph
+            from dataclasses import replace
+            opt_ = replace(opt_, GridSize=adaptive_grid_size(sys_or_list, exp, opt_))
         from torchspin.pepper_autograd import pepper_autograd
         try:
             return pepper_autograd(sys_or_list, exp, opt_)
@@ -1786,7 +2001,7 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
             )
         spec = None
         for wb, sys_b in blocks:
-            B_out, sb = _pepper_single(sys_b, exp, opt_)
+            B_out, sb = (_pepper_adaptive if adaptive else _pepper_single)(sys_b, exp, opt_)
             spec = wb * sb if spec is None else spec + wb * sb
         rows.append(w * spec)
     if str(getattr(opt_, 'separate', '')) in ('components', 'transitions', 'orientations', 'sites'):
@@ -2044,13 +2259,8 @@ def _pepper_single(
     _post_thr = 0.0 if _trans_all else float(opt.Threshold)
     if _user_pairs is not None:
         _pairs_sel = _user_pairs
-    elif zero_field:
-        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt, 0.0, freq_sweep=True,
-                                      zero_field=True) if not str(opt.Method).startswith('perturb') else None
     else:
-        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt,
-                                      float(exp.Field) if freq_sweep else 0.5 * (exp.Range[0] + exp.Range[1]),
-                                      freq_sweep=freq_sweep, zeeman_ho=_zho) if not str(opt.Method).startswith('perturb') else None
+        _pairs_sel = None                       # selected below, once the powder grid is known
 
     # Opt.separate='transitions': one spectrum row per transition slot (EasySpin
     # nSpectra = nTransitions).  Rows are collected per slot by _acc and, for the
@@ -2201,6 +2411,12 @@ def _pepper_single(
     theta_arr   = theta_arr.to(device)
     weights_arr = weights_arr.to(device)
 
+    if _user_pairs is None and not str(opt.Method).startswith('perturb') and user_ori is None:
+        _B_sel = 0.0 if zero_field else float(exp.Field) if freq_sweep else 0.5 * (exp.Range[0] + exp.Range[1])
+        _pairs_sel = _preselect_pairs(*_ham_ops(), ham_sys, exp, opt, _B_sel, freq_sweep=freq_sweep, zeeman_ho=_zho,
+                                      zero_field=zero_field, knots=(phi_arr, theta_arr),
+                                      fields=() if freq_sweep else _selection_fields(exp.Range))
+
     if opt.Verbosity >= 1:
         print(f"pepper: {n_orient} orientations, grid '{grid_sym}', N={opt.GridSize}")
 
@@ -2245,6 +2461,9 @@ def _pepper_single(
     if freq_sweep:
         lw_effective = [float(v) / 1e3 for v in lw_effective]   # Sys.lw in MHz → GHz axis
         mw_phase = -mw_phase                                      # EasySpin: mwPhase negated for frequency sweeps
+    # line width for the check of the powder grid: Sys.lw, field modulation, at least two points
+    _grid_fwhm = (max(float(lw_effective[0]) + float(getattr(exp, 'ModAmp', 0.0) or 0.0),
+                      2.0 * abs(exp.Range[1] - exp.Range[0]) / max(exp.nPoints - 1, 1)), float(lw_effective[1]))
 
     def _strain_bins(x_, pos, fwhm, amp, min_fwhm):
         """Per-line strain template: Gaussian (EasySpin strains) or, with
@@ -2580,6 +2799,8 @@ def _pepper_single(
 
         do_interp_s = (N_interp > 1) and (nfKnots != N_coarse) and (n_orient > 1)
         if do_interp_s:
+            if not zero_field:
+                _warn_coarse_grid(slot_B, slot_I, slot_W, grid_sym, N_coarse, exp.Range, _grid_fwhm)
             _, theta_fine_s, _, vecs_fine_s = sphgrid(grid_sym, nfKnots)
             vecs_sym_f_s = vecs_fine_s if vecs_fine_s.shape[0] == 3 else vecs_fine_s.T
             theta_final = theta_fine_s
@@ -2743,6 +2964,8 @@ def _pepper_single(
                     all_B_res, all_intens, all_widths, all_pairs, n_orient
                 )
                 slot_B, slot_I, slot_W = _filter_slots(slot_B, slot_I, slot_W, _post_thr)
+                if not zero_field:
+                    _warn_coarse_grid(slot_B, slot_I, slot_W, grid_sym, N_coarse, exp.Range, _grid_fwhm)
                 if use_proj:
                     # SOPHE triangle/zone projection: each facet contributes a
                     # tent/rect density → smooth spectrum without quantization noise.

@@ -48,7 +48,7 @@ from torch.func import jacfwd
 from . import units as _u
 from ._linalg import eigvalsh_gauge
 from ._operators import dn_operators
-from .ddn import _g_from, _hamiltonian_cm, zeeman_operators
+from .ddn import _g_from, _hamiltonian_cm, spin_hamiltonian, zeeman_operators
 from .ddnmag import MAG_CONSTANTS, MagConstants, _chi_to_si, _m_factor, moment_core
 from .grids import OrientationGrid, gauss_hemisphere
 
@@ -223,6 +223,8 @@ class Context:
         if kw:
             raise TypeError(f"model returned unexpected keywords: {sorted(kw)}")
         self._mu = self._E = self._g = None
+        self.p = None                                               # the named parameters (JointFit.context)
+        self._kw = {k: v for k, v in kwargs.items() if k != "k"}
 
     @property
     def mu(self) -> torch.Tensor:
@@ -470,9 +472,16 @@ _SYM = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
 
 @dataclass
 class Spectrum(Dataset):
-    """A CW EPR powder spectrum simulated by :func:`torchspin.pepper_autograd` from the ground-doublet g.
+    """A CW EPR powder spectrum simulated by :func:`torchspin.pepper_autograd` from the ligand-field model.
 
-    Only g carries the model parameters into the spectrum.
+    The model gives g of the ground doublet, or g and D of the ground spin multiplet (``spin``).  Hyperfine
+    couplings, line widths and the like come from ``system`` and can be fit parameters too::
+
+        params += [FitParameter('Apar', 550., 300., 700.), FitParameter('width', 2., 0.3, 10.)]
+        Spectrum(exp, opt, y, system=lambda p: dict(Nucs='63Cu', A=torch.stack([60 + 0*p['Apar']]*2 + [p['Apar']]),
+                                                    lw=torch.stack([p['width'], 0*p['width']])))
+
+    Parameters that only ``system`` uses still reach ``model(p)``, which can ignore them.
 
     Parameters
     ----------
@@ -484,24 +493,58 @@ class Spectrum(Dataset):
         Observed spectrum.
     sigma_ : float or sequence of float, default 1.0
         Uncertainty per point.
-    system : dict, default {}
+    system : dict or callable, default {}
         Extra :class:`torchspin.SpinSystem` keywords (``Nucs``, ``A`` in MHz,
-        ``lw`` in mT, ...); ``S`` and ``g`` come from the model (setting them
+        ``lw`` in mT, ...), or a function of the dict of named parameters (0-d
+        tensors) that returns them, built with torch operations.  ``S``, ``g``
+        (and ``D`` with ``spin='ground'``) come from the model (setting them
         raises ``ValueError``).
     scale : float or 'auto', default 'auto'
         Amplitude: ``'auto'`` fits it analytically (least-squares
         projection, differentiated exactly), a float fixes it.
     name : str, default 'spectrum'
+    spin : {'doublet', 'ground'}, default 'doublet'
+        Effective spin 1/2 of the lowest doublet, or the ground multiplet with
+        its g and D (:func:`torchspin.lft.ddn.spin_hamiltonian`; for S >= 1).
     """
 
     experiment: object
     options: object
     spectrum: Sequence[float]
     sigma_: float | Sequence[float] = 1.0
-    system: dict = _dc_field(default_factory=dict)
+    system: dict | Callable = _dc_field(default_factory=dict)
     scale: float | str = "auto"
     name: str = "spectrum"
+    spin: str = "doublet"
     forward_ad = False
+
+    def __post_init__(self):
+        if self.spin not in ("doublet", "ground"):
+            raise ValueError(f"Spectrum.spin must be 'doublet' or 'ground', got {self.spin!r}")
+
+    @property
+    def only_g(self) -> bool:
+        """Whether g of the doublet is all that depends on the parameters."""
+        return self.spin == "doublet" and not callable(self.system)
+
+    def _fields(self, ctx) -> tuple[float, dict]:
+        """(S, SpinSystem keywords) at one parameter vector."""
+        kw = dict(self.system(ctx.p) if callable(self.system) else self.system)
+        ground = self.spin == "ground"
+        if "S" in kw or "g" in kw or (ground and "D" in kw):
+            raise ValueError("Spectrum.system must not set S, g" + (" or D" if ground else ""))
+        if not ground:
+            return 0.5, dict(kw, g=ctx.g[2])
+        sh = spin_hamiltonian(ctx.ops, k=ctx.k, units=ctx.units, constants=ctx.constants.ddn, **ctx._kw)
+        if sh.S > 0.5:
+            kw["D"] = sh.D * _u.energy_factor(ctx.units, "MHz")
+        return sh.S, dict(kw, g=sh.g)
+
+    def _simulate(self, S: float, kw: dict) -> torch.Tensor:
+        from torchspin.pepper_autograd import pepper_autograd
+        from torchspin.spinsystem import SpinSystem
+
+        return pepper_autograd(SpinSystem(S=S, **kw), self.experiment, self.options)[1].reshape(-1)
 
     @property
     def observed(self):
@@ -526,9 +569,32 @@ class Spectrum(Dataset):
         return torch.as_tensor(float(self.scale), dtype=_F64), o
 
     def calculate(self, ctx):
-        c = self._sim(ctx.g[2])
+        c = self._sim(ctx.g[2]) if self.only_g else self._simulate(*self._fields(ctx))
         s, _ = self._scaled(c)
         return s * c
+
+    def jacobian_direct(self, context: Callable, x: torch.Tensor) -> torch.Tensor:
+        """d residuals / d x at the free parameters ``x``, for spectra in which more than g varies.
+
+        The spin-system fields are linearized in ``x`` first (one backward pass per element), so the
+        spectrum itself needs one column per parameter."""
+        from torchspin._jacobian import jacobian
+
+        xg = x.detach().clone().requires_grad_()
+        S, kw = self._fields(context(xg))
+        moving = {k: v for k, v in kw.items() if isinstance(v, torch.Tensor) and v.requires_grad}
+        slopes = {}
+        for k, v in moving.items():
+            rows = [torch.autograd.grad(e, xg, retain_graph=True, allow_unused=True)[0] for e in v.reshape(-1)]
+            slopes[k] = torch.stack([torch.zeros_like(xg) if r is None else r for r in rows]).reshape(*v.shape, -1)
+        fixed = {k: v.detach() if isinstance(v, torch.Tensor) else v for k, v in kw.items()}
+        c, Jc = jacobian(lambda t: self._simulate(S, {**fixed, **{k: fixed[k] + d @ t for k, d in slopes.items()}}),
+                         torch.zeros_like(xg))
+        s, o = self._scaled(c)
+        Jr = s * Jc
+        if self.scale == "auto":
+            Jr = Jr + c[:, None] * ((Jc.T @ o - 2.0 * s * (Jc.T @ c)) / (c @ c))[None, :]
+        return Jr / torch.as_tensor(self.sigma, dtype=_F64)[:, None]
 
     def jacobian_block(self, g: torch.Tensor, dg_dx: torch.Tensor) -> torch.Tensor:
         """d residuals / d x = sum_k d r / d g_k . d g_k / d x over the 6 symmetric components.
@@ -671,8 +737,10 @@ class JointFit:
 
     def context(self, x: torch.Tensor) -> Context:
         """Evaluation :class:`Context` at the full parameter vector ``x`` (tensor, shape (n_params,))."""
-        return Context(self.ops, self.model({nm: x[i] for i, nm in enumerate(self.names)}), self.units,
-                       self.constants)
+        p = {nm: x[i] for i, nm in enumerate(self.names)}
+        ctx = Context(self.ops, self.model(p), self.units, self.constants)
+        ctx.p = p
+        return ctx
 
     def residuals_torch(self, x: torch.Tensor, datasets=None) -> torch.Tensor:
         """Weighted residuals ``(calc - obs) / sigma`` of all (or the given) data sets, on the graph."""
@@ -721,7 +789,8 @@ class JointFit:
             with torch.no_grad():
                 g = g_of(x0[cols])
             for d in rev:
-                blocks[d.name] = d.jacobian_block(g, dg)
+                blocks[d.name] = (d.jacobian_block(g, dg) if d.only_g else
+                                  d.jacobian_direct(lambda xf: self.context(full(xf)), x0[cols]))
         if not nf:
             return np.zeros((sum(len(d.observed) for d in self.datasets), 0))
         return torch.cat([blocks[d.name] for d in self.datasets]).detach().numpy()

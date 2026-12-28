@@ -8,6 +8,8 @@ grid by simulating it again on a finer grid and comparing the two.
 
 .. autofunction:: grid_convergence
 
+.. autofunction:: adaptive_grid_size
+
 .. autoclass:: GridConvergence
    :members:
    :exclude-members: __init__, __post_init__

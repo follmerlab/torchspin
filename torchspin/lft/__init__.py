@@ -24,6 +24,7 @@ Ported from telser-tools (``telser_tools_diff``).  Modules carry Telser's progra
 * ``lft.grids``: field-direction grids for magnetometry (Gauss hemisphere, DDN igloo, ...)
 * ``lft.ligand_field``: AOM, Ballhausen crystal field, orbital energies (also exported here)
 * ``lft.bridge``: ``dn2sys``: ligand-field parameters -> SpinSystem with full g
+* ``lft.ailft``: ``read_ailft``: ligand-field parameters from ORCA's AILFT output
 * ``lft.telser2torchspin``: Telser spin-Hamiltonian inputs (DDZHQ, DDPOWH, DJDZE, DDPOWJ) -> SpinSystem/Experiment
 * ``lft.units``: graph-safe unit factors
 
@@ -36,7 +37,8 @@ derivatives), not ``torchspin._linalg.eigh``, whose gauge-zeroing backward is ri
 spectra but drops f'(lambda) tr(dH A) inside degenerate levels.
 """
 
-from . import bridge, ddn, ddnfit, ddnloop, ddnpow, ddnmag, ddpowh, ddpowj, ddnsus, dipole, dlsd5, dpn, dpnfit, dsoxf, dtd, fit, grids, ligand_field, plot, tanabe_sugano, telser2torchspin, units
+from . import ailft, bridge, ddn, ddnfit, ddnloop, ddnpow, ddnmag, ddpowh, ddpowj, ddnsus, dipole, dlsd5, dpn, dpnfit, dsoxf, dtd, fit, grids, ligand_field, plot, tanabe_sugano, telser2torchspin, units
+from .ailft import read_ailft
 from .bridge import dn2sys
 from .ligand_field import (AOM_MODES, Ligand, aom, aom_from_angles, aom_from_frames, aom_isotropic, crystal_field,
                            octahedron, orbital_matrix, rotation, tetrahedron)
@@ -45,5 +47,5 @@ __all__ = [
     "aom", "aom_from_angles", "aom_from_frames", "aom_isotropic", "AOM_MODES", "bridge", "crystal_field", "ddn",
     "ddnfit", "ddnloop", "ddnmag", "ddnpow", "ddnsus", "ddpowh", "ddpowj", "dipole", "dlsd5", "dn2sys", "dpn", "dpnfit", "dsoxf",
     "dtd", "fit", "grids", "Ligand", "ligand_field", "octahedron", "orbital_matrix", "plot", "rotation",
-    "tanabe_sugano", "telser2torchspin", "tetrahedron", "units",
+    "tanabe_sugano", "telser2torchspin", "tetrahedron", "units", "ailft", "read_ailft",
 ]

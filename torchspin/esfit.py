@@ -14,11 +14,11 @@ import warnings
 import numpy as np
 import torch
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Union, Any
+from typing import Callable, Optional, Sequence, Union, Any
 from scipy.optimize import minimize, least_squares, OptimizeResult
 
 
-__all__ = ['esfit', 'FitOptions', 'FitResult', 'TorchSpinParameterHandler']
+__all__ = ['esfit', 'FitOptions', 'FitResult', 'TorchSpinParameterHandler', 'reduce_bounds']
 
 
 @dataclass
@@ -31,10 +31,19 @@ class FitOptions:
 
     Parameters
     ----------
-    method : str, default 'simplex'
+    method : str, default 'auto'
         Optimization algorithm. Any other value makes :func:`esfit` raise
         ``ValueError``.
 
+        - ``'auto'``: ``'lm'`` with the exact Jacobian when the model has
+          exact derivatives that pass a check against the model at ``p0``;
+          ``'simplex'`` otherwise. Exact derivatives exist for
+          :func:`~torchspin.pepper` and :func:`~torchspin.chili` with a spin system or a mixture as
+          parameters (``p0 = {'Sys': ..., 'Exp': ...}``, varied fields of
+          ``Sys``), and for a model function that computes its output from
+          its parameters with torch operations or torchspin simulators and
+          returns a tensor (not NumPy); it is then also called with a tensor
+          ``p`` that requires grad. ``FitResult.algorithm`` names the one used.
         - ``'simplex'``: Nelder-Mead in parameters rescaled to [-1, 1] (local,
           derivative-free; port of EasySpin's ``esfit_simplex``).
         - ``'levmar'``: Levenberg-Marquardt on the residual vector (local;
@@ -43,6 +52,11 @@ class FitOptions:
         - ``'trf'``: bounded trust-region reflective least squares on the
           residual vector (local; SciPy ``least_squares(method='trf')``, see
           the ``trf_*`` fields).
+        - ``'lm'``: Levenberg-Marquardt with parameters held on their bounds
+          (local). Uses the exact Jacobian from the autograd graph under the
+          conditions given for ``'auto'``, finite differences otherwise. A
+          start that is stationary by symmetry (equal g values, a zero width)
+          is displaced by a few percent of the range first.
         - ``'lbfgsb'``: L-BFGS-B on the RMSD (local; finite-difference
           gradient).
         - ``'powell'``: Powell's method (local, derivative-free).
@@ -130,6 +144,27 @@ class FitOptions:
         Estimate ``pstd``, ``ci95``, ``cov`` and ``corr`` after a successful
         fit (``2 * n_active`` extra model evaluations, see :func:`esfit`
         Notes). ``False`` leaves those :class:`FitResult` fields ``None``.
+    correlated_noise : bool, default True
+        Allow for noise that is correlated between neighboring points
+        (filtering, oversampling, baseline drift, a systematic misfit): the
+        covariance is multiplied by ``n_data / n_eff``, with ``n_eff`` the
+        effective number of independent residuals
+        (:func:`torchspin.fitstats.effective_sample_size`, per data block).
+        For white noise the factor is close to 1. ``False`` treats the
+        residuals as independent, which makes the error bars too small when
+        they are not.
+    tie : dict, optional
+        Parameters that follow another one instead of being fitted on their
+        own: ``{tied: source}``, ``{tied: (source, factor)}`` or ``{tied:
+        (source, factor, offset)}`` sets ``tied = factor * source + offset``
+        in every model call. Names are those of ``FitResult.pnames``
+        (``'Sys.g[0,1]'``, ``'p1'``); leading indices of dimensions of length
+        1 may be left out (``'Sys.g[1]'``), and a name without index means
+        all elements (``{'Sys[1].lwpp': 'Sys[0].lwpp'}``). The source must be
+        named in ``vary`` (or ``lb``/``ub``); the tied parameter need not be,
+        and its own ``vary`` and start value are ignored. Example, axial g:
+        ``{'Sys.g[1]': 'Sys.g[0]'}``. Tied parameters count as fixed in
+        ``FitResult`` (``p_full`` holds their values).
     grid_points : int, default 10
         ``'grid'``: points per parameter axis (at least 2), from ``lb`` to
         ``ub`` inclusive. The grid has ``grid_points ** n_active`` points;
@@ -238,6 +273,69 @@ class FitOptions:
         ``progress``, checked after every evaluation; ``True`` stops the fit.
         An exception it raises propagates out of :func:`esfit`, since a stop
         condition that cannot be evaluated cannot be honored.
+    transforms : dict or None, default None
+        Coordinates the optimizer works in, per parameter: a mapping from a
+        parameter name exactly as :attr:`FitResult.pnames` spells it
+        (``'p1'`` for array-style fits; ``'Sys.tcorr'``, ``'Sys.lw[1]'``,
+        ``'Sys.g[0,2]'`` for dict-style fits) to ``'linear'`` (``u = p``),
+        ``'log'`` (``u = log10(p)``, for positive quantities spanning
+        decades) or ``'softplus'`` (``u = log(expm1(p))``, for positive
+        widths), the transforms of :class:`torchspin.ml.ParamSpec`. Unnamed
+        parameters are linear. The start point and the bounds are
+        transformed and the optimizer, the parameter clipping and the
+        uncertainty Jacobian work in ``u``; the model always receives the
+        physical values, and :class:`FitResult` reports ``pfit``,
+        ``p_start``, ``pstd``, ``ci95``, ``cov`` and ``history`` in physical
+        units (see :func:`esfit` Notes). ``'log'`` and ``'softplus'`` need a
+        finite lower bound ``lb > 0`` (``ValueError`` otherwise; a bound of 0,
+        e.g. the clipped lower bound of a dict-style ``vary`` on a
+        non-negative field, is not clamped silently). Step-size options act
+        in ``u`` (``lm_delta``, ``trf_diff_step``, ``trf_x_scale``), and the
+        ``best_x`` of ``callback``/``progress`` dicts is in ``u``. ``None``
+        or ``{}``: no transform, results identical to a fit without this
+        option.
+    keep_history : bool, default False
+        Keep every objective evaluation the optimizer makes in
+        :attr:`FitResult.history` as ``(p, rmsd)`` pairs, ``p`` the active
+        parameters in physical units after clipping to the bounds (the values
+        the model received). Off by default; the bookkeeping does not add
+        model evaluations.
+    weights : sequence of float or None, default None
+        Relative weights of the data blocks of a global (multi-dataset) fit,
+        one per block (see :func:`esfit`, ``data`` given as a list). The
+        weight multiplies the block's (target-transformed) residuals, so it
+        enters the sum of squares as ``weight**2``. Only the ratios matter:
+        the weights are normalized so that equal weights reproduce the plain
+        RMSD over all points, ``rmsd = sqrt(sum_b w_b**2 * SSR_b / sum_b
+        w_b**2 * N_b)``. A weight of 0 removes a block from the fit (its
+        model is still evaluated). ``None``: all 1. Must be finite, >= 0,
+        not all 0, and have one entry per block (a single array counts as
+        one block); ``ValueError`` otherwise.
+    n_starts : int, default 1
+        Number of local fits started from different points, to find
+        alternative minima. ``1``: a single fit from ``p0`` (results
+        identical to a fit without this option). ``> 1``: start 0 is
+        ``p0``, the other ``n_starts - 1`` starts are a scrambled Sobol
+        sequence (seeded with ``seed``) within the bounds (in the
+        transformed coordinates with ``transforms``); ``method`` runs from
+        each start, the endpoints are clustered (``cluster_tol``) and the
+        best cluster becomes the fit, the others
+        :attr:`FitResult.alternatives`. The cost is about ``n_starts``
+        single fits; the starts run one after another (each local fit still
+        uses ``n_workers`` for its finite-difference probes). Needs finite
+        bounds on all active parameters (``ValueError`` otherwise). Meant
+        for the local methods; the population methods hardly depend on the
+        start point.
+    cluster_tol : float, default 1e-2
+        Two endpoints of a multi-start fit belong to the same minimum when
+        every active parameter agrees to within ``cluster_tol`` in the
+        bounds rescaled to [-1, 1] (Chebyshev distance), i.e. to within
+        ``cluster_tol / 2`` of the bound range. The default is two orders of
+        magnitude above the simplex termination tolerance in the same
+        coordinates (``xatol = 1e-4``), because endpoints of one minimum
+        scatter along ill-conditioned (correlated) directions much more
+        than the termination tolerance; distinct minima closer than 0.5 %
+        of the bound range are rarely physically distinct.
 
     See Also
     --------
@@ -270,7 +368,7 @@ class FitOptions:
     >>> opt.target, opt.max_iter
     ('fcn', 2000)
     """
-    method: str = 'simplex'
+    method: str = 'auto'
     autoscale: str = 'lsq'
     lsq_negative_scale: str = 'clip'
     baseline: int = -1
@@ -281,6 +379,8 @@ class FitOptions:
     verbosity: int = 0
     callback: Optional[Callable] = None
     compute_uncertainties: bool = True
+    correlated_noise: bool = True
+    tie: Optional[dict] = None
     # Grid search options
     grid_points: int = 10
     # Monte Carlo / simulated annealing options
@@ -362,6 +462,16 @@ class FitOptions:
     progress_interval: float = 1.0
     max_time: Optional[float] = None
     stop_when: Optional[Callable] = None
+    # Optimizer coordinates per parameter name: 'linear' | 'log' | 'softplus'.
+    transforms: Optional[dict] = None
+    # Keep every evaluated (physical p, rmsd) pair in FitResult.history.
+    keep_history: bool = False
+    # Global fits: relative residual weight per data block (None = all 1).
+    weights: Optional[Sequence[float]] = None
+    # Multi-start: number of local fits (1 = single fit from p0) and the
+    # endpoint clustering tolerance in bounds rescaled to [-1, 1].
+    n_starts: int = 1
+    cluster_tol: float = 1e-2
 
 
 @dataclass
@@ -439,6 +549,12 @@ class FitResult:
         without effect or on a bound). ``None`` as for ``pstd``.
     corr : numpy.ndarray, shape (n_active, n_active), or None
         Correlation matrix derived from ``cov``. ``None`` as for ``pstd``.
+    n_eff : float or None
+        Effective number of independent residuals used for the
+        uncertainties (summed over the blocks of a global fit); ``n_data``
+        with ``FitOptions.correlated_noise=False``. ``None`` as for ``pstd``.
+    punits : list of str or None
+        Units of the active parameters (``''`` if none or unknown).
     r_squared : float
         Coefficient of determination ``1 - SS_res / SS_tot`` of the
         untransformed residuals, ``SS_tot`` taken about the mean of the data
@@ -468,11 +584,61 @@ class FitResult:
         failure of a fit is reported with a warning. A nonzero count means
         part of the parameter space could not be simulated (a bug in the
         model, or parameter ranges outside its domain).
+    p_full : numpy.ndarray, shape (n_total,), or None
+        All parameters at the fit, fixed ones included, in physical units and
+        in the order of ``p_fixed``.
+    pnames_full : list of str, length n_total, or None
+        Names of all parameters, in the order of ``p_fixed``.
+    lb, ub : numpy.ndarray, shape (n_total,), or None
+        Bounds the fit used, in physical units and in the order of
+        ``p_fixed`` (fixed parameters have ``lb == ub``). Used by
+        :func:`reduce_bounds`.
+    transforms : dict or None
+        ``FitOptions.transforms`` of the fit (``None`` without transforms).
+    history : list of (numpy.ndarray, float), or None
+        With ``FitOptions.keep_history``: every evaluation as ``(p, rmsd)``,
+        ``p`` the active parameters (physical units, clipped to the bounds)
+        in evaluation order, the start evaluation first. ``None`` otherwise.
+    rmsd_blocks : list of float, or None
+        Global fits (``data`` a list of blocks): RMSD of each block's
+        target-transformed residuals, unweighted, in block order. ``rmsd``
+        is then the weighted RMSD over all blocks (see
+        ``FitOptions.weights``). ``None`` for a single array.
+    alternatives : list of dict, or None
+        Multi-start fits (``FitOptions.n_starts > 1``): the other minima
+        found, best first, each a dict with ``'pfit'`` (active parameters,
+        physical units), ``'rmsd'`` (the objective at that endpoint),
+        ``'delta_ssr'`` (sum of squares of the same residual vector the fit
+        minimizes, minus the best fit's), ``'delta_chi2'`` (``delta_ssr``
+        divided by the best fit's noise variance estimate ``SSR_best /
+        (n_res - n_active)``, i.e. on the chi-square scale: values of a few
+        units are not significant) and ``'n_hits'`` (starts that ended in
+        that minimum). Empty when all starts reached the best minimum;
+        ``None`` for ``n_starts = 1``.
+
+    For a global fit, ``fit``, ``fit_raw``, ``residuals`` and ``baseline``
+    are lists with one array per block, each in the shape of its data
+    block, and ``scale`` is a list of the per-block scales; ``n_data``,
+    ``ssr``, ``r_squared``, ``reduced_chi_square`` and ``noise_std`` refer
+    to all points together (``ssr`` of the weighted residual vector, the
+    others of the unweighted residuals).
 
     See Also
     --------
-    esfit, FitOptions
+    esfit, FitOptions, reduce_bounds
 
+    Notes
+    -----
+    With ``FitOptions.transforms``, ``pfit``, ``p_start``, ``pstd``, ``cov``
+    and ``ci95`` are in physical units: ``cov`` by the delta method
+    ``D C_u D`` (``D = diag(dp/du)`` at the fit), ``pstd`` its diagonal's
+    square root, and ``ci95`` the normal interval ``u +/- 1.96 sigma_u``
+    mapped back through the transform, so it is asymmetric about ``pfit``
+    for ``'log'`` and ``'softplus'`` parameters (and never crosses 0 for
+    them). ``corr`` is the same in both coordinates.
+
+    :meth:`to_dict`, :meth:`save` and :meth:`load` store a result as JSON;
+    see :meth:`to_dict`.
     """
     pfit: np.ndarray
     pnames: list[str]
@@ -502,6 +668,162 @@ class FitResult:
     elapsed_s: Optional[float] = None        # optimizer wall time (excludes the initial RMSD evaluation)
     interrupted: bool = False                # True when stopped early (interrupt, max_time, stop_when, callback)
     n_failed_evals: int = 0                  # model evaluations that raised and were penalized with rmsd 1e10
+    p_full: Optional[np.ndarray] = None      # all parameters at the fit (physical), order of p_fixed
+    pnames_full: Optional[list] = None       # names of all parameters, order of p_fixed
+    lb: Optional[np.ndarray] = None          # bounds of all parameters (physical), order of p_fixed
+    ub: Optional[np.ndarray] = None
+    transforms: Optional[dict] = None        # FitOptions.transforms of the fit
+    history: Optional[list] = None           # [(p_active_physical, rmsd), ...] with keep_history
+    rmsd_blocks: Optional[list] = None       # per-block RMSD of a global fit
+    alternatives: Optional[list] = None      # other minima of a multi-start fit
+    tie: Optional[dict] = None               # FitOptions.tie of the fit
+    n_eff: Optional[float] = None            # effective number of independent residuals
+    punits: Optional[list] = None            # units of the active parameters ('' if none or unknown)
+
+    _FORMAT = 'torchspin.FitResult'
+    _FORMAT_VERSION = 1
+
+    def report(self) -> str:
+        """The fit as text: parameters with units, errors and 95 % intervals, fit quality, and
+        notes on what limits the result (parameters at a bound, strong correlations, correlated
+        residuals, other minima).  ``print(res)`` shows the same."""
+        from torchspin._fit_report import report
+        return report(self)
+
+    def __str__(self) -> str:
+        return self.report()
+
+    def to_dict(self) -> dict:
+        """A JSON-serializable dict of every field.
+
+        Arrays become (nested) lists, with their dtype and shape recorded
+        under ``'__arrays__'`` so :meth:`from_dict` restores them exactly;
+        NumPy scalars become Python numbers; ``history`` becomes a list of
+        ``[p_list, rmsd]`` pairs. Float values survive a JSON round trip
+        bit for bit (Python writes the shortest repr that round-trips).
+        Non-finite values (``nan`` in ``pstd``, infinite bounds) are kept as
+        the ``NaN``/``Infinity`` tokens of Python's :mod:`json`, which strict
+        JSON parsers outside Python may reject. Nothing is pickled; the
+        model and the options are not stored, except ``transforms``.
+
+        Returns
+        -------
+        dict
+        """
+        out: dict = {'__format__': self._FORMAT, '__version__': self._FORMAT_VERSION}
+        arrays: dict = {}
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if f.name == 'history':
+                out[f.name] = None if v is None else [
+                    [np.asarray(p, dtype=float).tolist(), float(c)] for p, c in v]
+            elif f.name == 'alternatives':
+                out[f.name] = None if v is None else [
+                    {k: (np.asarray(x).tolist() if isinstance(x, np.ndarray)
+                         else x.item() if isinstance(x, np.generic) else x)
+                     for k, x in alt.items()} for alt in v]
+            elif isinstance(v, (list, tuple)) and v and all(isinstance(x, np.ndarray) for x in v):
+                # per-block arrays of a global fit
+                arrays[f.name] = {'blocks': [{'dtype': x.dtype.str, 'shape': list(x.shape)} for x in v]}
+                out[f.name] = [x.tolist() for x in v]
+            elif isinstance(v, np.ndarray):
+                arrays[f.name] = {'dtype': v.dtype.str, 'shape': list(v.shape)}
+                out[f.name] = v.tolist()
+            elif isinstance(v, np.generic):
+                out[f.name] = v.item()
+            elif isinstance(v, (list, tuple)):
+                out[f.name] = [x.item() if isinstance(x, np.generic) else x for x in v]
+            elif isinstance(v, dict):
+                out[f.name] = dict(v)
+            else:
+                out[f.name] = v
+        out['__arrays__'] = arrays
+        return out
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'FitResult':
+        """Rebuild a :class:`FitResult` from :meth:`to_dict` output.
+
+        Parameters
+        ----------
+        d : dict
+            Output of :meth:`to_dict` (possibly after a JSON round trip).
+
+        Returns
+        -------
+        FitResult
+
+        Raises
+        ------
+        ValueError
+            If ``d`` is not a serialized :class:`FitResult`.
+        """
+        if d.get('__format__') != cls._FORMAT:
+            raise ValueError("not a serialized torchspin FitResult (missing '__format__')")
+        arrays = d.get('__arrays__', {})
+        kw = {}
+        names = {f.name for f in dataclasses.fields(cls)}
+        for name in names:
+            if name not in d:
+                continue
+            v = d[name]
+            if name in arrays and v is not None and 'blocks' in arrays[name]:
+                v = [np.array(x, dtype=np.dtype(m['dtype'])).reshape(m['shape'])
+                     for x, m in zip(v, arrays[name]['blocks'])]
+            elif name in arrays and v is not None:
+                meta = arrays[name]
+                v = np.array(v, dtype=np.dtype(meta['dtype'])).reshape(meta['shape'])
+            elif name == 'history' and v is not None:
+                v = [(np.array(p, dtype=float), float(c)) for p, c in v]
+            elif name == 'alternatives' and v is not None:
+                v = [dict(alt, pfit=np.array(alt['pfit'], dtype=float)) for alt in v]
+            kw[name] = v
+        return cls(**kw)
+
+    def save(self, path) -> None:
+        """Write the result to ``path`` as JSON (see :meth:`to_dict`).
+
+        A single JSON file holds every field, the arrays (fit, residuals,
+        history, ...) as lists; at the sizes of EPR spectra this stays small
+        enough that no binary sidecar is used.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Output file, conventionally ``*.json``.
+        """
+        import json
+        with open(path, 'w') as fh:
+            json.dump(self.to_dict(), fh)
+
+    @classmethod
+    def load(cls, path) -> 'FitResult':
+        """Read a result written by :meth:`save`.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+
+        Returns
+        -------
+        FitResult
+            Equal field by field to the saved result.
+
+        Examples
+        --------
+        >>> import numpy as np, tempfile, os
+        >>> from torchspin import esfit, FitOptions, FitResult
+        >>> x = np.linspace(-3, 3, 61)
+        >>> res = esfit(np.exp(-x**2), lambda p: np.exp(-(x - p[0])**2), [0.2], vary=[1.0],
+        ...             options=FitOptions(method='levmar'))
+        >>> path = os.path.join(tempfile.mkdtemp(), 'fit.json')
+        >>> res.save(path)
+        >>> bool(np.array_equal(FitResult.load(path).pfit, res.pfit))
+        True
+        """
+        import json
+        with open(path) as fh:
+            return cls.from_dict(json.load(fh))
 
 
 class TorchSpinParameterHandler:
@@ -525,7 +847,8 @@ class TorchSpinParameterHandler:
         p0: dict,
         vary: Optional[dict] = None,
         lb: Optional[dict] = None,
-        ub: Optional[dict] = None
+        ub: Optional[dict] = None,
+        tie: Optional[dict] = None,
     ):
         """
         Initialize handler for dict-style parameters.
@@ -538,13 +861,14 @@ class TorchSpinParameterHandler:
             Variation specification, e.g. {'Sys': {'g': [[0.01, 0.01, 0.01]]}}
         lb, ub : dict, optional
             Explicit bounds (mutually exclusive with vary)
+        tie : dict, optional
+            ``FitOptions.tie``
         """
-        from torchspin import SpinSystem, Experiment
-        
+        from torchspin._fit_transforms import component_specs, element_names, resolve_ties
         self.p0_dict = p0
-        self.vary_dict = vary
-        self.lb_dict = lb
-        self.ub_dict = ub
+        self.vary_dict = None if vary is None else component_specs(vary, p0, 'vary')
+        self.lb_dict = None if lb is None else component_specs(lb, p0, 'lb')
+        self.ub_dict = None if ub is None else component_specs(ub, p0, 'ub')
         
         # Parse vary/bounds specification
         if vary is not None and (lb is not None or ub is not None):
@@ -561,6 +885,14 @@ class TorchSpinParameterHandler:
         else:
             raise ValueError("Must specify either 'vary' or 'lb'/'ub'")
         
+        self.ties = []
+        if tie:
+            for name in tie:                       # tied fields that are not in vary: all elements, fixed
+                self._add_fixed_field(element_names(p0, name)[0])
+            self.ties = resolve_ties(tie, self.pnames, lambda name: element_names(p0, name))
+            for i, *_ in self.ties:                # not a free parameter of its own
+                self.param_map[i]['lb'] = self.param_map[i]['ub'] = self.param_map[i]['value']
+
         # Create flat parameter vector
         self.n_params = len(self.param_map)
         self.p0_vec = np.array([entry['value'] for entry in self.param_map])
@@ -595,13 +927,24 @@ class TorchSpinParameterHandler:
             return 0.0
         return lb
 
+    def _add_fixed_field(self, name: str) -> None:
+        """Add every element of the field ``name`` belongs to as fixed parameters."""
+        from torchspin._fit_transforms import element_names, get_object, parse_dict_name
+        if name in self.pnames:
+            return
+        key, field, _ = parse_dict_name(name)
+        v = getattr(get_object(self.p0_dict, key), field)
+        for n in element_names(self.p0_dict, f'{key}.{field}'):
+            index = parse_dict_name(n)[2]
+            x = float(v if index is None else np.asarray(v.detach().cpu() if torch.is_tensor(v) else v)[index])
+            self.param_map.append({'key': key, 'field': field, 'index': index, 'value': x, 'lb': x, 'ub': x})
+            self.pnames.append(n)
+
     def _parse_vary(self):
         """Parse vary specification to build parameter map."""
+        from torchspin._fit_transforms import get_object, match_shape
         for key, vary_spec in self.vary_dict.items():
-            if key not in self.p0_dict:
-                raise ValueError(f"Key '{key}' in vary not found in p0")
-            
-            obj = self.p0_dict[key]
+            obj = get_object(self.p0_dict, key)
             
             # Iterate over fields to vary
             for field, vary_val in vary_spec.items():
@@ -619,12 +962,7 @@ class TorchSpinParameterHandler:
                 # Handle different value types
                 if isinstance(p0_val, (list, np.ndarray)):
                     p0_array = np.asarray(p0_val)
-                    vary_array = np.asarray(vary_val)
-                    
-                    if p0_array.shape != vary_array.shape:
-                        raise ValueError(
-                            f"{key}.{field}: p0 shape {p0_array.shape} != vary shape {vary_array.shape}"
-                        )
+                    vary_array = match_shape(vary_val, p0_array.shape, f'{key}.{field}', 'vary')
                     
                     # Flatten and add each element
                     p0_flat = p0_array.ravel()
@@ -670,6 +1008,7 @@ class TorchSpinParameterHandler:
         and reference fields present in ``p0`` — same layout as ``vary``,
         e.g. ``lb={'Sys': {'g': [[1.9, 1.9, 1.9]]}}``.
         """
+        from torchspin._fit_transforms import get_object, match_shape
         if self.lb_dict is None or self.ub_dict is None:
             raise ValueError(
                 "Dict-style bounds require both 'lb' and 'ub'.")
@@ -677,13 +1016,11 @@ class TorchSpinParameterHandler:
             raise ValueError("'lb' and 'ub' must have the same keys.")
 
         for key, lb_spec in self.lb_dict.items():
-            if key not in self.p0_dict:
-                raise ValueError(f"Key '{key}' in lb/ub not found in p0")
             ub_spec = self.ub_dict[key]
             if set(lb_spec.keys()) != set(ub_spec.keys()):
                 raise ValueError(
                     f"'{key}': lb and ub must specify the same fields.")
-            obj = self.p0_dict[key]
+            obj = get_object(self.p0_dict, key)
 
             for field, lb_val in lb_spec.items():
                 if not hasattr(obj, field):
@@ -700,14 +1037,8 @@ class TorchSpinParameterHandler:
 
                 if isinstance(p0_val, (list, np.ndarray)):
                     p0_array = np.asarray(p0_val, dtype=float)
-                    lb_array = np.asarray(lb_val, dtype=float)
-                    ub_array = np.asarray(ub_val, dtype=float)
-                    if (p0_array.shape != lb_array.shape
-                            or p0_array.shape != ub_array.shape):
-                        raise ValueError(
-                            f"{key}.{field}: p0 shape {p0_array.shape} != "
-                            f"lb shape {lb_array.shape} / ub shape "
-                            f"{ub_array.shape}")
+                    lb_array = match_shape(lb_val, p0_array.shape, f'{key}.{field}', 'lb')
+                    ub_array = match_shape(ub_val, p0_array.shape, f'{key}.{field}', 'ub')
                     p0_flat = p0_array.ravel()
                     lb_flat = lb_array.ravel()
                     ub_flat = ub_array.ravel()
@@ -759,11 +1090,10 @@ class TorchSpinParameterHandler:
         if isinstance(params, np.ndarray):
             return params[self.active_mask]
         
-        # Extract from dict
+        from torchspin._fit_transforms import get_object
         pvec = np.zeros(self.n_params)
         for i, entry in enumerate(self.param_map):
-            obj = params[entry['key']]
-            val = getattr(obj, entry['field'])
+            val = getattr(get_object(params, entry['key']), entry['field'])
             
             if entry['index'] is not None:
                 # Convert to numpy array to handle tensor/list indexing
@@ -777,19 +1107,15 @@ class TorchSpinParameterHandler:
     def to_dict(self, pvec_active: np.ndarray) -> dict:
         """Convert active parameter vector to dict structure."""
         import copy
-        import torch
-        from torchspin import SpinSystem, Experiment
-        
-        # Expand active vector to full vector
-        pvec_full = self.p0_vec.copy()
-        pvec_full[self.active_mask] = pvec_active
-        
+        from torchspin._fit_transforms import get_object
+        pvec_full = self.to_full(pvec_active)
+
         # Deep copy p0 dict
         result = copy.deepcopy(self.p0_dict)
         
         # Update fields
         for i, entry in enumerate(self.param_map):
-            obj = result[entry['key']]
+            obj = get_object(result, entry['key'])
             field = entry['field']
             new_val = pvec_full[i]
             
@@ -821,10 +1147,38 @@ class TorchSpinParameterHandler:
         
         return result
     
+    def to_graph(self, p_active: torch.Tensor) -> dict:
+        """:meth:`to_dict` with the varied fields as functions of the tensor ``p_active``
+        on the autograd graph."""
+        import copy
+        from torchspin._fit_transforms import get_object
+        result = copy.deepcopy(self.p0_dict)
+        full = [float(v) for v in self.p0_vec]
+        for k, i in enumerate(np.flatnonzero(self.active_mask)):
+            full[i] = p_active[k]
+        for i, j, factor, offset in self.ties:
+            full[i] = factor * full[j] + offset if (factor, offset) != (1.0, 0.0) else full[j]
+        fields: dict = {}
+        for entry, v in zip(self.param_map, full):
+            fields.setdefault((entry['key'], entry['field']), []).append(v)
+        for (key, field), vals in fields.items():      # every element of a field, in C order
+            obj = get_object(result, key)
+            old = getattr(obj, field)
+            if isinstance(old, (list, np.ndarray)) and np.ndim(old) == 1:
+                new = vals
+            elif isinstance(old, (list, np.ndarray, torch.Tensor)):
+                new = torch.stack([torch.as_tensor(v, dtype=torch.float64) for v in vals]).reshape(np.shape(old))
+            else:
+                new = vals[0]
+            setattr(obj, field, new)
+        return result
+
     def to_full(self, pvec_active: np.ndarray) -> np.ndarray:
         """Convert active parameter vector to full parameter vector."""
         pvec_full = self.p0_vec.copy()
         pvec_full[self.active_mask] = pvec_active
+        for i, j, factor, offset in self.ties:
+            pvec_full[i] = factor * pvec_full[j] + offset
         return pvec_full
     
     def get_bounds(self) -> tuple[np.ndarray, np.ndarray]:
@@ -848,7 +1202,8 @@ class ParameterHandler:
         p0: Union[np.ndarray, dict],
         vary: Optional[Union[np.ndarray, dict]] = None,
         lb: Optional[Union[np.ndarray, dict]] = None,
-        ub: Optional[Union[np.ndarray, dict]] = None
+        ub: Optional[Union[np.ndarray, dict]] = None,
+        tie: Optional[dict] = None,
     ):
         """
         Initialize parameter handler.
@@ -861,13 +1216,15 @@ class ParameterHandler:
             Allowed variation (p0 ± vary). Mutually exclusive with lb/ub.
         lb, ub : array or dict, optional
             Lower and upper bounds. Mutually exclusive with vary.
+        tie : dict, optional
+            ``FitOptions.tie``
         """
         self.is_dict_style = isinstance(p0, dict)
         
         if self.is_dict_style:
             # Use TorchSpinParameterHandler for dict-style
             from torchspin.esfit import TorchSpinParameterHandler
-            self._handler = TorchSpinParameterHandler(p0, vary, lb, ub)
+            self._handler = TorchSpinParameterHandler(p0, vary, lb, ub, tie)
             # Expose interface
             self.p0 = self._handler.p0_vec
             self.n_params = self._handler.n_params
@@ -880,6 +1237,7 @@ class ParameterHandler:
             self.lb_active = self._handler.lb_active
             self.ub_active = self._handler.ub_active
             self.pnames = self._handler.pnames
+            self.ties = self._handler.ties
             return
         
         # Array style
@@ -912,6 +1270,20 @@ class ParameterHandler:
                 "are unreliable for parameters near zero or negative."
             )
         
+        self.pnames = [f'p{i}' for i in range(self.n_params)]
+        self.ties = []
+        if tie:
+            from torchspin._fit_transforms import resolve_ties
+
+            def names_of(name):
+                if name not in self.pnames:
+                    raise ValueError(f"FitOptions.tie: {name!r} is not a parameter of this fit {self.pnames}")
+                return [name]
+            self.ties = resolve_ties(tie, self.pnames, names_of)
+            tied = [i for i, *_ in self.ties]      # not free parameters of their own
+            self.lb, self.ub = np.array(self.lb, dtype=float), np.array(self.ub, dtype=float)
+            self.lb[tied] = self.ub[tied] = self.p0[tied]
+
         # Identify fixed parameters (lb == ub)
         self.fixed_mask = self.lb == self.ub
         self.active_mask = ~self.fixed_mask
@@ -924,9 +1296,6 @@ class ParameterHandler:
         self.p0_active = self.p0[self.active_mask]
         self.lb_active = self.lb[self.active_mask]
         self.ub_active = self.ub[self.active_mask]
-        
-        # Parameter names
-        self.pnames = [f'p{i}' for i in range(self.n_params)]
     
     def to_vector(self, params: Union[np.ndarray, dict]) -> np.ndarray:
         """Convert parameters to active parameter vector."""
@@ -941,7 +1310,21 @@ class ParameterHandler:
             return self._handler.to_full(pvec_active)
         p_full = self.p0.copy()
         p_full[self.active_mask] = pvec_active
+        for i, j, factor, offset in self.ties:
+            p_full[i] = factor * p_full[j] + offset
         return p_full
+
+    def to_graph(self, p_active: torch.Tensor):
+        """Model input (parameter dict or full vector) as a function of the tensor
+        ``p_active`` on the autograd graph."""
+        if self.is_dict_style:
+            return self._handler.to_graph(p_active)
+        const = self.to_full(np.zeros(self.n_active))
+        linear = np.zeros((self.n_params, self.n_active))
+        linear[np.flatnonzero(self.active_mask), np.arange(self.n_active)] = 1.0
+        for i, j, factor, _ in self.ties:
+            linear[i] = factor * linear[j]
+        return torch.as_tensor(linear) @ p_active + torch.as_tensor(const)
     
     def get_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         """Return bounds for active parameters."""
@@ -1049,6 +1432,8 @@ class ModelWrapper:
     # models (cardamom without a seed) return the earlier draw at a served repeat.
     _MEMO_SIZE = 8
     serve_memo = False
+    # exact Jacobian from the autograd graph: None = not decided yet (_use_exact_jacobian)
+    exact_jacobian = None
 
     def __getstate__(self):
         state = dict(self.__dict__)
@@ -1123,6 +1508,173 @@ class ModelWrapper:
             )
         
         return output
+
+
+def _graph_model(model_wrapper: ModelWrapper, param_handler):
+    """``f(p)``: the model output on the autograd graph for the tensor ``p`` of (physical)
+    active parameters, or None where the model cannot have a usable graph.  Of torchspin's
+    simulators :func:`torchspin.pepper` and :func:`torchspin.chili` with varied fields of ``Sys``
+    are supported; a user's model may work if it computes with torch operations, which only trying shows."""
+    handler = getattr(param_handler, 'inner', param_handler)
+    fn = model_wrapper.model_fn
+    if not model_wrapper.is_torchspin:
+        return lambda p: fn(handler.to_graph(p))
+    from torchspin.chili import chili
+    from torchspin.pepper import pepper
+    if fn not in (pepper, chili) or any(e['key'].split('[')[0] != 'Sys' for e in handler._handler.param_map):
+        return None
+
+    def f(p):
+        d = handler.to_graph(p)
+        opt = (d['Opt'],) if d.get('Opt') is not None else ()
+        return fn(d['Sys'], d['Exp'], *opt)[1]
+    return f
+
+
+def _exact_model_jacobian(pvec, model_wrapper: ModelWrapper, param_handler):
+    """``(spectrum, d spectrum / d p)`` from the autograd graph on the CPU, or None where the
+    model has no usable graph (:func:`_graph_model`)."""
+    if model_wrapper.exact_jacobian is False:
+        return None
+    f = _graph_model(model_wrapper, param_handler)
+    if f is None:
+        return None
+    from torchspin._jacobian import jacobian
+    to_physical = getattr(param_handler, 'to_physical', None)
+    p_phys = np.asarray(pvec if to_physical is None else to_physical(pvec), dtype=float)
+    key = np.asarray(pvec, dtype=float).tobytes()
+    memo = getattr(model_wrapper, '_jac_memo', None)
+    if memo is not None and memo[0] == key:
+        return memo[1]
+    try:
+        if model_wrapper.is_torchspin:
+            y, J = jacobian(f, torch.as_tensor(p_phys))
+        else:
+            with warnings.catch_warnings():        # e.g. a model that converts p to NumPy
+                warnings.simplefilter('ignore')
+                y, J = jacobian(f, torch.as_tensor(p_phys))
+        y, J = y.double().cpu().numpy(), J.double().cpu().numpy()
+    except (NotImplementedError, RuntimeError, ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
+        return None
+    except Exception:                              # a user's model may raise anything for a tensor
+        if model_wrapper.is_torchspin:
+            raise
+        return None
+    if to_physical is not None:                      # d/du = d/dp dp/du
+        from torchspin._fit_transforms import dp_du
+        J = J * dp_du(param_handler.kinds, p_phys)
+    if y.size != model_wrapper.data_len or not (np.isfinite(y).all() and np.isfinite(J).all()):
+        return None
+    model_wrapper._jac_memo = (key, (y, J))
+    return y, J
+
+
+def _symmetry_broken_starts(pvec, model_wrapper: ModelWrapper, param_handler) -> list:
+    """Start points for a derivative-based fit: ``[pvec]``, or displaced ones where ``pvec``
+    is a stationary point by symmetry.  With g = [2 2 2] the derivatives with respect to
+    g_x, g_y and g_z are equal, and that of a Gaussian width, a strain or a tilt angle is
+    zero at 0, so no derivative-based step can ever separate or move them.  Such parameters
+    show up as parallel or vanishing columns of the Jacobian; they are moved by a few
+    percent of their range, once per inequivalent choice of signs (up to four)."""
+    pvec = np.asarray(pvec, dtype=float)
+    res = _exact_model_jacobian(pvec, model_wrapper, param_handler)
+    if res is None:
+        return [pvec]
+    lb, ub = param_handler.get_bounds()
+    span = np.where(np.isfinite(ub - lb), ub - lb, 0.1 * np.maximum(np.abs(pvec), 1.0))
+    C = res[1] * span
+    norm = np.linalg.norm(C, axis=0)
+    zero = norm <= 1e-6 * norm.max()
+    U = C / np.where(zero, 1.0, norm)
+    parallel = np.abs(U.T @ U) > 1.0 - 1e-7
+    groups, seen = [], set()
+    for i in range(pvec.size):
+        if i in seen:
+            continue
+        g = [i] if zero[i] else [j for j in range(pvec.size) if parallel[i, j] and not zero[j]]
+        seen.update(g)
+        if zero[i] or len(g) > 1:
+            groups.append(g)
+    if not groups:
+        return [pvec]
+    # a width below about two field bins has no effect at all: move on until it has one
+    dead = np.flatnonzero(zero)
+    step = np.full(pvec.size, 0.05)
+    for frac in (0.05, 0.15, 0.4):
+        if not dead.size:
+            break
+        step[dead] = frac
+        p = pvec.copy()
+        d = step[dead] * span[dead]
+        p[dead] += np.where((p[dead] + d <= ub[dead]), d, -d)
+        res = _exact_model_jacobian(np.clip(p, lb, ub), model_wrapper, param_handler)
+        if res is None:
+            break
+        dead = dead[np.linalg.norm(res[1][:, dead], axis=0) * span[dead] <= 1e-6 * norm.max()]
+    starts = []
+    n_split = sum(len(g) > 1 for g in groups)
+    for k in range(min(4, 2 ** max(n_split - 1, 0))):
+        p, split = pvec.copy(), 0
+        for g in groups:
+            if len(g) == 1:
+                shift = step[g]
+            else:
+                sign = -1.0 if split > 0 and (k >> (split - 1)) & 1 else 1.0
+                shift = sign * 0.05 * np.linspace(1.0, -1.0, len(g)) * (1.0 + 0.1 * split)
+                split += 1
+            for i, d in zip(g, shift * span[g]):
+                p[i] += d if lb[i] <= p[i] + d <= ub[i] else -d
+        starts.append(np.clip(p, lb, ub))
+    return starts
+
+
+def _use_exact_jacobian(pvec, model_wrapper: ModelWrapper, param_handler, tol: float = 1e-3) -> bool:
+    """Decide once per fit whether the exact Jacobian is used.  Its derivative along one
+    direction (every parameter moved, inside the bounds) is compared with a central
+    difference of the model itself, so a field that does not reach the graph, or a model
+    that is not smooth, falls back to finite differences instead of giving a wrong fit."""
+    if model_wrapper.exact_jacobian is None:
+        model_wrapper.exact_jacobian = False
+        lb, ub = param_handler.get_bounds()
+        p = np.asarray(pvec, dtype=float)
+        span = np.where(np.isfinite(ub - lb), ub - lb, np.maximum(np.abs(p), 1.0))
+        h = 1e-5 * span * (1.0 + 0.37 * np.cos(np.arange(p.size)))
+        p = np.clip(p, np.where(np.isfinite(lb), lb + h, -np.inf), np.where(np.isfinite(ub), ub - h, np.inf))
+        model_wrapper.exact_jacobian = None
+        res = _exact_model_jacobian(p, model_wrapper, param_handler)
+        ok = False
+        if res is not None:
+            try:
+                fd = 0.5 * (model_wrapper(p + h, param_handler) - model_wrapper(p - h, param_handler))
+                cols = res[1] * h
+                err = np.linalg.norm(cols.sum(axis=1) - fd)
+                # relative to the smallest column too: a missing column must not hide behind large ones
+                size = np.linalg.norm(cols, axis=0)
+                ok = bool((size > 0).all() and err <= tol * np.linalg.norm(fd) and err <= 0.1 * size.min())
+            except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                ok = False
+        model_wrapper.exact_jacobian = ok
+    return bool(model_wrapper.exact_jacobian)
+
+
+def _exact_residual_jacobian(pvec, data, model_wrapper, param_handler, options):
+    """``(residuals, J)`` of the scaled, baseline-corrected, target-transformed residuals,
+    or None.  The model's part is exact; scale and baseline are cheap vector operations and
+    are differentiated by central differences along each model column."""
+    res = _exact_model_jacobian(pvec, model_wrapper, param_handler)
+    if res is None:
+        return None
+    y, Jm = res
+    J = np.zeros_like(Jm)
+    ny = np.linalg.norm(y)
+    blocks = getattr(model_wrapper, 'blocks', None)
+    for i in range(Jm.shape[1]):
+        nc = np.linalg.norm(Jm[:, i])
+        if nc > 0:
+            h = 1e-6 * (ny if ny > 0 else 1.0) / nc
+            J[:, i] = (_residuals_of_model(y + h * Jm[:, i], data, options, blocks)[0]
+                       - _residuals_of_model(y - h * Jm[:, i], data, options, blocks)[0]) / (2 * h)
+    return _residuals_of_model(y, data, options, blocks)[0], J
 
 
 def _baseline_design(n: int, baseline_order: int) -> np.ndarray:
@@ -1232,6 +1784,23 @@ def _target_transform_adjoint(X: np.ndarray, target: str) -> np.ndarray:
     raise ValueError(f"Unknown target: '{target}'. Use 'fcn', 'int', or 'diff'")
 
 
+def _target_transform_adjoint_rows(X: np.ndarray, target: str, shape: tuple) -> np.ndarray:
+    """:func:`_target_transform_adjoint` of one block (row by row for 2-D blocks)."""
+    if len(shape) <= 1 or target == 'fcn':
+        return _target_transform_adjoint(X, target)
+    n = shape[-1]
+    return np.concatenate([_target_transform_adjoint(X[i:i + n], target) for i in range(0, len(X), n)])
+
+
+def _undo_target_transform_rows(X: np.ndarray, target: str, shape: tuple) -> np.ndarray:
+    """``T^-1 X`` along axis 0 for one block (``T``: :func:`_apply_target_transform_rows`)."""
+    if target == 'fcn':
+        return X
+    rows = X.reshape((-1, shape[-1]) + X.shape[1:])
+    out = np.diff(rows, axis=1, prepend=0) if target == 'int' else np.cumsum(rows, axis=1)
+    return out.reshape(X.shape)
+
+
 def _apply_target_transform(residuals: np.ndarray, target: str) -> np.ndarray:
     """Apply target transformation to residuals."""
     if target == 'fcn':
@@ -1242,6 +1811,171 @@ def _apply_target_transform(residuals: np.ndarray, target: str) -> np.ndarray:
         return np.diff(residuals, prepend=0)
     else:
         raise ValueError(f"Unknown target: '{target}'. Use 'fcn', 'int', or 'diff'")
+
+
+def _autoscale(sim: np.ndarray, data: np.ndarray, options: FitOptions):
+    """Scale and baseline of ``sim`` against ``data`` per ``FitOptions.autoscale``.
+
+    Returns ``(fit, scale, baseline, negative_scale)`` with ``fit = scale * sim
+    + baseline``.
+    """
+    negative_scale = False
+    if options.autoscale == 'lsq':
+        scale, baseline, negative_scale = _fit_scale_baseline_lsq(
+            sim, data, options.baseline,
+            negative_scale=options.lsq_negative_scale, return_negative=True)
+        fit = scale * sim + baseline
+    elif options.autoscale == 'maxabs':
+        scale = np.max(np.abs(data)) / (np.max(np.abs(sim)) + 1e-12)
+        # polynomial baseline fitted to what the scaled model leaves over
+        baseline = _fit_polynomial_baseline(data - scale * sim, options.baseline)
+        fit = scale * sim + baseline
+    else:  # 'none'
+        scale = 1.0
+        baseline = _fit_polynomial_baseline(data - sim, options.baseline)
+        fit = sim + baseline
+    return fit, scale, baseline, negative_scale
+
+
+class _DataBlocks:
+    """Layout of the data blocks of a global (multi-dataset) fit.
+
+    The blocks are flattened (C order) and concatenated into one vector, the
+    form the optimizers, the model wrapper and the uncertainty estimate work
+    with; :func:`compute_residuals` splits it again per block.
+
+    Attributes
+    ----------
+    shapes : list of tuple
+        Shape of each data block.
+    slices : list of slice
+        Position of each block in the concatenated vector.
+    weights : numpy.ndarray
+        ``FitOptions.weights`` (all 1 when unset).
+    norm_weights : numpy.ndarray
+        ``weights / c`` with ``c = sqrt(sum w_b**2 N_b / sum N_b)``, so the
+        RMS of the weighted residual vector is the weighted RMSD and equal
+        weights leave the residuals unchanged.
+    data : numpy.ndarray
+        Concatenated, flattened data.
+    """
+
+    def __init__(self, blocks, weights=None):
+        arrays = []
+        for b in blocks:
+            if isinstance(b, torch.Tensor):
+                b = b.detach().cpu().numpy()
+            arrays.append(np.asarray(b, dtype=float))
+        if not arrays:
+            raise ValueError("esfit: data is an empty list of blocks")
+        for i, a in enumerate(arrays):
+            if a.size == 0:
+                raise ValueError(f"esfit: data block {i} is empty")
+        self.shapes = [a.shape for a in arrays]
+        sizes = [a.size for a in arrays]
+        edges = np.concatenate([[0], np.cumsum(sizes)])
+        self.slices = [slice(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
+        self.data = np.concatenate([a.ravel() for a in arrays])
+        w = np.ones(len(arrays)) if weights is None else np.asarray(weights, dtype=float).ravel()
+        if w.size != len(arrays):
+            raise ValueError(
+                f"esfit: FitOptions.weights has {w.size} entries but data has {len(arrays)} block(s)")
+        if not np.all(np.isfinite(w)) or np.any(w < 0) or not np.any(w > 0):
+            raise ValueError(f"esfit: FitOptions.weights must be finite, >= 0 and not all 0, got {w.tolist()}")
+        self.weights = w
+        n = np.asarray(sizes, dtype=float)
+        self.norm_weights = w / np.sqrt(np.sum(w**2 * n) / np.sum(n))
+
+    @property
+    def n_blocks(self) -> int:
+        return len(self.shapes)
+
+    def split(self, vec) -> list:
+        """Per-block arrays (in the data blocks' shapes) of a concatenated vector."""
+        vec = np.asarray(vec)
+        return [vec[sl].reshape(shape) for sl, shape in zip(self.slices, self.shapes)]
+
+
+def _is_block_list(data) -> bool:
+    """Whether ``data`` is a list/tuple of array or tensor blocks (a global fit).
+
+    A list of numbers, or nested Python lists, is one array, as before.
+    """
+    return (isinstance(data, (list, tuple)) and len(data) > 0
+            and all(isinstance(b, (np.ndarray, torch.Tensor)) and np.ndim(b) >= 1 for b in data))
+
+
+class _BlockModel:
+    """A block model ``model_fn(p) -> [block, ...]`` as a model returning the
+    concatenated, flattened blocks (module level, so it pickles for workers)."""
+
+    def __init__(self, model_fn: Callable, blocks: _DataBlocks):
+        self.model_fn = model_fn
+        self.shapes = list(blocks.shapes)
+
+    def __call__(self, p):
+        out = self.model_fn(p)
+        if isinstance(out, torch.Tensor) or not isinstance(out, (list, tuple)):
+            raise ValueError(
+                f"esfit: with data given as a list of {len(self.shapes)} blocks the model must "
+                f"return a list or tuple of {len(self.shapes)} arrays, got {type(out).__name__}")
+        if len(out) != len(self.shapes):
+            raise ValueError(
+                f"esfit: the model returned {len(out)} block(s) but data has {len(self.shapes)}")
+        parts = []
+        graph = any(isinstance(b, torch.Tensor) and b.requires_grad for b in out)
+        for i, (b, shape) in enumerate(zip(out, self.shapes)):
+            if graph:
+                b = torch.as_tensor(b).to(torch.float64)
+            elif isinstance(b, torch.Tensor):
+                b = b.detach().cpu().numpy()
+            if not graph:
+                b = np.asarray(b, dtype=float)
+            if int(np.prod(b.shape)) != int(np.prod(shape)) or (b.ndim > 1 and tuple(b.shape) != shape):
+                raise ValueError(
+                    f"esfit: model block {i} has shape {b.shape} but data block {i} has shape {shape}")
+            parts.append(b.reshape(-1))
+        return torch.cat(parts) if graph else np.concatenate(parts)
+
+
+def _apply_target_transform_rows(residuals: np.ndarray, target: str, shape: tuple) -> np.ndarray:
+    """Target transformation of one block, along its last axis (row by row for
+    2-D blocks); identical to :func:`_apply_target_transform` for 1-D blocks."""
+    if len(shape) <= 1 or target == 'fcn':
+        return _apply_target_transform(residuals, target)
+    rows = residuals.reshape(-1, shape[-1])
+    if target == 'int':
+        return np.cumsum(rows, axis=1).ravel()
+    if target == 'diff':
+        return np.diff(rows, axis=1, prepend=0).ravel()
+    return _apply_target_transform(residuals, target)       # raises for an unknown target
+
+
+def _compute_block_residuals(sim, data, options, blocks):
+    """:func:`compute_residuals` of a global fit: scale, baseline and target per
+    block, residuals multiplied by the normalized block weights and stacked."""
+    parts, fits, raws, scales, baselines, rmsd_blocks = [], [], [], [], [], []
+    negative = False
+    for sl, shape, w in zip(blocks.slices, blocks.shapes, blocks.norm_weights):
+        fit_b, scale_b, base_b, neg_b = _autoscale(sim[sl], data[sl], options)
+        raw_b = fit_b - data[sl]
+        r_b = _apply_target_transform_rows(raw_b, options.target, shape)
+        negative = negative or bool(neg_b and w > 0)
+        rmsd_blocks.append(float(np.sqrt(np.mean(r_b**2))))
+        parts.append(w * r_b)
+        fits.append(fit_b); raws.append(raw_b); scales.append(float(scale_b)); baselines.append(base_b)
+    residuals = np.concatenate(parts)
+    rmsd = np.sqrt(np.mean(residuals**2))
+    info = {
+        'sim': sim,
+        'fit': np.concatenate(fits),
+        'scale': scales,
+        'baseline': np.concatenate(baselines),
+        'residuals_raw': np.concatenate(raws),
+        'negative_scale': negative,
+        'rmsd_blocks': rmsd_blocks,
+    }
+    return residuals, rmsd, info
 
 
 def compute_residuals(
@@ -1276,25 +2010,17 @@ def compute_residuals(
     info : dict
         Additional info (sim, scale, baseline, fit, etc.)
     """
-    # 1. Evaluate model
-    sim = model_wrapper(pvec_active, param_handler)
-    
+    return _residuals_of_model(model_wrapper(pvec_active, param_handler), data, options,
+                               getattr(model_wrapper, 'blocks', None))
+
+
+def _residuals_of_model(sim: np.ndarray, data: np.ndarray, options: FitOptions, blocks: Optional[_DataBlocks] = None):
+    """:func:`compute_residuals` for a given model output ``sim`` (global fit: per-block
+    scale, baseline and target, weighted and stacked)."""
+    if blocks is not None:
+        return _compute_block_residuals(sim, data, options, blocks)
     # 2. Apply autoscaling
-    negative_scale = False
-    if options.autoscale == 'lsq':
-        scale, baseline, negative_scale = _fit_scale_baseline_lsq(
-            sim, data, options.baseline,
-            negative_scale=options.lsq_negative_scale, return_negative=True)
-        fit = scale * sim + baseline
-    elif options.autoscale == 'maxabs':
-        scale = np.max(np.abs(data)) / (np.max(np.abs(sim)) + 1e-12)
-        # polynomial baseline fitted to what the scaled model leaves over
-        baseline = _fit_polynomial_baseline(data - scale * sim, options.baseline)
-        fit = scale * sim + baseline
-    else:  # 'none'
-        scale = 1.0
-        baseline = _fit_polynomial_baseline(data - sim, options.baseline)
-        fit = sim + baseline
+    fit, scale, baseline, negative_scale = _autoscale(sim, data, options)
     
     # 3. Compute residuals
     residuals_raw = fit - data
@@ -1611,6 +2337,16 @@ class _FitProgress:
         self.elapsed_s: Optional[float] = None
         self.n_failed_evals = 0
         self._warned: set = set()
+        # FitOptions.keep_history: every (x, f) pair; esfit sets to_physical to map
+        # the optimizer's coordinates to the physical parameters the model saw
+        self.history: Optional[list] = [] if getattr(options, 'keep_history', False) else None
+        self.to_physical: Optional[Callable] = None
+
+    def _keep(self, x, f) -> None:
+        x = np.array(x, dtype=float, copy=True)
+        if self.to_physical is not None:
+            x = self.to_physical(x)
+        self.history.append((x, float(f)))
 
     def warn_once(self, key: str, message: str) -> None:
         """Issue ``message`` as a RuntimeWarning the first time ``key`` occurs in this fit."""
@@ -1675,6 +2411,8 @@ class _FitProgress:
     def record(self, x, f: float, emit: bool = True) -> None:
         self.n_evaluations += 1
         self._count_failures((f,))
+        if self.history is not None:
+            self._keep(x, f)
         f = float(f)
         self.last_f = f
         if f < self.best_f:
@@ -1690,6 +2428,9 @@ class _FitProgress:
         F = np.asarray(F, dtype=float).ravel()
         if F.size == 0:
             return
+        if self.history is not None:
+            for x, f in zip(np.asarray(X), F):
+                self._keep(x, f)
         self.n_evaluations += int(F.size)
         i = int(np.argmin(F))
         self.last_f = float(F[i])
@@ -2641,6 +3382,60 @@ def _optimize_levmar(
                           nit=it, success=True, message=message)
 
 
+def _optimize_lm(objective_fn, p0, bounds, options: FitOptions, resid_fn, data, model_wrapper,
+                 param_handler) -> OptimizeResult:
+    """Bounded Levenberg-Marquardt (:func:`torchspin._lm.bounded_lm`) with the exact Jacobian
+    where the model has one, finite differences otherwise."""
+    from dataclasses import replace
+
+    from torchspin._lm import bounded_lm
+    tracker = _tracker_of(objective_fn)
+    lb, ub = bounds
+
+    def residual(x):
+        try:
+            r = _finite_residuals(x, resid_fn)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
+            tracker.record(x, _FailedEval(_FAILED_RMSD, f"{type(e).__name__}: {e}"))
+            return np.full(len(data), 1e10)
+        tracker.record(x, _rms(r))
+        return r
+
+    starts = _symmetry_broken_starts(p0, model_wrapper, param_handler)
+    exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
+    if not exact:
+        starts = [p0]
+
+    def jac(x):
+        res = _exact_residual_jacobian(x, data, model_wrapper, param_handler, options) if exact else None
+        if res is None:
+            return _jacobian_finite_diff(residual, x, lb=lb, ub=ub)
+        # counted, but not a candidate for the best point: at an accidental symmetry
+        # (gx == gy, both varied) the graph uses a lower-symmetry powder grid
+        tracker.n_evaluations += 1
+        tracker.maybe_emit()
+        tracker.check()
+        return res[1]
+
+    def run(x, opts):
+        fit = bounded_lm(residual, x, jac, bounds, max_nfev=int(opts.max_iter), ftol=opts.tol_fun, xtol=opts.tol_x)
+        return OptimizeResult(x=fit.x, fun=_rms(fit.fun), success=bool(fit.success), message=fit.message,
+                              nfev=int(fit.nfev), nit=int(fit.njev), jac=fit.jac)
+    if len(starts) == 1:
+        best = run(starts[0], options)
+    else:
+        # a few steps from every start; the best one is finished, and another one only if
+        # its few steps already got below that result
+        few = replace(options, max_iter=min(6, options.max_iter))
+        pilots = sorted((run(p, few) for p in starts), key=lambda r: r.fun)
+        best = run(pilots[0].x, options)
+        for pilot in pilots[1:]:
+            if pilot.fun < best.fun:
+                best = min(best, run(pilot.x, options), key=lambda r: r.fun)
+    _warn_dead_jacobian_columns(best.jac, 'lm')
+    return best
+
+
 def _optimize_trf(
     objective_fn: Callable,
     p0: np.ndarray,
@@ -2759,8 +3554,10 @@ def _estimate_uncertainties(
     # The probes stay inside the bounds: a parameter on a bound gets a one-sided
     # difference into the interior instead of a probe the model may reject.
     lb, ub = param_handler.get_bounds()
-    J_all = _jacobian_finite_diff(residuals_fn, pfit, n_workers=options.n_workers, workers=options.workers,
-                                  lb=lb, ub=ub)
+    exact = _exact_residual_jacobian(pfit, data, model_wrapper, param_handler, options) \
+        if model_wrapper.exact_jacobian else None
+    J_all = exact[1] if exact is not None else _jacobian_finite_diff(
+        residuals_fn, pfit, n_workers=options.n_workers, workers=options.workers, lb=lb, ub=ub)
     # A parameter the residuals do not depend on would get sigma = 0 from pinv,
     # which reads as perfectly determined. Report it as undetermined (nan)
     # instead and leave it out of the covariance of the others.
@@ -2805,7 +3602,34 @@ def _estimate_uncertainties(
         # HC1 sandwich estimator: avoid building O(n²) diagonal matrix
         # (M.T @ diag(r²) @ M) == (M.T * r²) @ M, M = T' J
         W   = residuals ** 2                          # (n_data,)
-        M   = _target_transform_adjoint(J, options.target)
+        blocks = getattr(model_wrapper, 'blocks', None)
+        if blocks is None:
+            M = _target_transform_adjoint(J, options.target)
+            slices = [slice(0, n_data)]
+        else:                                         # weighted residuals w T r of every block
+            slices = blocks.slices
+            M = np.concatenate([w * _target_transform_adjoint_rows(J[sl], options.target, shape)
+                                for sl, shape, w in zip(slices, blocks.shapes, blocks.norm_weights)])
+        # noise correlated between neighboring points: every block counts as N_eff points
+        n_eff = float(n_data)
+        if options.correlated_noise:
+            from torchspin.fitstats import effective_sample_size
+            noise = residuals
+            if options.target != 'fcn':
+                # these targets do not minimize the plain residuals, which therefore keep a
+                # smooth misfit from the parameter error itself; it is not noise: take out
+                # what the parameters can still explain
+                shapes = [(n_data,)] if blocks is None else blocks.shapes
+                ws = [1.0] if blocks is None else blocks.norm_weights
+                J_plain = np.concatenate([
+                    _undo_target_transform_rows(J[sl] / w, options.target, shape) if w > 0 else 0.0 * J[sl]
+                    for sl, shape, w in zip(slices, shapes, ws)])
+                noise = residuals - J_plain @ np.linalg.lstsq(J_plain, residuals, rcond=None)[0]
+            n_eff, M = 0.0, np.array(M, dtype=float)
+            for sl in slices:
+                n_b = effective_sample_size(noise[sl])
+                M[sl] *= np.sqrt((sl.stop - sl.start) / n_b)
+                n_eff += n_b
         JtWJ = (M.T * W) @ M                          # (n_params, n_params)
         cov  = JtJ_inv @ JtWJ @ JtJ_inv
         cov *= n_data / max(n_data - n_params, 1)     # degrees-of-freedom correction
@@ -2827,7 +3651,8 @@ def _estimate_uncertainties(
             'pstd': pstd,
             'ci95': ci95,
             'cov': cov,
-            'corr': corr
+            'corr': corr,
+            'n_eff': n_eff,
         }
     except np.linalg.LinAlgError as e:
         if options.verbosity > 0:
@@ -2960,9 +3785,9 @@ def _compute_fit_diagnostics(
     }
 
 
-_METHODS = ('simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
+_METHODS = ('auto', 'lm', 'simplex', 'lbfgsb', 'powell', 'grid', 'montecarlo', 'genetic', 'swarm', 'global', 'levmar', 'trf')
 # methods that work with infinite bounds (the others normalize to [lb, ub] or sample in it)
-_UNBOUNDED_OK = ('lbfgsb', 'powell', 'trf')
+_UNBOUNDED_OK = ('lm', 'lbfgsb', 'powell', 'trf')
 
 
 def _validate_fit_options(options: 'FitOptions') -> None:
@@ -2989,14 +3814,314 @@ def _validate_fit_options(options: 'FitOptions') -> None:
         raise ValueError(f"FitOptions.baseline must be an int >= -1, got {b!r}.")
 
 
+def _seed_from_result(p0, resume: 'FitResult'):
+    """``p0`` with the parameters of ``resume`` set to ``resume.pfit`` (by name)."""
+    from torchspin._fit_transforms import seed_p0
+    names = list(resume.pnames)
+    pfit = np.asarray(resume.pfit, dtype=float).ravel()
+    if len(names) != pfit.size:
+        raise ValueError(
+            f"resume: {len(names)} parameter names but {pfit.size} values in pfit")
+    return seed_p0(p0, names, pfit)
+
+
+def _check_resume(handler: 'ParameterHandler', resume: 'FitResult', explicit_bounds: bool) -> None:
+    """Names of ``resume`` must be parameters of this fit and cover its active ones."""
+    full = list(handler.pnames)
+    active = handler.get_names()
+    unknown = [n for n in resume.pnames if n not in full]
+    if unknown:
+        raise ValueError(
+            f"resume: parameter(s) {unknown} are not parameters of this fit {full}")
+    missing = [n for n in active if n not in resume.pnames]
+    if missing:
+        raise ValueError(
+            f"resume: active parameter(s) {missing} of this fit are not in the resumed "
+            f"result (its parameters: {list(resume.pnames)})")
+    if explicit_bounds:
+        vals = dict(zip(resume.pnames, np.asarray(resume.pfit, dtype=float).ravel()))
+        for name, lo, hi in zip(full, handler.lb, handler.ub):
+            v = vals.get(name)
+            if v is not None and not (lo <= v <= hi):
+                raise ValueError(
+                    f"resume: {name} = {v!r} lies outside the bounds [{lo!r}, {hi!r}] of this fit")
+
+
+def _history_point(x, handler) -> np.ndarray:
+    """The physical active parameters the model received for optimizer point ``x``."""
+    lo, hi = handler.get_bounds()
+    xc = np.clip(np.asarray(x, dtype=float), lo, hi)
+    to_physical = getattr(handler, 'to_physical', None)
+    return to_physical(xc) if to_physical is not None else xc
+
+
+def _finalize_result(result: 'FitResult', param_handler, base_handler, tracker: '_FitProgress',
+                     options: 'FitOptions') -> None:
+    """Report transformed fits in physical units and attach bounds, layout and history."""
+    from torchspin._fit_transforms import TransformedParameterHandler
+    if isinstance(param_handler, TransformedParameterHandler):
+        u_fit = np.asarray(result.pfit, dtype=float)
+        result.pfit = param_handler.to_physical(u_fit)
+        result.p_start = param_handler.to_physical(np.asarray(result.p_start, dtype=float))
+        unc = param_handler.uncertainties_to_physical(
+            u_fit, {'pstd': result.pstd, 'ci95': result.ci95, 'cov': result.cov, 'corr': result.corr})
+        result.pstd, result.ci95, result.cov, result.corr = unc['pstd'], unc['ci95'], unc['cov'], unc['corr']
+        result.transforms = dict(param_handler.transforms)
+    result.p_full = np.asarray(base_handler.to_full(np.asarray(result.pfit, dtype=float)), dtype=float)
+    result.pnames_full = list(base_handler.pnames)
+    result.lb = np.array(base_handler.lb, dtype=float)
+    result.ub = np.array(base_handler.ub, dtype=float)
+    result.history = tracker.history
+    result.tie = dict(options.tie) if options.tie else None
+
+
+def reduce_bounds(result: FitResult, k: float = 3.0):
+    """Narrow the bounds of a fit to ``pfit +/- k * pstd``, for a refinement fit.
+
+    Each active parameter gets the interval ``pfit +/- k * pstd`` intersected
+    with the bounds of the original fit, so the new bounds always lie within
+    the old ones and contain ``pfit``. For a parameter fitted with a
+    ``'log'`` or ``'softplus'`` transform the interval is taken in the
+    transformed coordinate, ``f^-1(u +/- k * sigma_u)`` (the same
+    construction as ``FitResult.ci95``), so it stays positive. A parameter
+    whose ``pstd`` is ``nan`` or 0 keeps its original bounds; fixed
+    parameters keep ``lb == ub``.
+
+    Parameters
+    ----------
+    result : FitResult
+        A result of :func:`esfit` with uncertainties (``pstd`` not ``None``)
+        and bounds (``result.lb``/``result.ub``, recorded by esfit).
+    k : float, default 3.0
+        Half-width of the new interval in standard deviations; must be > 0.
+
+    Returns
+    -------
+    lb, ub
+        The narrowed bounds in the form :func:`esfit` takes as ``lb``/``ub``:
+        for an array-style fit two arrays of shape ``(n_total,)`` (all
+        parameters, fixed ones included); for a dict-style fit two dicts in
+        the layout of ``vary``, e.g. ``{'Sys': {'lw': [[0.0], [0.45]]}}``,
+        with array fields as nested lists.
+
+    Raises
+    ------
+    ValueError
+        If ``k <= 0``, ``result.pstd`` is ``None`` (fit with
+        ``compute_uncertainties=True``), or the result carries no bounds.
+
+    See Also
+    --------
+    esfit : pass the bounds back with ``resume=result`` to start at ``pfit``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from torchspin import esfit, FitOptions, reduce_bounds
+    >>> x = np.linspace(-5, 5, 201)
+    >>> rng = np.random.default_rng(0)
+    >>> model = lambda p: np.exp(-0.5 * ((x - p[0]) / p[1]) ** 2)
+    >>> data = model([0.5, 1.2]) + 0.01 * rng.standard_normal(x.size)
+    >>> res = esfit(data, model, [0.0, 1.0], vary=[2.0, 0.5],
+    ...             options=FitOptions(method='levmar'))
+    >>> lb, ub = reduce_bounds(res, k=3.0)
+    >>> bool(np.all(lb >= res.lb) and np.all(ub <= res.ub))
+    True
+    >>> res2 = esfit(data, model, [0.0, 1.0], lb=lb, ub=ub, resume=res,
+    ...              options=FitOptions(method='levmar'))
+    """
+    from torchspin import _fit_transforms as _ft
+    if not k > 0:
+        raise ValueError(f"reduce_bounds: k must be > 0, got {k!r}")
+    if result.pstd is None:
+        raise ValueError(
+            "reduce_bounds: result has no pstd; fit with FitOptions(compute_uncertainties=True)")
+    if result.lb is None or result.ub is None or result.p_full is None or result.pnames_full is None:
+        raise ValueError(
+            "reduce_bounds: result carries no bounds (FitResult.lb/ub); it was not made by "
+            "this version of esfit")
+    lb_full = np.array(result.lb, dtype=float)
+    ub_full = np.array(result.ub, dtype=float)
+    active = ~np.asarray(result.p_fixed, dtype=bool)
+    tf = result.transforms or {}
+    kinds = [tf.get(n, 'linear') for n in result.pnames]
+    pfit = np.asarray(result.pfit, dtype=float)
+    pstd = np.asarray(result.pstd, dtype=float)
+    lb_a, ub_a = lb_full[active], ub_full[active]
+    u = _ft.forward(kinds, pfit)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        su = pstd / _ft.dp_du(kinds, pfit)
+    lo = _ft.inverse(kinds, u - k * su)
+    hi = _ft.inverse(kinds, u + k * su)
+    new_lb = np.maximum(lb_a, lo)
+    new_ub = np.minimum(ub_a, hi)
+    ok = np.isfinite(su) & (su > 0) & (new_lb < new_ub)
+    lb_full[active] = np.where(ok, new_lb, lb_a)
+    ub_full[active] = np.where(ok, new_ub, ub_a)
+    if _ft.is_dict_style_names(result.pnames_full):
+        return (_ft.names_to_nested(result.pnames_full, lb_full),
+                _ft.names_to_nested(result.pnames_full, ub_full))
+    return lb_full, ub_full
+
+
+def _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume) -> 'FitResult':
+    """:func:`esfit` of a dict-style fit with ``Options.GridSize='adaptive'``: the grid is chosen at
+    the start values and kept during the fit, so that the spectrum changes smoothly with the
+    parameters. If the fitted parameters need a finer one, the fit is continued with it."""
+    from torchspin import _fit_transforms as _ft
+    from torchspin.pepper import adaptive_grid_size
+
+    def grid_at(names, values):
+        q = _ft.seed_p0(p0, names, values) if names else p0
+        return adaptive_grid_size(q['Sys'], q['Exp'], q['Opt'])
+
+    def on_grid(q, grid):
+        return dict(q, Opt=dataclasses.replace(q['Opt'], GridSize=list(grid)))
+    if resume is not None:
+        grid = grid_at(list(resume.pnames), resume.pfit)
+    else:
+        grid = grid_at(None, None)
+    res = esfit(data, model_fn, on_grid(p0, grid), vary=vary, lb=lb, ub=ub, options=options, resume=resume)
+    for _ in range(3):
+        needed = grid_at(res.pnames_full, res.p_full)
+        if needed[0] <= grid[0] or res.interrupted:
+            break
+        grid = needed
+        start = _ft.seed_p0(p0, res.pnames_full, np.clip(res.p_full, res.lb, res.ub))
+        finer = esfit(data, model_fn, on_grid(start, grid), lb=_ft.names_to_nested(res.pnames_full, res.lb),
+                      ub=_ft.names_to_nested(res.pnames_full, res.ub), options=options)
+        finer.n_evaluations += res.n_evaluations
+        finer.elapsed_s += res.elapsed_s
+        finer.p_start = res.p_start
+        res = finer
+    res.message = f"{res.message} (powder grid {grid})"
+    return res
+
+
+_LOCAL_METHODS = ('lm', 'simplex', 'levmar', 'trf', 'lbfgsb', 'powell')
+
+
+def _run_method(method: str, objective_fn: Callable, p0: np.ndarray, bounds, options: FitOptions,
+                resid_fn: Optional[Callable] = None, data=None, model_wrapper=None, param_handler=None) -> OptimizeResult:
+    """Run optimizer ``method`` from ``p0`` (``resid_fn`` for lm, levmar and trf, the rest for lm)."""
+    if method == 'lm':
+        return _optimize_lm(objective_fn, p0, bounds, options, resid_fn=resid_fn, data=data,
+                            model_wrapper=model_wrapper, param_handler=param_handler)
+    if method == 'simplex':
+        return _optimize_simplex(objective_fn, p0, bounds, options)
+    if method == 'lbfgsb':
+        return _optimize_lbfgsb(objective_fn, p0, bounds, options)
+    if method == 'powell':
+        return _optimize_powell(objective_fn, p0, bounds, options)
+    if method == 'grid':
+        return _optimize_grid(objective_fn, p0, bounds, options)
+    if method == 'montecarlo':
+        return _optimize_montecarlo(objective_fn, p0, bounds, options)
+    if method == 'genetic':
+        return _optimize_genetic(objective_fn, p0, bounds, options)
+    if method == 'swarm':
+        return _optimize_swarm(objective_fn, p0, bounds, options)
+    if method == 'global':
+        return _optimize_global(objective_fn, p0, bounds, options)
+    local_solver = _optimize_trf if method == 'trf' else _optimize_levmar
+    return local_solver(objective_fn, p0, bounds, options, resid_fn=resid_fn)
+
+
+def _sobol_starts(lb: np.ndarray, ub: np.ndarray, n: int, seed: Optional[int]) -> np.ndarray:
+    """``n`` scrambled Sobol points in the box ``[lb, ub]`` (seeded with ``seed``)."""
+    from scipy.stats import qmc
+    d = len(lb)
+    if seed is None:
+        sampler = qmc.Sobol(d, scramble=True)
+    else:
+        try:
+            sampler = qmc.Sobol(d, scramble=True, rng=np.random.default_rng(seed))
+        except TypeError:                       # SciPy < 1.15
+            sampler = qmc.Sobol(d, scramble=True, seed=np.random.default_rng(seed))
+    m = int(np.ceil(np.log2(max(n, 1))))
+    U = sampler.random_base2(m)[:n]             # a power of 2 keeps the sequence balanced
+    return lb + U * (ub - lb)
+
+
+def _cluster_endpoints(X: np.ndarray, F: np.ndarray, lb: np.ndarray, ub: np.ndarray,
+                       tol: float) -> list:
+    """Greedy leader clustering of multi-start endpoints, best first.
+
+    Endpoints are visited in order of increasing objective (ties: lower start
+    index first); each joins the first cluster whose leader (its best point) is
+    within ``tol`` in every coordinate of the bounds rescaled to [-1, 1], or
+    starts a new cluster. Returns ``[(leader_index, member_indices), ...]``
+    ordered by the leaders' objective.
+    """
+    Z = 2.0 * (X - lb) / (ub - lb) - 1.0
+    F = np.where(np.isfinite(F), F, np.inf)
+    clusters: list = []
+    for i in np.argsort(F, kind='stable'):
+        for leader, members in clusters:
+            if np.max(np.abs(Z[i] - Z[leader])) < tol:
+                members.append(int(i))
+                break
+        else:
+            clusters.append((int(i), [int(i)]))
+    return clusters
+
+
+def _multistart(first: OptimizeResult, run: Callable, lb: np.ndarray, ub: np.ndarray,
+                options: FitOptions, tracker: '_FitProgress'):
+    """Run ``run(start)`` from ``n_starts - 1`` Sobol starts besides ``first`` (the
+    fit from ``p0``), cluster the endpoints and return ``(best, alternatives)``:
+    the best cluster's optimizer result and, per other cluster, a dict with the
+    endpoint ``x`` (optimizer coordinates), ``rmsd`` and ``n_hits``."""
+    n = int(options.n_starts)
+    results = [first]
+    for k, start in enumerate(_sobol_starts(lb, ub, n - 1, options.seed), start=2):
+        tracker.set_phase(f'{options.method} start {k}/{n}')
+        results.append(run(start))
+    X = np.array([np.clip(np.asarray(r.x, dtype=float), lb, ub) for r in results])
+    F = np.array([float(r.fun) for r in results])
+    clusters = _cluster_endpoints(X, F, lb, ub, float(options.cluster_tol))
+    lead, members = clusters[0]
+    best = results[lead]
+    out = OptimizeResult(
+        x=X[lead], fun=F[lead], success=best.success,
+        message=(f"multi-start: {n} starts, {len(clusters)} distinct minima, best from start "
+                 f"{lead} ({len(members)} hit(s)): {best.message}"),
+        nit=int(sum(getattr(r, 'nit', getattr(r, 'nfev', 0)) or 0 for r in results)),
+        nfev=int(sum(getattr(r, 'nfev', 0) or 0 for r in results)))
+    alternatives = [{'x': X[i], 'rmsd': float(F[i]), 'n_hits': len(m)} for i, m in clusters[1:]]
+    return out, alternatives
+
+
+def _alternatives_report(alternatives: list, param_handler, rmsd_best: float, n_res: int,
+                         n_active: int) -> list:
+    """FitResult.alternatives: physical ``pfit``, ``rmsd``, ``delta_ssr``,
+    ``delta_chi2`` (on the scale of the best fit's noise variance) and ``n_hits``."""
+    to_physical = getattr(param_handler, 'to_physical', None)
+    ssr_best = n_res * rmsd_best**2
+    s2 = ssr_best / max(n_res - n_active, 1)
+    out = []
+    for alt in alternatives:
+        x = np.asarray(alt['x'], dtype=float)
+        delta_ssr = n_res * alt['rmsd']**2 - ssr_best
+        if s2 > 0:
+            delta_chi2 = delta_ssr / s2
+        else:
+            delta_chi2 = 0.0 if delta_ssr <= 0 else float('inf')
+        out.append({'pfit': to_physical(x) if to_physical is not None else x.copy(),
+                    'rmsd': float(alt['rmsd']), 'delta_ssr': float(delta_ssr),
+                    'delta_chi2': float(delta_chi2), 'n_hits': int(alt['n_hits'])})
+    return out
+
+
 def esfit(
-    data: Union[np.ndarray, torch.Tensor],
+    data: Union[np.ndarray, torch.Tensor, Sequence],
     model_fn: Callable,
     p0: Union[np.ndarray, dict],
     vary: Optional[Union[np.ndarray, dict]] = None,
     lb: Optional[Union[np.ndarray, dict]] = None,
     ub: Optional[Union[np.ndarray, dict]] = None,
-    options: Optional[FitOptions] = None
+    options: Optional[FitOptions] = None,
+    resume: Optional[FitResult] = None,
 ) -> FitResult:
     """Fit a model to data by least squares (port of EasySpin's ``esfit``).
 
@@ -3007,9 +4132,15 @@ def esfit(
 
     Parameters
     ----------
-    data : array_like or torch.Tensor
+    data : array_like or torch.Tensor, or list/tuple of them
         Experimental data. Flattened to 1-D, so any shape works as long as
-        the model returns the same number of values (``n_data``).
+        the model returns the same number of values (``n_data``). A list or
+        tuple of arrays/tensors (each at least 1-D, any shapes, e.g. spectra
+        at two frequencies or a field x time map) is a global fit: the model
+        must then return a list or tuple of as many blocks, each with the
+        shape (or, for a 1-D model block, the size) of its data block, and
+        each block gets its own scale and baseline (see Notes). A list of
+        numbers or a nested list stays a single array.
     model_fn : callable
         The model. Its calling convention depends on ``p0``:
 
@@ -3030,7 +4161,8 @@ def esfit(
           deep copy of ``p0`` whose varied fields hold the trial values.
 
         The output may be any array-like or tensor (detached and flattened);
-        it must have ``n_data`` elements.
+        it must have ``n_data`` elements (for a global fit: one block per data
+        block).
     p0 : array_like, shape (n_params,), or dict
         Start values. Array style: one float per parameter. Dict style: a
         mapping from names to objects, e.g. ``{'Sys': SpinSystem(...),
@@ -3041,10 +4173,22 @@ def esfit(
         :class:`~torchspin.spinsystem.SpinSystem` that is the normalized
         shape, e.g. ``g`` is ``(nElectrons, 3)``, ``A`` is ``(nNuclei,
         3*nElectrons)`` and ``lw`` is ``[GaussianFWHM, LorentzianFWHM]``.
+        ``p0['Sys']`` may be a list of spin systems (a mixture, for
+        :func:`~torchspin.pepper` and the other simulators that take one);
+        the parameters are then named ``'Sys[0].g[0,0]'``,
+        ``'Sys[1].weight'`` and so on.
     vary : array_like, shape (n_params,), or dict, optional
         Allowed variation: the bounds are ``p0 - vary`` and ``p0 + vary``,
         and ``vary = 0`` fixes a parameter. Dict style mirrors ``p0``, e.g.
         ``{'Sys': {'lw': [0.0, 0.3]}}``, each value in the shape of its field.
+        Dimensions of length 1 may be left out (``'g': [0.01, 0.01, 0.02]``),
+        and one number applies to every element (``'g': 0.01``). For a
+        mixture give a list with one entry per component, e.g. ``{'Sys':
+        [{'g': 0.01}, {'weight': 0.5}]}`` (``None`` or ``{}`` for a component
+        that is not varied), or name components: ``{'Sys[1]': {'weight':
+        0.5}}``. With ``autoscale`` on, only ratios of weights are defined, so
+        keep one component's weight fixed. Parameters that must stay equal or
+        proportional are tied with ``FitOptions.tie``.
         In the dict style the lower bound of fields that cannot be negative
         (``lw``, ``lwpp``, ``lwEndor``, ``HStrain``, ``HStrainL``,
         ``gStrain``, ``AStrain``, ``DStrain``, ``weight``, ``initState``,
@@ -3060,8 +4204,19 @@ def esfit(
         ``+inf``, which only ``'lbfgsb'``, ``'powell'`` and ``'trf'`` handle;
         the other methods raise ``ValueError`` for an infinite bound.
     options : FitOptions, optional
-        Algorithm, scaling, baseline, target, budget, parallelism and
-        progress. Default ``FitOptions()``.
+        Algorithm, scaling, baseline, target, budget, parallelism,
+        progress, parameter transforms and history. Default
+        ``FitOptions()``.
+    resume : FitResult, optional
+        A previous result (e.g. from :meth:`FitResult.load`) to start from:
+        each parameter named in ``resume.pnames`` gets ``resume.pfit`` as
+        its value in ``p0`` before the bounds are formed, so with ``vary``
+        the bounds are centered on the resumed values, while explicit
+        ``lb``/``ub`` are used as given (and must contain them). The names
+        must match this fit's parameters: a name ``p0`` does not have, or an
+        active parameter of this fit missing from ``resume``, raises
+        ``ValueError``. Combine with :func:`reduce_bounds` to refine a fit
+        in narrowed bounds.
 
     Returns
     -------
@@ -3087,6 +4242,11 @@ def esfit(
         more than ``max_iter`` points. A model output with the wrong number of
         values raises ``ValueError`` only at the final evaluation, after the
         optimizer has run (see Notes).
+        ``FitOptions.transforms`` raises ``ValueError`` for an unknown
+        parameter name or transform, and for ``'log'``/``'softplus'`` on a
+        parameter whose lower bound is not finite and positive. ``resume``
+        raises ``ValueError`` when its parameter names do not match, or when
+        an array-style resumed value lies outside explicit ``lb``/``ub``.
     TypeError
         In the dict style, if a varied field is neither a number nor a
         list/array/tensor.
@@ -3121,13 +4281,57 @@ def esfit(
     ``autoscale='lsq'``".
 
     Uncertainties: the Jacobian of the target-transformed residuals with
-    respect to the active parameters is taken by central differences (step
+    respect to the active parameters is exact where the model has one (see
+    ``FitOptions.method``) and otherwise taken by central differences (step
     ``1e-7 * max(|p|, 1)``), the covariance is the HC1 sandwich estimator
     ``(J'J)^-1 J' diag(r^2) J (J'J)^-1 * n_data / (n_data - n_active)``, and
     ``ci95`` is ``pfit +/- 1.96 * pstd``. ``r`` are the untransformed
     residuals; for ``target='int'`` or ``'diff'`` the middle term is
     ``J' T diag(r^2) T' J`` with ``T`` the transformation, which accounts for
-    the correlation it gives the noise.
+    the correlation it gives the noise. This assumes noise that is independent
+    from point to point; for correlated noise the covariance is multiplied by
+    ``n_data / n_eff`` (``FitOptions.correlated_noise``, on by default;
+    ``FitResult.n_eff``). That factor is exact when the Jacobian varies slowly
+    over the correlation length, and somewhat too large otherwise.
+
+    Transforms (``FitOptions.transforms``): the optimizer sees ``u = f(p)``
+    with bounds ``f(lb)``, ``f(ub)`` and start ``f(p0)``; every model call
+    gets ``p = f^-1(u)``. The Jacobian above is taken in ``u`` (step
+    ``1e-7 * max(|u|, 1)``) and its covariance ``C_u`` is reported in
+    physical units by the delta method, ``cov = D C_u D`` with ``D =
+    diag(dp/du)`` at the fit (``dp/du = p ln 10`` for ``'log'``, ``1 -
+    exp(-p)`` for ``'softplus'``). ``ci95`` is computed in ``u`` and mapped
+    back, ``[f^-1(u - 1.96 sigma_u), f^-1(u + 1.96 sigma_u)]``: for a
+    nonlinear transform it is asymmetric about ``pfit`` (a log-normal
+    interval for ``'log'``), which describes a positive parameter better
+    than ``pfit +/- 1.96 * pstd``. The shape stays ``(n_active, 2)``.
+
+    Global fits (``data`` a list of blocks): the scale and the baseline are
+    fitted per block exactly as for a single array (the baseline polynomial
+    over the flattened block, so ``baseline=-1`` is the natural choice for a
+    2-D block), and ``target`` acts on each block separately (along its last
+    axis for a 2-D block, so ``'int'`` integrates each row). Each block's
+    transformed residuals are multiplied by its normalized weight
+    (``FitOptions.weights``) and the blocks are stacked into one residual
+    vector, which the optimizers minimize and the uncertainty estimate uses:
+    the information of all blocks adds up, so a block given twice with equal
+    weights reduces ``pstd`` by ``sqrt(2)`` (up to the HC1 factor
+    ``n_data / (n_data - n_active)``). ``rmsd`` is the RMS of that vector,
+    ``FitResult.rmsd_blocks`` the unweighted RMSD of each block. A model
+    that returns the wrong number of blocks or a wrong block shape raises
+    ``ValueError`` at the initial evaluation (any error of the model at
+    ``p0`` does in a global fit).
+
+    Multi-start (``FitOptions.n_starts > 1``): the chosen method runs from
+    ``p0`` and from ``n_starts - 1`` Sobol points within the (transformed)
+    bounds, serially, at about ``n_starts`` times the cost of one fit; all
+    starts share the evaluation budget accounting (``n_evaluations``,
+    ``max_time``, ``keep_history``). The endpoints are clustered
+    (``FitOptions.cluster_tol``); the fit is the best cluster's endpoint,
+    with residuals and uncertainties computed there as for a single fit,
+    and the other clusters are reported in ``FitResult.alternatives``.
+    ``n_iterations`` is the sum over the starts. With ``seed`` set the
+    starts, and so the result, are reproducible.
 
     Examples
     --------
@@ -3166,11 +4370,25 @@ def esfit(
     >>> res.pnames, round(float(res.pfit[0]), 2)
     (['Sys.lw[1]'], 0.5)
     """
-    # 1. Validate inputs
-    data = np.asarray(data).ravel()
+    # 1. Validate inputs (a list of array blocks is a global fit)
     if options is None:
         options = FitOptions()
+    if isinstance(p0, dict) and getattr(p0.get('Opt'), 'GridSize', None) == 'adaptive':
+        return _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume)
     _validate_fit_options(options)
+    blocks = None
+    if _is_block_list(data):
+        blocks = _DataBlocks(data, options.weights)
+        data = blocks.data
+    else:
+        data = np.asarray(data).ravel()
+        if options.weights is not None and np.size(options.weights) != 1:
+            raise ValueError(
+                f"esfit: FitOptions.weights has {np.size(options.weights)} entries but data is a "
+                "single array (give data as a list of blocks for a global fit)")
+    n_starts = int(options.n_starts)
+    if n_starts < 1:
+        raise ValueError(f"esfit: FitOptions.n_starts must be >= 1, got {options.n_starts!r}")
 
     # Resolve target='auto' (opt-in since B131; the default is 'fcn', as in
     # EasySpin 6): 'int' for derivative-like data (mean << std, typical of
@@ -3180,6 +4398,11 @@ def esfit(
         data_mean = float(np.abs(np.mean(data)))
         data_std = float(np.std(data))
         is_derivative_like = data_std > 0 and data_mean < 0.1 * data_std
+        if blocks is not None:
+            # global fit: 'int' only when every block is derivative-like
+            is_derivative_like = all(
+                float(np.std(b)) > 0 and float(np.abs(np.mean(b))) < 0.1 * float(np.std(b))
+                for b in blocks.split(data))
         from dataclasses import replace
         options = replace(options, target='int' if is_derivative_like else 'fcn')
         if options.verbosity > 0:
@@ -3194,11 +4417,37 @@ def esfit(
         print(f"  Target:    {options.target}")
         print(f"  Data points: {len(data)}")
     
-    # 2. Parse parameters and bounds
-    param_handler = ParameterHandler(p0, vary=vary, lb=lb, ub=ub)
+    # 2. Parse parameters and bounds (resume: start from a previous result's pfit;
+    #    transforms: the optimizer works in u = f(p), the model still gets p)
+    if resume is not None:
+        p0 = _seed_from_result(p0, resume)
+    param_handler = ParameterHandler(p0, vary=vary, lb=lb, ub=ub, tie=options.tie)
+    if resume is not None:
+        _check_resume(param_handler, resume, explicit_bounds=vary is None)
+    base_handler = param_handler
+    if options.transforms:
+        from torchspin._fit_transforms import TransformedParameterHandler
+        param_handler = TransformedParameterHandler(base_handler, options.transforms)
     pvec_0 = param_handler.to_vector(p0)
     lb_vec, ub_vec = param_handler.get_bounds()
     pnames = param_handler.get_names()
+
+    # 3. Wrap model function
+    # (global fit: the model's blocks are concatenated and _residuals_of_model splits them again)
+    if blocks is None:
+        model_wrapper = ModelWrapper(model_fn, p0, len(data))
+    else:
+        model_wrapper = ModelWrapper(_BlockModel(model_fn, blocks), p0, len(data))
+        model_wrapper.is_torchspin = False
+        model_wrapper.blocks = blocks
+    if options.method == 'auto':
+        from dataclasses import replace
+        starts = _symmetry_broken_starts(pvec_0, model_wrapper, param_handler)
+        exact = _use_exact_jacobian(starts[0], model_wrapper, param_handler)
+        options = replace(options, method='lm' if exact else 'simplex')
+        if options.verbosity > 0:
+            print(f"  Algorithm (auto): {options.method}")
+
     if options.method not in _UNBOUNDED_OK and not (np.all(np.isfinite(lb_vec)) and np.all(np.isfinite(ub_vec))):
         # B111: these methods returned NaN parameters, raised mid-run, or (grid)
         # returned p0 with success=True
@@ -3209,9 +4458,14 @@ def esfit(
     if options.verbosity > 0:
         print(f"  Parameters: {param_handler.n_active} variable, {param_handler.n_params - param_handler.n_active} fixed")
     
-    # 3. Wrap model function
-    model_wrapper = ModelWrapper(model_fn, p0, len(data))
-    
+    if n_starts > 1:
+        if not (np.all(np.isfinite(lb_vec)) and np.all(np.isfinite(ub_vec))):
+            raise ValueError("esfit: FitOptions.n_starts > 1 needs finite bounds on all active parameters")
+        if options.method not in _LOCAL_METHODS:
+            warnings.warn(
+                f"esfit: n_starts={n_starts} with the population method '{options.method}', "
+                "which hardly depends on the start point", UserWarning, stacklevel=2)
+
     # 4. Define objective function (a partial of a worker-safe options copy, so it
     #    pickles for the process pool; progress/stop callables stay in this process)
     import functools
@@ -3220,10 +4474,17 @@ def esfit(
     obj_fn = functools.partial(_objective_function, data=data, model_wrapper=model_wrapper,
                                param_handler=param_handler, options=worker_options)
     tracker = _FitProgress(options, options.method, n_params=param_handler.n_active, n_data=len(data))
+    if tracker.history is not None:
+        tracker.to_physical = functools.partial(_history_point, handler=param_handler)
     tracked = _TrackedObjective(obj_fn, tracker)
     
-    # 5. Evaluate initial RMSD (recorded, so an early interrupt still returns p0)
-    rmsd_0 = obj_fn(pvec_0)
+    # 5. Evaluate initial RMSD (recorded, so an early interrupt still returns p0;
+    #    a global fit evaluates unguarded, so a block mismatch raises here)
+    if blocks is None:
+        rmsd_0 = obj_fn(pvec_0)
+    else:
+        rmsd_0 = compute_residuals(np.clip(pvec_0, lb_vec, ub_vec), data, model_wrapper,
+                                   param_handler, worker_options)[1]
     tracker.record(pvec_0, rmsd_0, emit=False)     # before the guarded block: no reporting/stop yet
     if options.verbosity > 0:
         print(f"  Initial RMSD: {rmsd_0:.6e}")
@@ -3237,30 +4498,20 @@ def esfit(
     _dev_token = _FIT_DEVICES.set(list(options.devices) if options.devices else None)
     try:
         tracker.start()
+        alternatives = None
         try:
-            if options.method == 'simplex':
-                opt_result = _optimize_simplex(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'lbfgsb':
-                opt_result = _optimize_lbfgsb(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'powell':
-                opt_result = _optimize_powell(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'grid':
-                opt_result = _optimize_grid(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'montecarlo':
-                opt_result = _optimize_montecarlo(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'genetic':
-                opt_result = _optimize_genetic(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'swarm':
-                opt_result = _optimize_swarm(tracked, pvec_0, (lb_vec, ub_vec), options)
-            elif options.method == 'global':
-                opt_result = _optimize_global(tracked, pvec_0, (lb_vec, ub_vec), options)
-            else:
+            resid_fn = None
+            if options.method in ('lm', 'levmar', 'trf'):
                 # a partial of a module-level function, so it pickles for the worker pool
                 resid_fn = functools.partial(_bounded_residuals, lb=lb_vec, ub=ub_vec, data=data,
                                              model_wrapper=model_wrapper, param_handler=param_handler,
                                              options=worker_options)
-                local_solver = _optimize_trf if options.method == 'trf' else _optimize_levmar
-                opt_result = local_solver(tracked, pvec_0, (lb_vec, ub_vec), options, resid_fn=resid_fn)
+            run = functools.partial(_run_method, options.method, tracked, bounds=(lb_vec, ub_vec),
+                                    options=options, resid_fn=resid_fn, data=data,
+                                    model_wrapper=model_wrapper, param_handler=param_handler)
+            opt_result = run(pvec_0)
+            if n_starts > 1:
+                opt_result, alternatives = _multistart(opt_result, run, lb_vec, ub_vec, options, tracker)
         except KeyboardInterrupt:
             opt_result = tracker.synthesize_result('KeyboardInterrupt')
         except _StopFit as e:
@@ -3332,6 +4583,7 @@ def esfit(
             ci95=uncertainties['ci95'],
             cov=uncertainties['cov'],
             corr=uncertainties['corr'],
+            n_eff=uncertainties.get('n_eff'),
             r_squared=diagnostics['r_squared'],
             reduced_chi_square=diagnostics['reduced_chi_square'],
             noise_std=diagnostics['noise_std'],
@@ -3340,10 +4592,23 @@ def esfit(
             interrupted=tracker.interrupted,
             n_failed_evals=tracker.n_failed_evals,
         )
+        _finalize_result(result, param_handler, base_handler, tracker, options)
+        from torchspin._fit_report import parameter_units
+        result.punits = parameter_units(result.pnames, p0)
+        if blocks is not None:
+            # global fit: per-block arrays in the data blocks' shapes
+            result.fit, result.fit_raw = blocks.split(result.fit), blocks.split(result.fit_raw)
+            result.residuals, result.baseline = blocks.split(result.residuals), blocks.split(result.baseline)
+            result.scale = list(info['scale'])
+            result.rmsd_blocks = list(info['rmsd_blocks'])
+        if n_starts > 1:
+            # an interrupted multi-start fit has no clustering; it reports no alternatives
+            result.alternatives = (None if alternatives is None else _alternatives_report(
+                alternatives, param_handler, float(rmsd), len(residuals), len(pfit_vec)))
     
         if options.verbosity > 0:
             print("\nFitted parameters:")
-            for i, (name, val, std) in enumerate(zip(pnames, pfit_vec, uncertainties['pstd'] if uncertainties['pstd'] is not None else [None]*len(pfit_vec))):
+            for i, (name, val, std) in enumerate(zip(pnames, result.pfit, result.pstd if result.pstd is not None else [None]*len(pfit_vec))):
                 if std is not None:
                     print(f"  {name}: {val:.6e} ± {std:.6e}")
                 else:

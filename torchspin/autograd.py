@@ -36,6 +36,8 @@ from typing import Optional
 
 import torch
 
+from torchspin._linalg import eigh
+
 __all__ = ['differentiable_spectrum', 'inputs_require_grad']
 
 
@@ -216,7 +218,7 @@ def _broadband_spectrum(
         H_batch = (H_batch + H_batch.conj().transpose(-2, -1)) / 2
 
         # Batch eigendecompose
-        E, V = torch.linalg.eigh(H_batch)  # E: (nB, n), V: (nB, n, n)
+        E, V = eigh(H_batch)  # E: (nB, n), V: (nB, n, n)
 
         # ---- transition frequencies and intensities ----
         # Build all i<j pairs

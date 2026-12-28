@@ -33,7 +33,8 @@ Test files are in `torchspin/tests/`.
 
 - When torchspin's RMS is below 0.95× EasySpin's, `test_esfit_vs_matlab` returns early and does not
   compare parameters.
-- The uncertainty outputs (`pstd`, `cov`, `ci95`) are checked for presence and shape only, not against
-  a known covariance.
+- The uncertainty outputs (`pstd`, `cov`, `ci95`) are checked on synthetic data only: against the scatter
+  over noise realizations (`test_esfit_target_uncertainty.py`) and by interval coverage with correlated noise
+  (`test_esfit_merged_features.py`, `test_fitstats.py`), not against EasySpin, which assumes independent noise.
 - Fitting pitfalls (autoscale sign, satellite minima, threads) are in
   [pitfalls.md](../pitfalls.md#fitting).

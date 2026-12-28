@@ -39,13 +39,16 @@ hat lies entirely inside one linear piece take the density value at the point; t
 filled through running sums with an integer coverage count that keeps uncovered bins at
 exactly 0 (B47).
 
-Everything here is torch and differentiable in positions, amplitudes and weights (bin
-indices are detached); the numpy wrappers in ``pepper`` call the same code, so the numpy and
+The torch code here is differentiable in positions, amplitudes and weights (bin indices are
+detached).  On the CPU ``projecttriangles_t`` and ``projectzones_t`` run the same arithmetic
+as compiled kernels with a compiled backward (:mod:`torchspin._native`); the numpy wrappers in ``pepper`` call the same code, so the numpy and
 torch projections agree to roundoff.
 """
 from __future__ import annotations
 
 import torch
+
+from torchspin import _native
 
 _F64 = torch.float64
 
@@ -103,18 +106,19 @@ def hat_segments_t(n: int, a: torch.Tensor, b: torch.Tensor, va: torch.Tensor, v
     # fb <= fa + 2 the four bins fa .. fa+3 cover everything (unused ones get 0).  Both
     # halves of the four hats are done in one (m, 8) pass: columns 0-3 are the rising
     # halves [k − 1, k] (weight u − (k − 1)), columns 4-7 the falling halves [k, k + 1]
-    # (weight (k + 1) − u = −(u − (k + 1))).  Every overlap is kept, including those of
-    # zero length: at a = k exactly the clamp of a zero-length overlap carries the
-    # derivative with respect to a (torch.maximum/minimum split ties).
+    # (weight (k + 1) − u = −(u − (k + 1))).  Ties at a bin boundary: the overlap of
+    # positive length carries the whole derivative with respect to a (or b) and the
+    # zero-length one next to it none.  (torch.maximum/minimum split ties and clamp passes
+    # the derivative at 0, which counted it 1.5 times at a = k with nonzero density: B140.)
     k2 = torch.maximum(fb, fa + 2)
     cand = torch.stack([fa, fa + 1, k2, k2 + 1], dim=1)            # (m, 4)
     LO = torch.cat([cand - 1, cand], dim=1).to(_F64)               # (m, 8) half-hat starts
     A, B = a[:, None], b[:, None]
     dv = vb - va
     VA, R = va[:, None], (dv / w)[:, None]                         # density, slope per unit u
-    p = torch.maximum(A, LO)
-    q = torch.minimum(B, LO + 1.0)
-    L = torch.clamp(q - p, min=0.0)
+    p = torch.where(A >= LO, A, LO)
+    q = torch.where(B <= LO + 1.0, B, LO + 1.0)
+    L = torch.where(q > p, q - p, torch.zeros_like(p))
     Lp = VA + R * (p - A)                                          # density at p, q
     Lq = VA + R * (q - A)
     base = torch.cat([LO[:, :4], LO[:, 4:] + 1.0], dim=1)          # where the weight is 0
@@ -222,6 +226,16 @@ def projecttriangles_t(tri_idx: torch.Tensor, areas: torch.Tensor, fun: torch.Te
     triangle width, so gradients exist almost everywhere and are the true ones."""
     dev = fun.device
     tri_idx = torch.as_tensor(tri_idx, dtype=torch.long, device=dev)
+    areas = torch.as_tensor(areas, dtype=_F64, device=dev)
+    if (_native.usable(fun, amp, areas, tri_idx) and fun.dtype == _F64 and amp.dtype == _F64
+            and fun.ndim == 2 and fun.shape == amp.shape):
+        return _native.triangles(tri_idx, areas, fun, amp, x0, delta, n)
+    return _projecttriangles_torch(tri_idx, areas, fun, amp, x0, delta, n)
+
+
+def _projecttriangles_torch(tri_idx, areas, fun, amp, x0: float, delta: float, n: int) -> torch.Tensor:
+    """Torch implementation of :func:`projecttriangles_t` (reference and fallback)."""
+    dev = fun.device
     P = fun[:, tri_idx].reshape(-1, 3)                       # (n_slots·nTri, 3)
     A = amp[:, tri_idx].reshape(-1, 3)
     area = torch.as_tensor(areas, dtype=_F64, device=dev).repeat(fun.shape[0])
@@ -240,6 +254,16 @@ def projectzones_t(pos: torch.Tensor, amp: torch.Tensor, seg_weights: torch.Tens
     ``mean(amp)·weight`` over its field interval.  ``pos``/``amp``: ``(n_slots, n_knots)``
     (``amp`` may have one column: the same amplitude everywhere); ``seg_weights``:
     ``(n_knots-1,)``."""
+    seg_weights = torch.as_tensor(seg_weights, dtype=_F64, device=pos.device)
+    if (_native.usable(pos, amp, seg_weights) and pos.dtype == _F64 and amp.dtype == _F64 and pos.ndim == 2
+            and amp.ndim == 2 and amp.shape[0] == pos.shape[0] and amp.shape[1] in (1, pos.shape[1])
+            and seg_weights.shape[0] < pos.shape[1]):
+        return _native.zones(pos, amp, seg_weights, x0, delta, n)
+    return _projectzones_torch(pos, amp, seg_weights, x0, delta, n)
+
+
+def _projectzones_torch(pos, amp, seg_weights, x0: float, delta: float, n: int) -> torch.Tensor:
+    """Torch implementation of :func:`projectzones_t` (reference and fallback)."""
     dev = pos.device
     nSeg = seg_weights.shape[0]
     p0, p1 = pos[:, :nSeg], pos[:, 1:nSeg + 1]

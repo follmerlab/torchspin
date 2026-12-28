@@ -61,9 +61,12 @@ def eprload(
         Scaling options for Bruker files:
         - 'n': divide by number of scans
         - 'P': divide by square root of microwave power (mW)
-        - 'G': divide by receiver gain
+        - 'G': divide by receiver gain (linear; .DSC files store it in dB)
         - 'T': multiply by temperature (K)
+        - 'c': divide by conversion time (ms)
         - Can combine: e.g. 'nPG' applies all three
+
+        A header field that is missing raises ``ValueError``.
 
     Returns
     -------
@@ -289,7 +292,7 @@ def _load_bruker_bes3t(
     y = [d.reshape(shape, order='F') for d in y] if isinstance(y, list) else y.reshape(shape, order='F')
     x = axes[0] if len(axes) == 1 else (axes if axes else np.arange(1, dims[0] + 1, dtype=float))
     if scaling:
-        y = _apply_scaling(y, params, scaling)
+        y = _apply_scaling(y, params, scaling, bes3t=True)
     return x, y, params
 
 
@@ -401,7 +404,7 @@ def _load_bruker_esp(
         raise ValueError('Could not determine abscissa range from parameter file!')
     params['_JEY_PowerSweep'] = (jey == 'mw-power-sweep')
     if scaling:
-        y = _apply_scaling(y, params, scaling)
+        y = _apply_scaling(y, params, scaling, bes3t=False)
     return x, y, params
 
 
@@ -1518,25 +1521,44 @@ def _convert_value(value_str: str) -> Union[float, int, str]:
     return value_str
 
 
-def _apply_scaling(y: np.ndarray, params: Dict[str, Any], scaling: str) -> np.ndarray:
-    """Apply scaling to Bruker spectrum data."""
-    y_scaled = y.copy()
+def _apply_scaling(y, params: Dict[str, Any], scaling: str, bes3t: bool):
+    """Scale Bruker data as EasySpin's ``eprload``: BES3T (.DSC, ``bes3t``) or ESP/WinEPR (.par)
+    header fields.  A field that is needed but missing raises, instead of leaving the
+    intensities silently wrong."""
+    unknown = set(scaling) - set('nPGTc')
+    if unknown:
+        raise ValueError(f"eprload: unknown scaling option(s) {''.join(sorted(unknown))!r}; use letters from 'nPGTc'.")
+
+    def field(*names):
+        for name in names:
+            if name in params:
+                m = re.match(r'[-+0-9.eE]+', str(params[name]).strip("'\" "))
+                try:
+                    value = float(m.group()) if m else 0.0
+                except ValueError:
+                    value = 0.0
+                if value > 0 or name == 'RCAG':
+                    return value
+                raise ValueError(f"eprload: cannot scale the data, header field {name} is {params[name]!r}.")
+        raise ValueError(f"eprload: cannot scale the data, header field {' / '.join(names)} is missing.")
+
+    if bes3t and set(scaling) & set('PGc') and str(params.get('EXPT', 'CW')).strip("'\" ").upper() != 'CW':
+        raise ValueError("eprload: scaling by power, gain or conversion time applies to CW data only.")
+    factor = 1.0
     if 'n' in scaling:
-        n_scans = params.get('JSD', params.get('NbScansDone', 1))
-        if n_scans > 0:
-            y_scaled = y_scaled / n_scans
-    if 'P' in scaling:
-        mw_power = params.get('MWPW', params.get('MP', 1.0))
-        if mw_power > 0:
-            y_scaled = y_scaled / np.sqrt(mw_power)
-    if 'G' in scaling:
-        gain = params.get('RCAG', params.get('RRG', 1.0))
-        if gain > 0:
-            y_scaled = y_scaled / gain
+        if bes3t and str(params.get('SctNorm', 'False')).strip("'\" ").lower() == 'true':
+            raise ValueError("eprload: cannot scale by the number of scans, the data in the file are already "
+                             "averaged (SctNorm = True). Leave out 'n'.")
+        factor /= field('AVGS', 'NbScansDone') if bes3t else field('JSD')
+    if 'P' in scaling:                                   # mW (.DSC files store W)
+        factor /= np.sqrt(field('MWPW') * 1e3 if bes3t else field('MP'))
+    if 'G' in scaling:                                   # .DSC files store the gain in dB
+        factor /= 10.0 ** (field('RCAG') / 20.0) if bes3t else field('RRG')
     if 'T' in scaling:
-        temp = params.get('STMP', params.get('TE', 298.0))
-        y_scaled = y_scaled * temp
-    return y_scaled
+        factor *= field('STMP') if bes3t else field('TE')
+    if 'c' in scaling:                                   # ms (.DSC files store s)
+        factor /= field('SPTP') * 1e3 if bes3t else field('RCT')
+    return [d * factor for d in y] if isinstance(y, list) else y * factor
 
 
 # ---------------------------------------------------------------------------

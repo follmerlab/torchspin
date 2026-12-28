@@ -13,8 +13,12 @@ Data files
    :toctree: generated
    :nosignatures:
 
+   load_cw
+   CWData
    eprload
    eprload_info
+   save_easyspin
+   load_easyspin
    eprsave
    eprsave_info
 

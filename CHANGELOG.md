@@ -6,6 +6,185 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-27
+
+**Default results that change:** powder spectra of systems with several nuclei (`pepper`, B135), the
+default method and the error bars of `esfit`, `Method='hybrid'` amplitudes with `Exp.Temperature` or `Sys.initState`, and scaled intensities
+from `eprload`. Each entry below says how to get the previous behavior where there is an option for it.
+
+### Changed
+
+- **`pepper` no longer loses transitions of systems with several nuclei (B135); their default spectra change.**
+  Transitions were chosen on EasySpin's fixed grid of a few orientations at the center field. Where nuclear
+  levels reorder between those orientations, strong transitions were dropped on every powder grid. They are
+  now chosen at every knot of the powder grid and at three fields. Cu(II) + 14N, `GridSize=[61, 4]`, against a
+  spectrum computed without interpolation: largest error 17.7 % of the maximum before, 0.3 % now. The default
+  `GridSize=[19, 4]` is still too coarse for such systems (6 %). Spectra can differ from EasySpin's by the
+  intensity EasySpin loses; `Options(TransitionGrid='easyspin')` restores its selection. Systems whose
+  transitions were dropped take longer because they are now simulated (Cu(II) + 14N and Mn(II) about 1.4x; nitroxide and
+  Cu(II) alone about 1 ms more). Crystals and
+  `Method='perturb'` are unaffected.
+- **Eigendecompositions with gradients of matrices above 48x48 are 5-8 times faster at 8 threads** (200 matrices, 56x56 and 72x72): they now
+  use the thread pool with single-threaded BLAS, and on CUDA the size and memory limits, like those without gradients.
+  `differentiable_spectrum` uses the same routine. Results are unchanged.
+- **Compiled kernels for the powder projection and for small Hermitian eigenproblems**
+  (`torchspin/_ckernels.c`, `torchspin._native`). The triangle and zone projections and the
+  diagonalization of matrices up to 48 x 48 (energies and slopes at the field knots without
+  building the eigenvector batch) run in C, split over the cores by a thread pool that small
+  LAPACK calls could not use. On an 8-core laptop budget: nitroxide powder 67 -> 23 ms, Cu(II)
+  61 -> 18 ms, second-order perturbation 24 -> 5 ms, nitroxide gradient 130 -> 35 ms, levmar fit
+  522 -> 230 ms (1 thread: 2.3x, 2.4x, 2.8x, 2.8x, 2.2x). Spectra and gradients equal the previous ones
+  to 1.4e-10 of the maximum and do not depend on the thread count. **Differentiability is
+  unchanged:** the projection has a compiled backward, and `create_graph=True`, forward-mode AD
+  and `torch.func` transforms use the torch implementation, which stays as fallback and
+  reference. Without a C compiler torchspin installs and runs on that fallback;
+  `TORCHSPIN_NATIVE=0` selects it. Wheels are now platform-specific (one per platform, CPython >= 3.10).
+
+- **`esfit` fits of a spin system use exact derivatives by default.** `FitOptions.method` is now
+  `'auto'`: for `pepper` with `p0 = {'Sys': ..., 'Exp': ...}` and varied fields of `Sys` it selects
+  the new `'lm'` (Levenberg-Marquardt with bounds) with the exact Jacobian of the spectrum (about 2-5 simulations for all parameters
+  together), for every other model `'simplex'` as before. The Jacobian is compared with the model at
+  `p0` first, and finite differences or the simplex are used where it does not apply. Uncertainties
+  use it too. `method='simplex'` restores the previous default.
+
+- **`esfit` error bars allow for correlated noise by default.** `pstd`, `cov` and `ci95` are now
+  scaled for noise that is correlated between neighboring points (covariance times N/N_eff,
+  per data block), so reported uncertainties generally grow; fitted values do not change. On synthetic
+  data with strongly correlated noise (AR(1), rho = 0.8) the nominal 95 % intervals contained the true
+  value in about 50-65 % of the fits before and about 90 % or more now; with white noise they hardly change. `FitOptions(correlated_noise=False)` gives the previous numbers;
+  `FitResult.n_eff` is the effective number of points used.
+
+### Fixed
+
+- **`Method='hybrid'` amplitude with `Exp.Temperature` or `Sys.initState`.** The Boltzmann
+  and non-equilibrium populations of the core levels were not divided by the number of
+  sublevels of the perturbational nuclei, while the Mims amplitudes of each core line sum to
+  that number, so every perturbational nucleus multiplied the spectrum by 2I+1 (an uncoupled
+  14N by 3, two by 9). Hybrid now agrees with `Method='matrix'` in absolute amplitude and is
+  unchanged by uncoupled spectator nuclei (`resfields_batch.py`; regression tests in
+  `test_pepper_hybrid.py`). The infinite-temperature path was already correct. EasySpin 6.0.x
+  divides by the nuclear count of the *whole* system in these branches, which by reading the
+  code should leave its hybrid (2I_core+1)-fold weaker than its matrix result (not yet confirmed
+  in MATLAB); torchspin does not reproduce that (see
+  KNOWN_LIMITATIONS.md).
+  **Results that change:** absolute amplitudes of `Method='hybrid'` spectra with
+  `Exp.Temperature` or `Sys.initState` drop by a factor of 2I+1 for every nucleus treated
+  perturbationally (3 per 14N, 2 per 1H). Scale factors and intensities saved from such
+  simulations with 1.0.0 or earlier no longer apply. Line shapes, spectra without
+  `Exp.Temperature` and `initState`, and all other methods are unchanged.
+- **`ham_nz(sys, B)` sign.** The field-valued form now returns `-mu.B`, like `ham_ez`,
+  `ham_oz` and `ham`, so `ham(sys, B) - ham(sys, 0) == ham_ez(sys, B) + ham_nz(sys, B)`. The
+  moment operators (`ham_nz(sys)`) and therefore every simulator are unchanged; only direct
+  callers of the field-valued helper see the sign flip. EasySpin's `ham_nz.m` documents
+  `-mu.B` but computes `+mu.B`; the MATLAB parity test now compares against the negated
+  reference.
+- **`orca2torchspin` reads ORCA 6**, main outputs and the new `.property.txt` files, and picks
+  the right tensors. Multireference outputs raised an error; they now give g and D of the
+  effective Hamiltonian at the highest level (NEVPT2 before CASSCF), and the g values of single
+  Kramers doublets in `OrcaData.kramers_g` (B148). **Values that change:** double-hybrid runs now
+  give g from the relaxed MP2 density like the hyperfine couplings, not from the SCF density
+  (B149); principal axes of g follow the convention stated in the file, `g g^T` since ORCA 5 (B150);
+  the charge keeps its sign, the version is the one of ORCA (not of the Linux kernel), and nuclei
+  carry the isotope of the calculation (B151); Q from ORCA 5 property files is in MHz (it was the field
+  gradient in atomic units, as in EasySpin) (B152). Geometry optimizations and files with text before
+  the ORCA banner load. New: `OrcaData.g_source`, `D_source`.
+- **Gradient of the projection with a vertex exactly on an axis point** (B140). When the edge of
+  a zone (axial grids), or two coincident vertices of a triangle, fell exactly on a point of the
+  field axis, the derivative with respect to that position was wrong (its overlap term was counted 1.5 times).
+  Spectra were not affected.
+- **`cardamom` used the wrong nucleus, trajectory or time step without saying so.**
+  `Method='fast'` treated every nucleus as I = 1: 15N gave the 14N spectrum. It now handles I = 1/2
+  and I = 1; other spins need `Method='ISTOs'`, and more than one nucleus raises, as in EasySpin (B141).
+  `Model='MD-direct'` with `Method='ISTOs'` ignored the trajectory (B142). `MDInput.dt` was never
+  read; it is now required, and `dtSpin` must be a multiple of it (B143). With `dtSpatial < dtSpin`
+  only the first trajectory steps were used, one per spin step, so the motion came out slower by
+  `dtSpin/dtSpatial`; the tensors are now averaged over the trajectory steps of each spin step, as in
+  EasySpin (B146). `BlockLength > 1` averaged the steps but advanced the spins by one step
+  only (B147).
+- **`eprload(..., scaling=...)` follows EasySpin** (B145). For BES3T (.DSC) files 'G' divided by the
+  gain in dB instead of the linear gain, 'P' used watts instead of milliwatts, and 'n' read
+  the wrong field. **Scaled intensities change**; unscaled data and fits with a free scale do not.
+  A missing header field, a scan average already applied by the spectrometer (`SctNorm`), and
+  unknown letters now raise. New: 'c' (conversion time).
+
+### Added
+
+- **`load_cw`: from a Bruker CW file to data and `Experiment` in one call**, in mT and GHz, with cropping, averaging,
+  and a list of what the file does not say (temperature, harmonic, modulation). `eprload` is unchanged.
+- **`FitResult.report()`** (also `print(res)`): parameters with units, errors and 95 % intervals, and notes on what limits
+  the fit. New field `FitResult.punits`.
+- `Experiment` warns when `Range` looks like gauss or `mwFreq` like MHz or Hz.
+- **`lft.read_ailft`**: ligand-field matrix, Racah parameters and spin-orbit constant from ORCA's AILFT output (ORCA 5 and
+  6, d shells), ready for the `lft` functions.
+- **g and D for S >= 1 from a ligand-field model**: `lft.ddn.spin_hamiltonian`, and `lft.dn2sys(..., spin='ground')` for a
+  `SpinSystem`; differentiable. For orbitally degenerate ground terms it raises an error.
+- **`lft.fit.Spectrum` can vary hyperfine couplings, widths and other fields** together with the ligand field (`system` as a
+  function of the parameters), and simulate S >= 1 (`spin='ground'`), with exact Jacobians.
+
+- **`chili` is differentiable, and `esfit` fits slow-motion spectra with exact derivatives.** Spin-system fields
+  that require grad (g, A, D, ee and their frames, `lw`/`lwpp`, `tcorr`/`Diff` or their logarithms, `weight`) give a
+  spectrum on the autograd graph; before, they raised an error. All derivatives come from one Lanczos run and agree
+  with direct solves to about 1e-7; seven parameters cost 4-10 simulations. `esfit` then uses `'lm'` for `chili`
+  (a nitroxide fit with four parameters: 6.3 s with the simplex, 0.8 s now, same result). Not available for
+  `Potential` coefficients, `PostConvNucs`, `Solver` other than `'L'`, or second derivatives (NaN).
+- **`chili` is about twice as fast** for repeated calls with the same basis (the 3j tables are kept).
+
+- **Adaptive powder grid (opt-in): `Options(GridSize='adaptive')`** for `pepper`. It starts from the
+  default `[19, 4]` and refines until the grid resolves the spectrum, or warns that it could not. On 351 random
+  systems (S = 1/2 to 5/2) one spectrum in ten was more than 8.6 % of its maximum off on the default grid and
+  1.3 % with this option; without a warning the largest error was 2.9 %. Easy systems cost the same as before,
+  high-spin ones typically 4-10 times as much. `adaptive_grid_size(sys, exp)` returns the grid; `esfit` keeps the
+  grid fixed during a fit and checks it at the result. The default grid is unchanged.
+
+- **Tied parameters, mixtures and shorter ranges in `esfit`.** `FitOptions.tie` makes a parameter follow
+  another one (`{'Sys.g[1]': 'Sys.g[0]'}`, with an optional factor and offset). `p0['Sys']` may be a list of
+  spin systems, with one `vary` entry per component, including `weight`. In `vary`, `lb` and `ub` dimensions
+  of length 1 may be left out and one number applies to all elements (`'g': 0.01`).
+- **Exact derivatives for a user's own model in `esfit`.** A model function that computes with torch
+  operations or calls `pepper`, and returns a tensor (or a list of them in a global fit), is now fitted with
+  `'lm'` and the exact Jacobian under `method='auto'`, after the same check against the model at `p0`. Such
+  fits used the simplex before. NumPy models are unchanged.
+
+- **Parameter transforms in `esfit`:** `FitOptions.transforms={'Sys.tcorr': 'log', ...}`
+  (`'linear'`, `'log'` = log10, `'softplus'`, the same definitions as `ml.ParamSpec`). The
+  optimizer and the uncertainty Jacobian work in transformed coordinates; the model always
+  sees physical values. `pfit`, `pstd` and `cov` are reported in physical units (delta method);
+  `ci95` is mapped back from the transformed interval, so it is asymmetric for `'log'` and never
+  crosses zero. `'log'`/`'softplus'` require a finite lower bound > 0. Without transforms the
+  results are bit-identical to before. The exact Jacobian works with transforms too. New `torchspin/_fit_transforms.py`.
+- **Fit persistence:** `FitResult.to_dict()/from_dict()/save(path)/load(path)` (one JSON file,
+  no pickling, bit-exact round trip); `FitOptions.keep_history` records every evaluated point
+  as `FitResult.history`; `esfit(..., resume=result)` restarts from a saved fit;
+  `reduce_bounds(result, k=3.0)` returns `lb`/`ub` narrowed to `pfit ± k·pstd`.
+  `FitResult` also carries `p_full`, `pnames_full`, `lb`, `ub` and `transforms`.
+- **EasySpin `.mat` interoperability:** `save_easyspin(path, Sys, Exp, Opt)` /
+  `load_easyspin(path)` (new `torchspin/easyspin_io.py`) write and read MATLAB structs with
+  EasySpin field names and units; torchspin-only fields travel in a separate `torchspin_extra`
+  struct, and EasySpin fields torchspin does not model are kept in a `passthrough` dict with a
+  warning. `SpinSystem.to_dict()/from_dict()` and `Experiment.to_dict()/from_dict()` give
+  JSON-safe round trips. Checked against a MATLAB-generated reference (`ref_pepper_ext.mat`).
+
+- **Global (multi-dataset) fits:** `esfit` accepts a list of data blocks (any shapes, e.g.
+  multifrequency spectra or a 2-D field×time map) with a model returning a matching list. Each
+  block gets its own scale and baseline; `FitOptions.weights` multiplies block residuals (w² in
+  χ²); `FitResult.rmsd_blocks` gives per-block RMSD. Single-array fits are bit-identical.
+- **Alternative minima:** `FitOptions.n_starts` runs the local method from `p0` plus scrambled
+  Sobol starts within the bounds and clusters the endpoints (`FitOptions.cluster_tol`, default
+  1e-2 in bounds scaled to [-1, 1]); the best minimum is the result and the others are in
+  `FitResult.alternatives` (`pfit`, `rmsd`, `delta_ssr`, `delta_chi2`, `n_hits`). Cost ≈
+  `n_starts` × one fit.
+- **Post-fit uncertainty, `torchspin.fitstats`:** `profile_likelihood` (refits with one
+  parameter pinned; asymmetric and open intervals reported as such), `residual_bootstrap`
+  (moving-block, Künsch 1989, Politis–White block length; `block_length=1` is the iid
+  bootstrap), `effective_sample_size` (Geyer initial positive sequence) and
+  `correlation_corrected` (another N_eff for an existing result), plus optional `fitstats.mcmc` (emcee).
+  A slow coverage study (`-m slow`) measures 95 % coverage on correlated noise; see
+  KNOWN_LIMITATIONS.md.
+- **`pepper` warns when the powder grid is clearly too coarse** (B144), as for an axial Cu(II) with a
+  small A_perp, a large A_par and narrow lines, where the default `GridSize` can be wrong by tens of
+  percent. The default grid is unchanged. No warning is not a proof of convergence: use
+  `torchspin.grid_convergence`.
+
 ## [1.0.0] — 2026-12-03
 
 ### Changed

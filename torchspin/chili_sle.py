@@ -14,6 +14,7 @@ Public entry point: :func:`chili_sle` (called by :func:`torchspin.chili`).
 """
 from __future__ import annotations
 
+import functools
 import math
 import warnings
 from dataclasses import dataclass, field
@@ -145,6 +146,7 @@ def generateoribasis(basis: Basis) -> Basis:
 # 3j-symbol tables (jjjsymbol.m)
 # =============================================================================
 
+@functools.lru_cache(maxsize=4)
 def jjjsymbol(evenLmax: int, oddLmax: int, compute_rank1: bool):
     """Tables indexed by ``L*L + (L - MK)`` (0-based), MK = L..-L."""
     Ls = sorted(list(range(0, evenLmax + 1, 2)) + list(range(1, oddLmax + 1, 2)))
@@ -164,6 +166,9 @@ def jjjsymbol(evenLmax: int, oddLmax: int, compute_rank1: bool):
                         jjj1[i1, i2] = wigner3j(L1, 1, L2, MK1, -MK2 - MK1, MK2)
                     if abs(-MK1 - MK2) <= 2 and abs(L1 - L2) <= 2:
                         jjj2[i1, i2] = wigner3j(L1, 2, L2, MK1, -MK2 - MK1, MK2)
+    for table in (jjj0, jjj1, jjj2):                 # shared by every call with this basis
+        if table is not None:
+            table.setflags(write=False)
     return jjj0, jjj1, jjj2
 
 
@@ -312,6 +317,8 @@ def magint(sys, spin_ops, center_field_mT: float, include_NZI: bool, explicit_fi
 def hil2liouv(H):
     """kron(I, H) - kron(H.', I)  (MATLAB column-major vec convention)."""
     n = H.shape[0]
+    if H.nnz == 0:
+        return sp.csr_matrix((n * n, n * n), dtype=complex)
     I = sp.identity(n, format='csr')
     return (sp.kron(I, H, format='csr') - sp.kron(H.T, I, format='csr')).tocsr()
 
@@ -1056,12 +1063,125 @@ def chili_lanczos(A, b, z, threshold: float, max_steps: Optional[int] = None,
     return spec, False, k_done
 
 
+# Largest |residual| / |b| of (A + z) x = b at which the Krylov solutions x(z) are accurate enough
+# for derivatives (their error is first order in it, that of the spectrum itself second order)
+KRYLOV_RESIDUAL = 1e-6
+_KRYLOV_MAX_BYTES = 4e9
+
+
+def krylov_derivatives(A, b, z, dA, dz, db, residual: float = KRYLOV_RESIDUAL):
+    """``s(z) = b' (A + z)^-1 b`` and its derivatives for a complex-symmetric ``A``.
+
+    With ``x(z) = (A + z)^-1 b`` the derivative is ``ds = 2 x'db - x'(dA + dz) x``.  The Lanczos
+    recursion of :func:`chili_lanczos` gives ``x = Q y`` for all ``z`` at once, ``(T + z) y = |b| e1``,
+    with the residual ``beta_k y_k q_{k+1}``; it runs until that is small for every ``z``.  This
+    uses only the three-term recursion, not the (pseudo-)orthogonality of Q, which is lost.
+
+    ``dA``: list of symmetric sparse matrices or None; ``dz``: list of arrays like ``z`` or None;
+    ``db``: list of vectors or None.  Returns ``(s, ds)`` with ``ds[j, i]`` for ``z[j]``, direction ``i``.
+    """
+    N = b.size
+    norm_b = np.sqrt(b @ b)
+    cap = min(N, 256)
+    Q = np.empty((N, cap), dtype=complex, order='F')
+    alpha, beta = [], []
+    q = (b / norm_b).astype(complex)
+    bq = 0.0
+    D = None
+    last = np.full(z.shape, norm_b, dtype=complex)          # last component of y, up to its sign
+    matvec = _row_block_matvec(A)
+    for k in range(N):
+        if k == cap:
+            cap = min(N, 2 * cap)
+            if 16.0 * N * cap > _KRYLOV_MAX_BYTES:
+                raise NotImplementedError("chili: the derivatives need too much memory for this basis (LLMK).")
+            Qn = np.empty((N, cap), dtype=complex, order='F')
+            Qn[:, :k] = Q[:, :k]
+            Q = Qn
+        Q[:, k] = q
+        y = matvec(q)
+        a = q @ y
+        y = y - a * q - bq
+        bk = np.sqrt(y @ y)
+        alpha.append(a)
+        D = a + z if k == 0 else a + z - beta[-1] ** 2 / D
+        last = last / D if k == 0 else last * beta[-1] / D
+        beta.append(bk)
+        if bk == 0 or (k % 5 == 4 and np.max(np.abs(last)) * np.linalg.norm(y) < residual * abs(norm_b)):
+            break
+        bq = bk * q
+        q = y / bk
+    else:
+        if np.max(np.abs(last)) * np.linalg.norm(y) > 1e-3 * abs(norm_b):
+            raise NotImplementedError("chili: the Lanczos recursion did not converge well enough for derivatives.")
+    n = len(alpha)
+    Q = Q[:, :n]
+    # (T + z) Y = |b| e1, all z together
+    piv = np.empty((n, z.size), dtype=complex)
+    rhs = np.empty((n, z.size), dtype=complex)
+    piv[0] = alpha[0] + z
+    rhs[0] = norm_b
+    for k in range(1, n):
+        m = beta[k - 1] / piv[k - 1]
+        piv[k] = alpha[k] + z - m * beta[k - 1]
+        rhs[k] = -m * rhs[k - 1]
+    Y = rhs
+    Y[n - 1] /= piv[n - 1]
+    for k in range(n - 2, -1, -1):
+        Y[k] = (Y[k] - beta[k] * Y[k + 1]) / piv[k]
+    s = norm_b * Y[0]
+    ds = np.zeros((z.size, len(dA)), dtype=complex)
+    xx = None
+    for i in range(len(dA)):
+        if dA[i] is not None and dA[i].nnz:
+            W = Q.T @ (dA[i] @ Q)
+            ds[:, i] -= np.einsum('kj,kj->j', Y, W @ Y)
+        if dz[i] is not None:
+            if xx is None:
+                xx = np.einsum('kj,kj->j', Y, (Q.T @ Q) @ Y)
+            ds[:, i] -= dz[i] * xx
+        if db[i] is not None:
+            ds[:, i] += 2.0 * ((db[i] @ Q) @ Y)
+    return s, ds
+
+
+def _any_tensor(d) -> bool:
+    return any(np.any(v) for v in d.values())
+
+
+def _diffusion_tensor(sys) -> np.ndarray:
+    """Principal values of the rotational diffusion tensor in 1/s from Diff, logDiff, tcorr or logtcorr."""
+    if getattr(sys, 'Diff', None) is not None:
+        R = np.asarray(sys.Diff, dtype=float).reshape(-1)
+    elif getattr(sys, 'logDiff', None) is not None:
+        R = 10.0 ** np.asarray(sys.logDiff, dtype=float).reshape(-1)
+    elif getattr(sys, 'tcorr', None) is not None:
+        R = 1.0 / 6.0 / np.asarray(sys.tcorr, dtype=float).reshape(-1)
+    elif getattr(sys, 'logtcorr', None) is not None:
+        R = 1.0 / 6.0 / 10.0 ** np.asarray(sys.logtcorr, dtype=float).reshape(-1)
+    else:
+        raise ValueError("You must specify a rotational correlation time or a diffusion tensor (tcorr, logtcorr, Diff or logDiff).")
+    if R.size == 1:
+        R = np.repeat(R, 3)
+    elif R.size == 2:
+        R = np.array([R[0], R[0], R[1]])
+    return R
+
+
 # =============================================================================
 # Main
 # =============================================================================
 
-def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
-    """Slow-motion CW EPR spectrum by the stochastic Liouville equation (EasySpin chili)."""
+def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None, variations=None):
+    """Slow-motion CW EPR spectrum by the stochastic Liouville equation (EasySpin chili).
+
+    ``variations``: list of ``(sys_plus, sys_minus, step)``, copies of ``sys`` with one parameter
+    (or a direction in parameter space) moved by ``+step`` and ``-step``; the return value is then
+    ``(x, spectrum, J)`` with one derivative column per entry.  Only the inputs of the Liouville
+    problem (tensor components, diffusion rates, axis, line width) are differenced, which is
+    accurate to about 1e-10; the solution itself is differentiated exactly
+    (:func:`krylov_derivatives`).  Used by :mod:`torchspin.chili_grad`.
+    """
     if opt is None:
         opt = ChiliSLEOptions()
     verbose = opt.Verbosity >= 1
@@ -1144,25 +1264,16 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
     integrate_over_grid = (sample_frame is None) and use_potential
 
     # ---- dynamics (processdynamics) ------------------------------------------
-    if getattr(sys, 'Diff', None) is not None:
-        R = np.asarray(sys.Diff, dtype=float).reshape(-1)
-    elif getattr(sys, 'logDiff', None) is not None:
-        R = 10.0 ** np.asarray(sys.logDiff, dtype=float).reshape(-1)
-    elif getattr(sys, 'tcorr', None) is not None:
-        R = 1.0 / 6.0 / np.asarray(sys.tcorr, dtype=float).reshape(-1)
-    elif getattr(sys, 'logtcorr', None) is not None:
-        R = 1.0 / 6.0 / 10.0 ** np.asarray(sys.logtcorr, dtype=float).reshape(-1)
-    else:
-        raise ValueError("You must specify a rotational correlation time or a diffusion tensor (tcorr, logtcorr, Diff or logDiff).")
-    if R.size == 1:
-        R = np.repeat(R, 3)
-    elif R.size == 2:
-        R = np.array([R[0], R[0], R[1]])
-    if lw[1] > 0:
-        lorentz_fwhm = lw[1] * 28 * 1e6 if field_sweep else lw[1] * 1e6   # Hz (EasySpin: g ≈ 2.0006 for field sweeps)
+    R = _diffusion_tensor(sys)
+
+    def relaxation_rate(sys_):
+        """1/T2 from the Lorentzian width."""
+        w = float(sys_.get_lw()[1])
+        if w <= 0:
+            return 0.0
+        lorentz_fwhm = w * 28 * 1e6 if field_sweep else w * 1e6   # Hz (EasySpin: g ≈ 2.0006 for field sweeps)
         T2 = 1.0 / lorentz_fwhm / math.pi
-    else:
-        T2 = math.inf
+        return 1 / T2
 
     # ---- method / solver ------------------------------------------------------
     fsm = opt.FieldSweepMethod or 'approxlin'
@@ -1170,6 +1281,9 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
     solver = opt.Solver or ('\\' if explicit else 'L')
     if explicit and solver != '\\':
         raise ValueError("For an explicit field sweep, use Opt.Solver='\\\\'.")
+    if variations is not None:
+        if solver != 'L' or pc_nucs:
+            raise NotImplementedError("chili: derivatives need Solver='L' without FieldSweepMethod='explicit' and PostConvNucs.")
 
     # ---- spin part -------------------------------------------------------------
     spins = list(sys.Spins)
@@ -1179,6 +1293,12 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
     for e in range(sys.nElectrons):
         Sdet = Sdet + spin_ops[e][0]
     T, F, symmetry, fielddep = magint(sys, spin_ops, center_field, opt.IncludeNZI, explicit)
+    dF = []
+    for plus, minus, h in variations or ():
+        # tensor components along the direction; the basis must hold for the varied systems too
+        Fp, Fm = (magint(v, spin_ops, center_field, opt.IncludeNZI, explicit) for v in (plus, minus))
+        dF.append({k: (Fp[1][k] - Fm[1][k]) / (2 * h) for k in F})
+        symmetry = {k: symmetry[k] and Fp[2][k] and Fm[2][k] for k in symmetry}
     if np.all(F['F1'] == 0) and np.all(F['F2'] == 0):
         raise ValueError("This is an isotropic spin system. chili cannot calculate a slow-motion spectrum.")
 
@@ -1200,25 +1320,29 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
                   pImaxall=opt.pImaxall, MpSymm=False)
     basis = processbasis(basis, int(np.max(potential['K'])) if use_potential else None, list(sys.I), symmetry)
 
-    if sys.fullg:
-        g_np = sys.g.numpy()
-        gavg = float(np.mean([np.mean(np.linalg.eigvals(g_np[3 * e:3 * e + 3, :]).real) for e in range(sys.nElectrons)]))
-    else:
-        gavg = float(np.mean(sys.g.numpy()))
+    def mean_g(sys_):
+        g_np = sys_.g.numpy()
+        if sys_.fullg:
+            return float(np.mean([np.mean(np.linalg.eigvals(g_np[3 * e:3 * e + 3, :]).real) for e in range(sys_.nElectrons)]))
+        return float(np.mean(g_np))
 
     # ---- field / frequency axis, omega --------------------------------------
-    if field_sweep:
-        B_ = x_axis
-        if fsm == 'explicit':
-            B0 = B_; nu = np.full(nPoints, float(exp.mwFreq))
+    B0 = x_axis if explicit else np.array([center_field])
+
+    def angular_frequency(sys_):
+        """Complex angular frequency at every point of the axis."""
+        if not field_sweep:
+            nu = x_axis
+        elif explicit:
+            nu = np.full(nPoints, float(exp.mwFreq))
         elif fsm == 'approxinv':
-            B0 = np.array([center_field]); nu = float(exp.mwFreq) * center_field / B_
+            nu = float(exp.mwFreq) * center_field / x_axis
         else:
-            B0 = np.array([center_field]); nu = float(exp.mwFreq) - (B_ - center_field) * gavg * BMAGN / PLANCK * 1e-3 / 1e9
-    else:
-        B0 = np.array([center_field]); nu = x_axis
+            nu = float(exp.mwFreq) - (x_axis - center_field) * mean_g(sys_) * BMAGN / PLANCK * 1e-3 / 1e9
+        return 2 * math.pi * nu * 1e9 + 1j * relaxation_rate(sys_)
     B0_T = B0 / 1e3
-    omega0 = 2 * math.pi * nu * 1e9 + 1j / T2
+    omega0 = angular_frequency(sys)
+    domega = [(angular_frequency(p) - angular_frequency(m)) / (2 * h) for p, m, h in variations or ()]
 
     # ---- orientations -----------------------------------------------------------
     if integrate_over_grid:
@@ -1271,12 +1395,22 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
     if verbose:
         print(f"chili: basis {nOri} orientational × {nSpin} spin functions, {int(keep_full.sum())} kept")
 
-    compute_rank1 = bool(np.any(F['F1']))
+    compute_rank1 = bool(np.any(F['F1'])) or any(np.any(d['F1']) for d in dF)
     jjj0, jjj1, jjj2 = jjjsymbol(basis.evenLmax, basis.oddLmax, compute_rank1)
     XLMK = chili_xlmk(potential, R) if use_potential else []
     Gamma = diffsuperop(basis, R, XLMK, potential)
     Gamma = sp.kron(Gamma, sp.identity(nSpin, format='csr'), format='csr')
     Gamma = Gamma[keep_full][:, keep_full]
+    dGamma = []
+    for plus, minus, h in variations or ():
+        Rp, Rm = _diffusion_tensor(plus), _diffusion_tensor(minus)
+        ratio = (Rp - Rm) / (2 * h * R)
+        if np.ptp(ratio) <= 1e-9 * np.abs(ratio).max():              # Gamma is linear in R
+            dGamma.append(Gamma * ratio[0] if ratio[0] else None)
+            continue
+        dG = diffsuperop(basis, (Rp - Rm) / (2 * h), chili_xlmk(potential, (Rp - Rm) / (2 * h)) if use_potential else [],
+                         potential)
+        dGamma.append(sp.kron(dG, sp.identity(nSpin, format='csr'), format='csr')[keep_full][:, keep_full])
 
     # ---- starting vector --------------------------------------------------------
     sqrtPeq = chili_eqpopvec(basis, potential, opt.useStartvecSelectionRules, opt.PeqTol)
@@ -1308,11 +1442,21 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
     # B7: with many orientations, build the orientation-independent pieces once
     # (about five orientations' worth of work) and sum them per orientation
     pieces = None
+    d_pieces = []
+    dspec = np.zeros((nPoints, len(dF)), dtype=complex)
     if phi.size >= _ORIENTED_PIECES_MIN:
         jjj = (jjj0, jjj1, jjj2)
         pieces = ((_OrientedLiouvillian(basis, T, F, fielddep, jjj, keep_full, 'B'),
                    _OrientedLiouvillian(basis, T, F, fielddep, jjj, keep_full, 'G')) if explicit
                   else _OrientedLiouvillian(basis, T, F, fielddep, jjj, keep_full))
+        d_pieces = [_OrientedLiouvillian(basis, T, d, fielddep, jjj, keep_full) if _any_tensor(d) else None for d in dF]
+
+    def hamiltonian(F_, ang):
+        Q0B, Q1B, Q2B, Q0G, Q1G, Q2G = rbos(T, F_, ang, fielddep)
+        Q0 = Q0B + Q0G
+        Q1 = None if Q1B is None else [[Q1B[i][j] + Q1G[i][j] for j in range(3)] for i in range(3)]
+        Q2 = [[Q2B[i][j] + Q2G[i][j] for j in range(5)] for i in range(5)]
+        return liouvhamiltonian(basis, Q0, Q1, Q2, jjj0, jjj1, jjj2)[keep_full][:, keep_full]
     for iOri in range(phi.size):
         ang = [phi[iOri], theta[iOri], 0.0]
         if pieces is not None:
@@ -1325,11 +1469,7 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
             HB = liouvhamiltonian(basis, Q0B, Q1B, Q2B, jjj0, jjj1, jjj2)[keep_full][:, keep_full]
             HG = liouvhamiltonian(basis, Q0G, Q1G, Q2G, jjj0, jjj1, jjj2)[keep_full][:, keep_full]
         else:
-            Q0B, Q1B, Q2B, Q0G, Q1G, Q2G = rbos(T, F, ang, fielddep)
-            Q0 = Q0B + Q0G
-            Q1 = None if Q1B is None else [[Q1B[i][j] + Q1G[i][j] for j in range(3)] for i in range(3)]
-            Q2 = [[Q2B[i][j] + Q2G[i][j] for j in range(5)] for i in range(5)]
-            H = liouvhamiltonian(basis, Q0, Q1, Q2, jjj0, jjj1, jjj2)[keep_full][:, keep_full]
+            H = hamiltonian(F, ang)
         thisspec = np.zeros(nPoints, dtype=complex)
         for iB in range(B0_T.size):
             if explicit:
@@ -1345,6 +1485,21 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
                 scale = 1.0
                 omega = omega0
             omega_eval = np.concatenate([omega, -np.conj(omega)]) if mirror else omega
+            if variations is not None:
+                dL = []
+                for i, d in enumerate(dF):
+                    dH = None if not _any_tensor(d) else d_pieces[i](ang) if pieces is not None else hamiltonian(d, ang)
+                    M = dGamma[i] if dH is None else 2j * math.pi * dH if dGamma[i] is None else 2j * math.pi * dH + dGamma[i]
+                    dL.append(None if M is None else sp.csr_matrix(M / scale))
+                dz = [None if not np.any(d) else -1j * np.concatenate([d, -np.conj(d)] if mirror else [d]) / scale
+                      for d in domega]
+                s_, ds_ = krylov_derivatives(Lm, start, -1j * omega_eval, dL, dz, [None] * len(dF))
+                if mirror:
+                    s_ = 0.5 * (s_[:nPoints] + np.conj(s_[nPoints:]))
+                    ds_ = 0.5 * (ds_[:nPoints] + np.conj(ds_[nPoints:]))
+                thisspec = s_ / scale
+                dspec += ds_ / scale * weights[iOri]
+                continue
             use_direct = solver == '\\'
             if solver == 'L':
                 s_, converged, steps = chili_lanczos(Lm, start, -1j * omega_eval, opt.Threshold)
@@ -1384,59 +1539,68 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None):
                             else thisspec_i) / scale
         spec = spec + thisspec * weights[iOri]
 
-    # ---- output scaling (chili.m) -------------------------------------------------
-    # B129: each solve is undone with its own scale (above).  EasySpin's chili.m divides
-    # the whole powder sum by the scale of the LAST orientation (and, for an explicit
-    # field sweep, of the last field point), which weights every other orientation by
-    # scale_i / scale_last: a deliberate deviation.
-    spec = spec * 1e10 / 2
-    if opt.highField:
-        spec = spec / 2
-    if not field_sweep:
-        spec = spec * 1e3
-        mw_phase = -mw_phase
-    spec = np.real(np.exp(1j * mw_phase) * spec)
+    def finish(spec, sys_):
+        """Real output spectrum from the complex one: scaling, convolution, derivative, modulation."""
+        # ---- output scaling (chili.m) -------------------------------------------------
+        # B129: each solve is undone with its own scale (above).  EasySpin's chili.m divides
+        # the whole powder sum by the scale of the LAST orientation (and, for an explicit
+        # field sweep, of the last field point), which weights every other orientation by
+        # scale_i / scale_last: a deliberate deviation.
+        spec = spec * 1e10 / 2
+        if opt.highField:
+            spec = spec / 2
+        if not field_sweep:
+            spec = spec * 1e3
+        spec = np.real(np.exp(1j * (mw_phase if field_sweep else -mw_phase)) * spec)
 
-    # ---- post-convolution nuclei (garlic) ----------------------------------------
-    if pc_nucs:
-        from torchspin.garlic import garlic
-        from torchspin.spinsystem import SpinSystem
-        from torchspin.experiment import Experiment
-        idx = [k - 1 for k in pc_nucs]
-        A_full = full_sys.A.numpy()
-        pc_kw = {'S': [0.5], 'g': float(np.mean(full_sys.g.numpy())),
-                 'Nucs': ','.join(full_sys.Nucs[i] for i in idx),
-                 'A': [float(np.mean(A_full[i, :3])) for i in idx]}
-        if getattr(full_sys, 'n', None) is not None:
-            pc_kw['n'] = [int(full_sys.n[i]) for i in idx]
-        dx = (x_axis[-1] - x_axis[0]) / (nPoints - 1) * (1.0 if field_sweep else 1e3)
-        pc_kw['lw'] = [dx / 12, 0.0]
-        if field_sweep:
-            pc_exp = Experiment(mwFreq=float(np.mean(x_axis)) * pc_kw['g'] * BMAGN / PLANCK * 1e-3 / 1e9,
-                                Range=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
-        else:
-            pc_exp = Experiment(Field=float(exp.Field), mwRange=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
-        _, spc_pc = garlic(SpinSystem(**pc_kw), pc_exp)
-        spc_pc = spc_pc.numpy()
-        spc_pc = spc_pc / spc_pc.sum()
-        spec = np.convolve(spec, spc_pc, mode='same')
+        # ---- post-convolution nuclei (garlic) ----------------------------------------
+        if pc_nucs:
+            from torchspin.garlic import garlic
+            from torchspin.spinsystem import SpinSystem
+            from torchspin.experiment import Experiment
+            idx = [k - 1 for k in pc_nucs]
+            A_full = full_sys.A.numpy()
+            pc_kw = {'S': [0.5], 'g': float(np.mean(full_sys.g.numpy())),
+                     'Nucs': ','.join(full_sys.Nucs[i] for i in idx),
+                     'A': [float(np.mean(A_full[i, :3])) for i in idx]}
+            if getattr(full_sys, 'n', None) is not None:
+                pc_kw['n'] = [int(full_sys.n[i]) for i in idx]
+            dx = (x_axis[-1] - x_axis[0]) / (nPoints - 1) * (1.0 if field_sweep else 1e3)
+            pc_kw['lw'] = [dx / 12, 0.0]
+            if field_sweep:
+                pc_exp = Experiment(mwFreq=float(np.mean(x_axis)) * pc_kw['g'] * BMAGN / PLANCK * 1e-3 / 1e9,
+                                    Range=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
+            else:
+                pc_exp = Experiment(Field=float(exp.Field), mwRange=[float(x_axis[0]), float(x_axis[-1])], Harmonic=0, nPoints=nPoints)
+            _, spc_pc = garlic(SpinSystem(**pc_kw), pc_exp)
+            spc_pc = spc_pc.numpy()
+            spc_pc = spc_pc / spc_pc.sum()
+            spec = np.convolve(spec, spc_pc, mode='same')
 
-    # ---- temperature ------------------------------------------------------------
-    if exp.Temperature is not None and np.isfinite(exp.Temperature):
-        dE = PLANCK * float(exp.mwFreq) * 1e9 if field_sweep else BMAGN * gavg * float(exp.Field) * 1e-3
-        e_ = math.exp(-dE / BOLTZMANN / float(exp.Temperature))
-        spec = spec * (1 - e_) / (1 + e_)
+        # ---- temperature ------------------------------------------------------------
+        if exp.Temperature is not None and np.isfinite(exp.Temperature):
+            dE = PLANCK * float(exp.mwFreq) * 1e9 if field_sweep else BMAGN * mean_g(sys_) * float(exp.Field) * 1e-3
+            e_ = math.exp(-dE / BOLTZMANN / float(exp.Temperature))
+            spec = spec * (1 - e_) / (1 + e_)
 
-    # ---- Gaussian convolution, derivative, modulation ------------------------------
-    dx_axis = x_axis[1] - x_axis[0]
-    fwhmG = lw[0] if field_sweep else lw[0] / 1e3
-    spec_t = torch.tensor(spec, dtype=torch.float64)
-    if fwhmG > 0 and convolution_broadening:
-        spec_t = convspec(spec_t, dx_axis, fwhm_g=fwhmG, fwhm_l=0.0, deriv=conv_harmonic)
-    for _ in range(deriv_harmonic):
-        d = torch.zeros_like(spec_t)
-        d[1:-1] = (spec_t[2:] - spec_t[:-2]) / (2 * dx_axis); d[0] = (spec_t[1] - spec_t[0]) / dx_axis; d[-1] = (spec_t[-1] - spec_t[-2]) / dx_axis
-        spec_t = d
-    if mod_harmonic > 0:
-        spec_t = torch.tensor(fieldmod(x_axis, spec_t.numpy(), mod_amp, mod_harmonic), dtype=torch.float64)
-    return torch.tensor(x_axis, dtype=torch.float64), spec_t
+        # ---- Gaussian convolution, derivative, modulation ------------------------------
+        dx_axis = x_axis[1] - x_axis[0]
+        fwhmG = float(sys_.get_lw()[0]) if field_sweep else float(sys_.get_lw()[0]) / 1e3
+        spec_t = torch.tensor(spec, dtype=torch.float64)
+        if fwhmG > 0 and convolution_broadening:
+            spec_t = convspec(spec_t, dx_axis, fwhm_g=fwhmG, fwhm_l=0.0, deriv=conv_harmonic)
+        for _ in range(deriv_harmonic):
+            d = torch.zeros_like(spec_t)
+            d[1:-1] = (spec_t[2:] - spec_t[:-2]) / (2 * dx_axis); d[0] = (spec_t[1] - spec_t[0]) / dx_axis; d[-1] = (spec_t[-1] - spec_t[-2]) / dx_axis
+            spec_t = d
+        if mod_harmonic > 0:
+            spec_t = torch.tensor(fieldmod(x_axis, spec_t.numpy(), mod_amp, mod_harmonic), dtype=torch.float64)
+        return spec_t
+
+    x_out = torch.tensor(x_axis, dtype=torch.float64)
+    if variations is None:
+        return x_out, finish(spec, sys)
+    J = torch.empty((nPoints, len(dF)), dtype=torch.float64)
+    for i, (plus, minus, h) in enumerate(variations):
+        J[:, i] = (finish(spec + h * dspec[:, i], plus) - finish(spec - h * dspec[:, i], minus)) / (2 * h)
+    return x_out, finish(spec, sys), J

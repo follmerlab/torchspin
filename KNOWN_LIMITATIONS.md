@@ -25,7 +25,7 @@ If you find behavior that contradicts this document, please open an issue.
 | `hamsymm` | 22 MATLAB cases exact (groups and frames) | n/a | See § Pepper (tilted axial frames) |
 | `cardamom` (trajectory) | 3 EasySpin 6 references (diffusion/fast, jump/fast, diffusion/ISTOs): cosine 0.9998 / ≥0.97 / 0.9992, amplitude 1.00 | matches EasySpin's scale | See § Cardamom |
 | `esfit` (fitting) | 6 EasySpin esfit references (levmar/simplex from offset starts): torchspin reaches EasySpin's residual or better; `levmar` is a port of `esfit_levmar.m` | n/a | EasySpin's own levmar stalls at symmetric starts in 2 of 6 cases |
-| `orca2torchspin` | 33 ORCA files identical to `orca2easyspin` (tensors compared in the molecular frame) | n/a | atoms without data are not listed (EasySpin lists zero rows) |
+| `orca2torchspin` | 33 ORCA files identical to `orca2easyspin` (tensors compared in the molecular frame) | n/a | atoms without data are not listed (EasySpin lists zero rows); see § orca2torchspin |
 | `autograd` (differentiable) | `differentiable_spectrum` = `pepper_autograd`: forward equals `pepper` to 1e-11; Jacobians vs finite differences of `pepper` for g, A, D, lw, Temperature (see § Autograd) | same as `pepper` | mwPhase, ordering, crystals, frequency sweeps not differentiable |
 | Hamiltonians, utilities, constants | exact — 92 cases mirroring EasySpin's `ham_*` test suite (rtol 1e-10) plus `ee2`/`D_` cases | exact | None |
 | `eprload` | identical to EasySpin on all 75 readable files in `tests/eprfiles` (Bruker, JEOL, specman, Magnettech, Adani, CIQTEK, ETH formats) | n/a | See § eprload (native units) |
@@ -178,12 +178,25 @@ Cu + 4×N spectrum agrees with EasySpin to cosine 0.9998 at `[91,4]` but only
 automatic warning, because there is no reliable shortcut: a heuristic on the
 field step between knots flags dozens of simulations that agree with EasySpin to
 cosine 0.9999, since the SOPHE projection integrates analytically over each grid
-segment.  Use `torchspin.grid_convergence(sys, exp, opt)`, which simulates again
+segment.  `pepper` warns when every second knot, interpolated, misses the computed
+positions by more than about 0.3 line widths; it cannot catch every case.
+Use `torchspin.grid_convergence(sys, exp, opt)`, which simulates again
 on a finer grid and reports what changed — the only trustworthy test, and the
 one used to produce the table above.  The two `cupc_grid19_4N_*` cases are kept in the validation suite as
 the record of this.
 
-## Pepper matrix method: spectra with several nuclei are not smooth in the parameters (B135, open)
+## Pepper matrix method: spectra with several nuclei are not smooth in the parameters (B135, reduced)
+
+**Since 1.1.0 most of this is fixed.** The largest part came from the transition pre-selection, which followed
+EasySpin (level pairs tested at a few fixed orientations, at the center field). `pepper` and its differentiable
+route now test them at every knot of the powder grid and at 1/6, 1/2 and 5/6 of the field range, so the intensity
+is no longer lost. Deliberate deviation from EasySpin; `Options(TransitionGrid='easyspin')` gives its selection.
+Measured for 63Cu + 14N (A(Cu) = [50 50 500], A(N) = 40 MHz, 9.5 GHz): error at `GridSize` [61 4] 17.7 % -> 0.3 %
+of the maximum; largest second difference along a smooth 25-point parameter line at [31 4], 36 % -> 6 %.
+What remains comes from following transitions by energy order between knots: use a grid of about [61 4]
+(the default [19 4] is about 6 % off here), and expect smaller steps in fits. The text and numbers below, and the
+pre-selection losses quoted in the sections on choosing a method and on equivalent nuclei, describe
+`TransitionGrid='easyspin'`.
 
 For S = 1/2 systems with a large metal hyperfine coupling and one or more ligand nuclei, the
 `matrix` method's spectrum can change in steps when a parameter changes smoothly. Synthetic Cu(II)
@@ -294,6 +307,59 @@ dimensions 56, 40, 24 and 8 in place of 216).
   the full space, so a differentiable spectrum of a system with equivalent nuclei differs from the
   default one by the amounts above.
 - The steps of the section above (B135) remain inside the blocks.
+
+## `esfit` uncertainties with correlated residuals (measured, 1.1.0)
+
+The Jacobian + HC1 sandwich behind `esfit`'s `pstd`/`ci95` assumes independent residuals. EPR residuals
+are usually correlated (filtering, oversampling, baseline drift, model error), and then those
+intervals are too narrow. `esfit` therefore multiplies the covariance by N/N_eff by default
+(`FitOptions.correlated_noise=True`, `FitResult.n_eff`); EasySpin does not, so its error bars are
+smaller for the same fit. The factor is approximate: it is too large for parameters whose effect on
+the spectrum oscillates within the correlation length. Coverage study in `torchspin/tests/test_fitstats.py` (`-m slow`;
+Gaussian line, N = 400, AR(1) noise with ρ = 0.8; fraction of nominal 95 % intervals that
+contain the true center / width):
+
+| Method | Datasets | Center | Width |
+|---|---|---|---|
+| `esfit` `ci95`, `correlated_noise=False` | 200 | 0.480 | 0.495 |
+| `esfit` `ci95`, default (N_eff) | 200 | 0.890 | 0.925 |
+| `fitstats.profile_likelihood` | 200 | 0.495 | 0.530 |
+| profile with `n_eff` | 200 | 0.925 | 0.945 |
+| `fitstats.residual_bootstrap` (moving block) | 100 | 0.850 | 0.900 |
+
+These are one synthetic case, not a general calibration. `profile_likelihood` is corrected only
+when `n_eff` is passed (`n_eff=result.n_eff`). The
+block bootstrap still under-covers somewhat at this correlation (fitting removes the
+low-frequency noise that drives the parameter variance); its test floor is 0.70.
+
+---
+
+## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (1.1.0)
+
+**Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
+stands for d_pert = prod(2I+1) levels of the perturbational nuclei, and the Mims amplitudes
+of one core line sum to d_pert, so torchspin divides the core Boltzmann (or `initState`)
+polarization by d_pert. EasySpin 6.0.x (`resfields.m`, Boltzmann and `initState` branches)
+divides by prod(2I+1) over *all* nuclei, core nuclei included, although those are already
+part of the normalized core populations; from the code, its hybrid spectrum should then be
+(2I_core+1)-fold weaker than its own matrix spectrum (4x for a 63Cu core). This is read from
+`resfields.m`, not yet confirmed by a MATLAB run. torchspin's hybrid matches its matrix
+result and is unchanged by uncoupled spectator nuclei. Shapes are unaffected; only absolute
+amplitude differs. At infinite temperature (no `Exp.Temperature`) both packages agree.
+
+**`ham_nz(sys, B)`.** torchspin returns `H = -(mux*B[0] + muy*B[1] + muz*B[2])`, as EasySpin's
+help text states and as `ham_ez`, `ham_oz` and `ham` do. EasySpin's code returns `+mu.B` for
+this call. The moment operators, `ham(sys, B)`, and all simulators agree with EasySpin.
+
+**Open: exactly degenerate nuclear sublevels in `Method='matrix'`.** Nuclei with *exactly*
+zero hyperfine coupling (or other exact degeneracies between nuclear sublevels) can lose or
+misdistribute up to ~15 % of single-crystal line intensity (~2 % powder) for two such 14N,
+because each resonance is evaluated with its own eigendecomposition and the basis inside a
+degenerate block is arbitrary. Physically coupled nuclei (degeneracy lifted at second order)
+are not affected in the validated cases. Workaround: remove uncoupled nuclei
+(`nucspinrmv`) or use `Method='hybrid'`.
+
+---
 
 ## `SpinSystem` input shapes follow EasySpin (0.9.15)
 
@@ -2162,3 +2228,25 @@ of findings and synthesis notes) carried out during the port.  The raw audit
 notes are not distributed; everything they established that bears on using
 torchspin is stated here, and the evidence is the test suite plus the stored
 EasySpin references in `tests/data/`.
+
+## cardamom: nuclei and time steps
+
+- One nucleus at most (as EasySpin). `Method='fast'` supports I = 1/2 and I = 1; for other spins
+  use `Method='ISTOs'`. EasySpin's fast method has a propagator for I = 1 only.
+- `dtSpin` must be a multiple of `dtSpatial` (or of `MDInput.dt`). EasySpin requires `Par.dtSpatial` for the
+  stochastic models; torchspin uses `dtSpin` when it is not given.
+- `CardamomPar.BlockLength` is an extra for `Method='ISTOs'`: it lengthens the spin step to
+  `BlockLength * dtSpin`.  EasySpin sets its own `BlockLength` to `dtSpin/dtSpatial`, which torchspin does internally.
+- An MD trajectory is used as given: `FrameTraj` needs one column per `nTraj` and enough steps. EasySpin cuts
+  one long trajectory into overlapping windows (`Opt.LagTime`); torchspin does not.
+
+## orca2torchspin: differences from EasySpin
+
+- EasySpin takes the first g-matrix of a file; torchspin takes the last density (relaxed MP2 in a double hybrid)
+  or the effective Hamiltonian of a multireference run. `OrcaData.g_source` / `D_source` name it.
+- An effective Hamiltonian is only as good as the projection it comes from: torchspin warns when
+  a projected state has a norm below 0.8. The slightly non-symmetric g-matrix is
+  reduced to its symmetric part `sqrt(g g^T)`; the small spin rotation this leaves out is not applied to D.
+- D of a multireference run is made traceless (the trace shifts all levels together); `OrcaData.Draw` keeps it.
+- Q from an ORCA 5 `_property.txt` is converted to MHz; EasySpin returns the field gradient in atomic units.
+- The `.property.txt` of ORCA 6.0 (before 6.1) was not available for testing.

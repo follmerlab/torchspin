@@ -191,3 +191,42 @@ def test_cuda_chunked_reassembles_batches(monkeypatch):
     assert torch.allclose(V @ torch.diag_embed(E).to(V.dtype) @ V.conj().transpose(-1, -2), H, atol=1e-10)
     w = _linalg._cuda_chunked(_linalg._safe_eigvalsh, H)
     assert torch.allclose(w, E0, atol=1e-12)
+
+
+def test_graph_path_uses_the_same_solver_routes(monkeypatch):
+    """With gradients, eigh must take the pool and the BLAS limit too, and give the same numbers."""
+    from torchspin import _linalg
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(64, 56, 56, dtype=torch.complex128, generator=g)
+    A = (A + A.mH) / 2
+    calls = []
+    pooled = _linalg._pooled
+    monkeypatch.setattr(_linalg, '_pooled', lambda fn, H: calls.append(H.shape) or pooled(fn, H))
+    E0, _ = _linalg.eigh(A)
+    H = A.clone().requires_grad_()
+    E, V = _linalg.eigh(H)
+    assert len(calls) == 2 and E.requires_grad and V.requires_grad
+    torch.testing.assert_close(E, E0, rtol=0, atol=0)
+    w = torch.linspace(-1, 1, 56, dtype=torch.float64)
+    f = lambda M: (_linalg.eigh(M)[0] * w).sum()
+    G, = torch.autograd.grad(f(H), H)
+    d = torch.randn(64, 56, 56, dtype=torch.complex128, generator=g)
+    d = (d + d.mH) / 2
+    fd = (f(A + 1e-5 * d) - f(A - 1e-5 * d)) / 2e-5
+    assert float((G.conj() * d).sum().real) == pytest.approx(float(fd), rel=1e-6)
+
+
+def test_differentiable_spectrum_gradient_at_degenerate_levels():
+    """Axial 14N hyperfine and g: moving A_x alone lifts degeneracies."""
+    from torchspin import differentiable_spectrum
+    g = torch.tensor([2.0, 2.0, 2.05], dtype=torch.float64)
+
+    def f(ax):
+        A = torch.stack([20 + ax, 20 + 0 * ax, 80 + 0 * ax])
+        y = differentiable_spectrum(g, 2.0, 9.5, (325., 352.), nPoints=64, GridSize=7, GridSymmetry='Ci', Nucs=['14N'], A=A)[1]
+        return (y ** 2).sum()
+    x = torch.zeros((), dtype=torch.float64, requires_grad=True)
+    got, = torch.autograd.grad(f(x), x)
+    h = 1e-2
+    fd = float(f(x.detach() + h) - f(x.detach() - h)) / (2 * h)
+    assert float(got) == pytest.approx(fd, rel=1e-4)

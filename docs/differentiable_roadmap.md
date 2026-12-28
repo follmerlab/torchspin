@@ -16,7 +16,7 @@ regular simulator. Grad tensors entering an unsupported stage raise instead of d
 | `saffron` | ESEEM/HYSCORE (ideal pulses) | grad tensors → tensor outputs and `TimeDomain=True`; Mims-ENDOR raises; `test_saffron_autograd.py` |
 | `curry` | yes (pure torch) | `test_curry_autograd.py` |
 | `cardamom` | no (NumPy propagation); `CardamomPar.seed` for reproducible ensembles | `test_cardamom_seed.py` |
-| `chili` | no (scipy.sparse Liouvillian, Lanczos) | design below |
+| `chili` | first derivatives (`chili_grad.py`: Jacobian from the Krylov basis) | done; no `Potential`, no second derivatives |
 
 Shared pieces: `torchspin/pepper_autograd.py` (torch projection `projecttriangles_t`/
 `projectzones_t`, interpolation matrices, `convspec_t`, `gaussian_bins_t`),
@@ -31,12 +31,7 @@ separate kinks of piecewise-linear projections from errors.
 
 ## Open items (in suggested order)
 
-1. **chili** (1–2 weeks). `chili_sle.py`: keep index/structure computations in NumPy,
-   compute the T0/T1/T2 coefficient arrays in torch (`magint`, `rbos`), assemble the
-   Liouvillian as `torch.sparse_coo` (dense for n ≲ 3000), solve per field point with
-   batched dense `torch.linalg.solve` for the gradient path (adjoint for free) and keep
-   the Lanczos path for the no-grad forward; validate (i) vs (ii) to the Lanczos
-   threshold, then gradients vs FD; replace `gaussian_filter1d` with `convspec_t`.
+1. ~~chili~~ done (0.9.39): first derivatives from the Krylov basis of the Lanczos solver, `chili_grad.py`.
 2. **cardamom** torch propagation (`propagate_fast` via `torch.linalg.matrix_exp`,
    torch quaternion trajectories with fixed noise → reparameterised gradients).
 3. **mwPhase**: Dawson function in torch (dispersion line shapes) for pepper/garlic.

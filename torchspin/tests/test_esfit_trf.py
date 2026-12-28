@@ -27,8 +27,11 @@ def _opts(**kw):
     return FitOptions(**o)
 
 
-def test_default_method_unchanged():
-    assert FitOptions().method == 'simplex'
+def test_default_method_is_simplex_for_plain_models():
+    assert FitOptions().method == 'auto'
+    fit = esfit(_model(TRUE), _model, np.asarray(TRUE) * 1.02, vary=np.abs(np.asarray(TRUE)) * 0.1 + 0.01,
+                options=FitOptions(max_iter=20, compute_uncertainties=False))
+    assert fit.algorithm == 'simplex'
 
 
 def test_trf_matches_direct_scipy_with_scale_baseline_and_bounds():

@@ -56,12 +56,12 @@ class CardamomPar:
     Model: str = 'diffusion'     # 'diffusion', 'jump', 'MD-direct'
     dtSpin: float = 1e-10        # spin propagation time step (s)
     nSteps: int = 2000           # number of spin propagation steps
-    dtSpatial: float | None = None  # spatial dynamics time step (s)
+    dtSpatial: float | None = None  # trajectory time step (s), dtSpin / integer; default dtSpin (MD-direct: MDInput.dt)
     nTraj: int = 100             # number of trajectories
     nOrients: int = 100          # number of powder-average orientations
     Orients: np.ndarray | None = None  # (nOrients, 2) custom (phi, theta) grid
     OriStart: np.ndarray | None = None  # starting orientations for trajectories
-    BlockLength: int = 1         # block averaging length for MD tensors
+    BlockLength: int = 1         # ISTOs only: spin steps averaged into one step of BlockLength*dtSpin
     seed: int | None = None      # RNG seed for the stochastic trajectories (None = fresh ensemble each call)
 
 
@@ -80,7 +80,7 @@ class MDInput:
     """Molecular dynamics trajectory input."""
     FrameTraj: np.ndarray = None         # (3, 3, nSteps, nTraj) rotation matrices
     FrameTrajwrtProt: np.ndarray = None  # protein-frame rotations
-    dt: float = None                     # MD time step (s)
+    dt: float = None                     # MD time step (s), required
     removeGlobal: bool = True
     DiffGlobal: float | None = None
     tauR: float | None = None            # rotational correlation time (s)
@@ -158,7 +158,22 @@ def cardamom(
             A = np.asarray(
                 A_raw.detach().cpu() if hasattr(A_raw, 'detach') else A_raw,
                 dtype=np.float64
-            ).ravel()[:3]
+            ).ravel()
+    nNuc = len(sys.Nucs) if sys.Nucs else 0
+    if nNuc > 1:
+        raise ValueError(f"cardamom does not support more than one nucleus (got {nNuc}).")
+    nuc_spin = 1.0
+    if A is not None:
+        from torchspin.nucdata import nucspin
+        if A.size != 3:
+            raise ValueError("cardamom needs the three principal values of A.")
+        nuc_spin = float(nucspin(sys.Nucs[0]))
+        if opt.Method == 'fast' and nuc_spin not in (0.5, 1.0):
+            raise ValueError(f"cardamom Method='fast' supports nuclear spins 1/2 and 1, not I = {nuc_spin:g} "
+                             f"({sys.Nucs[0]}). Use Method='ISTOs'.")
+    if opt.Method == 'fast' and par.BlockLength != 1:
+        raise ValueError("CardamomPar.BlockLength is used by Method='ISTOs' only; for the fast method set "
+                         "dtSpatial < dtSpin to average over trajectory steps.")
 
     # --- Extract dynamics ---
     # jump and MD models carry their own dynamics (Sys.TransRates / MD input)
@@ -175,10 +190,34 @@ def cardamom(
     # --- Spatial dynamics parameters ---
     nStepsSpin = par.nSteps
     dtSpin = par.dtSpin
-    dtSpatial = par.dtSpatial if par.dtSpatial is not None else dtSpin
+    if par.Model == 'MD-direct':
+        if md is None or md.FrameTraj is None:
+            raise ValueError("MD trajectory (md.FrameTraj) required for MD-direct model.")
+        if md.dt is None:
+            raise ValueError("The MD trajectory time step MDInput.dt must be given.")
+        if par.dtSpatial is not None:
+            raise ValueError("CardamomPar.dtSpatial is not allowed for Model='MD-direct'; the time step is MDInput.dt.")
+        dtSpatial = md.dt
+    else:
+        dtSpatial = par.dtSpatial if par.dtSpatial is not None else dtSpin
 
-    # Number of spatial steps to cover spin propagation time
-    nStepsSpatial = int(np.ceil(nStepsSpin * dtSpin / dtSpatial))
+    # Trajectory steps per spin step; the tensors are averaged over them
+    ratio = dtSpin / dtSpatial
+    substeps = int(round(ratio))
+    if substeps < 1 or abs(ratio - substeps) > 1e-4:
+        raise ValueError(
+            f"The spin time step dtSpin ({dtSpin:g} s) must be a multiple of the trajectory time step "
+            f"({'MDInput.dt' if par.Model == 'MD-direct' else 'dtSpatial'} = {dtSpatial:g} s).")
+    dtSpatial = dtSpin / substeps
+    # (the rounding of the quotient can draw one step more; kept, so that seeded results stay the same)
+    nStepsSpatial = max(nStepsSpin * substeps, int(np.ceil(nStepsSpin * dtSpin / dtSpatial)))
+    if par.Model == 'MD-direct':
+        nStepsSpatial = nStepsSpin * substeps
+        shape = np.shape(md.FrameTraj)
+        if len(shape) != 4 or shape[2] < nStepsSpatial or shape[3] != par.nTraj:
+            raise ValueError(
+                f"MDInput.FrameTraj must have shape (3, 3, nSteps, nTraj) with nSteps >= {nStepsSpatial} "
+                f"(CardamomPar.nSteps x dtSpin/dt) and nTraj = {par.nTraj} (CardamomPar.nTraj); got {shape}.")
 
     # --- Linewidth broadening ---
     lw = _get_linewidth(sys)
@@ -246,7 +285,8 @@ def cardamom(
                 _, _, qGlobal = stochtraj_diffusion(DiffGlobal, diff_par)
                 qLab_traj = _quatmult(qLab_traj, qGlobal)
             RLab = _quat_to_rotmat_batch(qLab_traj)
-            sig = propagate_fast(g, RTrajLocal, omega, dtSpin, nStepsSpin, Gk * par.nTraj, A=A, RLab=RLab, groups=Gk)
+            sig = propagate_fast(g, RTrajLocal, omega, dtSpin, nStepsSpin, Gk * par.nTraj, A=A, RLab=RLab, groups=Gk,
+                                 substeps=substeps, nuc_spin=nuc_spin)
             sig = np.atleast_2d(sig)
             for j, i in enumerate(ids):
                 TDSignals.append(weights[i] * sig[j])
@@ -303,14 +343,14 @@ def cardamom(
                 CenterField,
                 D=D_arr, gn=gn_list, nuc_spins=nuc_spins_list,
                 qLab=qLab_traj,
-                block_length=par.BlockLength,
+                block_length=par.BlockLength, substeps=substeps,
             )
         else:
             # Fast method
             RLab = _quat_to_rotmat_batch(qLab_traj)  # (3,3,nSteps,nTraj)
             signal = propagate_fast(
                 g, RTrajLocal, omega, dtSpin, nStepsSpin, par.nTraj,
-                A=A, RLab=RLab,
+                A=A, RLab=RLab, substeps=substeps, nuc_spin=nuc_spin,
             )
 
         TDSignals.append(weights[iOri] * signal)
@@ -377,6 +417,27 @@ def _spiral_start(n_traj: int) -> np.ndarray:
                      np.sqrt(np.pi * n_traj) * np.arcsin(pts)], axis=0)
 
 
+def _rotmat_to_quat(R: np.ndarray) -> np.ndarray:
+    """Unit quaternions ``(4, ...)`` of rotation matrices ``(3, 3, ...)``, the inverse of
+    ``_quat_to_rotmat_batch`` up to sign (which rank-2 rotations do not see)."""
+    R = np.asarray(R, dtype=np.float64)
+    t = np.stack([R[0, 0] + R[1, 1] + R[2, 2], R[0, 0], R[1, 1], R[2, 2]])
+    # 4 q q^T, built from R; the row of the largest component is the best conditioned
+    K = np.empty((4, 4) + R.shape[2:])
+    K[0, 0] = 1 + t[0]
+    for i in range(3):
+        K[i + 1, i + 1] = 1 + 2 * R[i, i] - t[0]
+    K[0, 1] = K[1, 0] = R[2, 1] - R[1, 2]
+    K[0, 2] = K[2, 0] = R[0, 2] - R[2, 0]
+    K[0, 3] = K[3, 0] = R[1, 0] - R[0, 1]
+    K[1, 2] = K[2, 1] = R[0, 1] + R[1, 0]
+    K[1, 3] = K[3, 1] = R[0, 2] + R[2, 0]
+    K[2, 3] = K[3, 2] = R[1, 2] + R[2, 1]
+    row = np.argmax(t, axis=0)
+    q = np.take_along_axis(K, row[None, None], axis=0)[0]
+    return q / np.linalg.norm(q, axis=0)
+
+
 def _generate_local_trajectory(par, sys, Diff, dtSpatial, nStepsSpatial, md, repeats: int = 1,
                                seeds=None):
     """Local trajectories for one orientation, or for ``repeats`` orientations at
@@ -433,13 +494,7 @@ def _generate_local_trajectory(par, sys, Diff, dtSpatial, nStepsSpatial, md, rep
         if md is None or md.FrameTraj is None:
             raise ValueError("MD trajectory (md.FrameTraj) required for MD-direct model.")
         RTraj = md.FrameTraj
-        # Build quaternion trajectory from rotation matrices
-        nS = RTraj.shape[2]
-        nT = RTraj.shape[3]
-        qTraj = np.zeros((4, nS, nT), dtype=np.float64)
-        # Just use identity quaternion — will use RTraj directly
-        qTraj[0, :, :] = 1.0
-        return RTraj, qTraj
+        return RTraj, _rotmat_to_quat(RTraj)
 
     else:
         raise ValueError(

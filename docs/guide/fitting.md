@@ -27,6 +27,36 @@ The result, a [`FitResult`](../api/esfit.rst), holds the fitted parameters
 (`pfit`, `pnames`), the fitted curve (`fit`), `residuals`, `rmsd`, and the
 uncertainties `pstd`, `ci95`, `cov` and `corr`.
 
+`print(res)` (or `res.report()`) shows the parameters with units, errors and
+95 % intervals, and notes on what limits the result: parameters at a bound,
+strong correlations, correlated residuals, other minima.
+
+## From a Bruker file to g and A
+
+`load_cw` reads a CW field sweep (`.DSC`/`.DTA`, `.par`/`.spc`) in torchspin's
+units and builds the matching `Experiment`; `print(d)` shows what the file
+says and what had to be assumed.
+
+```python
+from torchspin import SpinSystem, FitOptions, esfit, load_cw, pepper
+
+d = load_cw('cu.DSC', Range=[260, 360], average=3)   # mT; mean of every 3 points
+print(d)
+
+start = SpinSystem(S=0.5, g=[2.05, 2.05, 2.20], Nucs='63Cu', A=[50, 50, 560], lwpp=[2.0, 0.0])
+vary = {'g': [0.03, 0, 0.05], 'A': [40, 0, 80], 'lwpp': [1.5, 0]}
+res = esfit(d.y, pepper, {'Sys': start, 'Exp': d.exp}, vary=vary,
+            options=FitOptions(baseline=1, tie={'Sys.g[0,1]': 'Sys.g[0,0]', 'Sys.A[0,1]': 'Sys.A[0,0]'}))
+print(res)
+```
+
+- Temperature: many files record none. Give it (`Temperature=5`) for spins
+  above 1/2 at low temperature.
+- Modulation: if its amplitude is not small against the line width, load with
+  `modulation=True`, so the simulation includes it.
+- Start values matter more than the method: compare a simulation of `start`
+  with the data first, or use `FitOptions(n_starts=8)`.
+
 ## Fit your own model
 
 Any function of a parameter vector works.  The amplitude never needs to be a
@@ -53,7 +83,9 @@ parameter.
 
 | `FitOptions(method=...)` | Kind | Use when |
 |---|---|---|
-| `'simplex'` (default) | local, derivative-free (Nelder–Mead) | robust first choice from a good start |
+| `'auto'` (default) | local | `'lm'` with exact derivatives for `pepper` and `chili` fits of a spin system (`p0={'Sys': ..., 'Exp': ...}`), `'simplex'` otherwise |
+| `'lm'` | local, Levenberg–Marquardt with active bounds | smooth models; exact derivatives where available, finite differences otherwise |
+| `'simplex'` | local, derivative-free (Nelder–Mead) | models that are not smooth in their parameters |
 | `'levmar'` | local, Levenberg–Marquardt | smooth models, fast convergence near the minimum |
 | `'trf'` | local, trust-region least squares (SciPy) | bounded problems, many data points |
 | `'lbfgsb'`, `'powell'` | local | alternatives when the above stall |
@@ -83,8 +115,8 @@ at a noise level of 0.0097 in the documented example) but does not remove the st
 ## Uncertainties
 
 After a successful fit, esfit takes the Jacobian of the (target-transformed)
-residuals with respect to the varied parameters by central differences and
-computes the HC1 sandwich covariance,
+residuals with respect to the varied parameters (exact where the model has
+exact derivatives, central differences otherwise) and computes the HC1 sandwich covariance,
 `(J'J)^-1 J' diag(r^2) J (J'J)^-1 · n_data / (n_data - n_active)`, with `r`
 the residuals before the target transformation `T`.  For `'int'` and
 `'diff'` the middle term is `J' T diag(r^2) T' J`, which accounts for the
@@ -96,8 +128,43 @@ parameter that ends on a bound: the curvature does not define an error bar
 there, so it is held fixed in the covariance of the others.  The probes stay
 inside the bounds (one-sided differences at a bound), so a model is never
 evaluated at a value it may reject.
-`FitOptions(compute_uncertainties=False)` skips this (it costs
+`FitOptions(compute_uncertainties=False)` skips this (it costs up to
 2 × n_active extra simulations).
+
+Noise in EPR spectra is usually correlated between neighboring points
+(filtering, oversampling, baseline drift), so a spectrum holds less
+information than its number of points suggests.  esfit estimates the number of
+independent points, `FitResult.n_eff`, from the residuals and multiplies the
+covariance by `n_data / n_eff`.  A small `n_eff` can also mean that the model
+does not describe the data: look at the residuals.
+`FitOptions(correlated_noise=False)` treats all points as independent.
+
+For a closer look at one parameter use `profile_likelihood` (pass
+`n_eff=result.n_eff`; the interval can be asymmetric) or
+`residual_bootstrap`.
+
+## Several data sets, several minima, saved fits
+
+- **Global fit:** pass `data` as a list of arrays and return a list of the same
+  shapes from the model.  Every block gets its own scale and baseline;
+  `FitOptions.weights` weights them.
+- **Other minima:** `FitOptions(n_starts=8, seed=0)` repeats the fit from points
+  spread over the bounds and lists the other minima in `FitResult.alternatives`.
+- **Mixtures:** `p0 = {'Sys': [sys_a, sys_b], 'Exp': exp}` with
+  `vary = {'Sys': [{'g': 0.01}, {'weight': 0.5}]}`; keep one weight fixed.
+- **Tied parameters:** `FitOptions(tie={'Sys.g[1]': 'Sys.g[0]'})` keeps g axial;
+  `{'Sys[1].lwpp': 'Sys[0].lwpp'}` gives two components one line width;
+  `{'p2': ('p0', 1.5)}` keeps a ratio.  The number of free parameters, the
+  fit time and the uncertainties all follow.
+- **Powder grid:** with `p0['Opt'] = Options(GridSize='adaptive')` esfit chooses
+  a grid that resolves the spectrum, keeps it during the fit and checks it at
+  the result.  In your own model use a fixed grid; `adaptive_grid_size(sys, exp)`
+  finds one.
+- **Your own model:** if it computes with torch operations (or calls `pepper`)
+  and returns a tensor, esfit uses exact derivatives for it as well.
+- **Quantities that span decades:** `FitOptions(transforms={'Sys.tcorr': 'log'})`.
+- **Save and resume:** `result.save('fit.json')`, `FitResult.load('fit.json')`,
+  `esfit(..., resume=result)`; `reduce_bounds(result)` narrows the bounds.
 
 ## Budgets and stopping
 
