@@ -104,6 +104,8 @@ def saffron_thyme(
     """
     if opt is None:
         opt = SaffronOptions()
+    from torchspin.spidyan import _reject_equivalent_nuclei
+    _reject_equivalent_nuclei(sys, "saffron's real-pulse (thyme) engine")
 
     # Deep-copy exp so downstream mutations don't leak back to the caller.
     import copy as _copy
@@ -556,11 +558,13 @@ def _saffron_exp_to_spidyan(exp: PulseExperiment) -> tuple[dict, Optional[str]]:
 def _build_dim_specs(Inc, dt):
     """Build Dim1/Dim2 specifications from saffron's Exp.Inc array."""
     specs = {}
-    # Inc values: 0 = no change, +-1 = dimension 1, +-2 = dimension 2.
+    # Inc values: 0 = no change, +-1 = dimension 1, +-2 = dimension 2; a
+    # negative entry decrements the delay (spidyan's '-d<n>'; B175: the sign
+    # used to be dropped, so [1, -1] ran as [1, 1]).
     # Inc[i] refers to the delay that follows pulse i, i.e. delay d(i+1).
     for dim in (1, 2):
-        delay_names = [f'd{i + 1}' for i, inc in enumerate(Inc)
-                       if abs(int(inc)) == dim]
+        delay_names = [('-' if int(inc) < 0 else '') + f'd{i + 1}'
+                       for i, inc in enumerate(Inc) if abs(int(inc)) == dim]
         if not delay_names:
             continue
         dt_arr = np.atleast_1d(np.asarray(dt, dtype=float))

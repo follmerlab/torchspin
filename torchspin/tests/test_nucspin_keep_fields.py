@@ -435,7 +435,8 @@ def test_saffron_fast_core_keeps_ham():
     mu_h = torch.stack(ham(s_h, B0=None)[1:])
     assert torch.allclose(mu_g, mu_h, atol=1e-12)     # the two forms are the same Hamiltonian
     exp = PulseExperiment(Sequence='3pESEEM', Field=330, dt=0.012, nPoints=150,
-                          tau=0.096, T=0.05, mwFreq=9.5, ExciteWidth=100)
+                          tau=0.096, T=0.05, mwFreq=9.5,
+                          ExciteWidth=100 * 2 * np.sqrt(np.log(2)))   # 100 in EasySpin's convention (B188)
     opt = SaffronOptions(GridSize=11, TimeDomain=True)
     y_g = np.asarray(saffron(s_g, exp, opt)[1]).ravel()
     y_h = np.asarray(saffron(s_h, exp, opt)[1]).ravel()

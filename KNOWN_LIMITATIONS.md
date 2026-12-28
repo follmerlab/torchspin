@@ -1865,6 +1865,64 @@ against MATLAB at ~1e-12 relative L2, so this is a round-off floor and not a
 frame-handling error; it is worth knowing only if you compare the two setups
 to each other over a long transient.
 
+## Pulse EPR: deliberate deviations from EasySpin (1.1.1, B174-B179, B188)
+
+- **`Exp.ExciteWidth` in saffron is a full width at half maximum (B188).** The excitation
+  weight of the fast algorithm is `exp(-4 ln2 dnu^2 / (HStrain_proj^2 + ExciteWidth^2))`, with
+  `dnu` the offset of the transition from `Exp.mwFreq` and `HStrain_proj` the `Sys.HStrain`
+  (also a FWHM) projected on the field direction: the weight is 1/2 at an offset of half the
+  combined width. This is the profile of `orisel` and `salt`, and what the documentation of
+  `ExciteWidth` says. EasySpin's saffron (saffron.m:944, 1077) uses
+  `exp(-dnu^2 / (HStrain_proj^2 + ExciteWidth^2))`, which is 2 sqrt(ln 2) = 1.665 times wider
+  (its FWHM is 1.665 `ExciteWidth`), and torchspin did the same up to 1.1.0. **To reproduce
+  EasySpin's saffron, or a torchspin <= 1.1.0 result, multiply `Exp.ExciteWidth` (and
+  `Sys.HStrain`, if set) by 1.665.** The MATLAB-reference tests do exactly that.
+- **`Sys.HStrain` enters the excitation weight for S > 1/2 as well (B188).** EasySpin adds it
+  to the excitation width only on the S = 1/2 path and ignores it for S > 1/2
+  (saffron.m:1077). torchspin uses the same combined width on both paths. Without
+  `Sys.HStrain` nothing changes.
+- **Mims ENDOR, `Opt.EndorMethod = 1`: the line has the FWHM `Sys.lwEndor` (B178).** EasySpin
+  (saffron.m:1413) writes the line of method 1 as `exp(-((rf - f)/Gam)^2)` while method 0
+  (saffron.m:1380) has `exp(-2 ((rf - f)/Gam)^2)` with the same `Gam` and the same
+  normalization: method 1 lines are sqrt(2) broader than `lwEndor` and their area is sqrt(2)
+  too large. torchspin uses the method 0 line in both; for one nucleus the two methods now give
+  the same spectrum. To reproduce EasySpin's method 1 width, multiply `Sys.lwEndor` by
+  sqrt(2) (the area then still differs by sqrt(2)). Method 1 is the default for two or more
+  nuclei without `ProductRule`.
+- **Equivalent nuclei (`Sys.n`), `Sys.nn`, `Sys.gnscale` and `Sys.sigma` in the fast
+  algorithm (B176).** EasySpin's fast mode raises for `Sys.n` and `Sys.nn` (saffron.m:275-280).
+  torchspin includes them: `n` equivalent nuclei are `n` nuclei with the same parameters
+  (exactly the result of listing them), and `Sys.nn` joins the nuclear Hamiltonian. `Sys.nn`
+  with `Opt.ProductRule` or with `Sys.n > 1` raises. Up to 1.1.0 all four were ignored
+  without a message. The real-pulse engine (`spidyan`, `SimulationMode='thyme'`) raises for
+  `Sys.n > 1`: list the nuclei explicitly.
+- **Relaxation in the fast algorithm (B176).** The decays are phenomenological factors, as in
+  EasySpin: 2pESEEM `exp(-2 t/T2)`; 3pESEEM `exp(-2 tau/T2) exp(-t/T1)`; HYSCORE
+  `exp(-2 tau/T2) exp(-t1/T1) exp(-t2/T1)`, with `t` the returned time axes. Differences:
+  EasySpin applies the 3pESEEM and HYSCORE factors only when `T1` is given (so `T2` alone does
+  nothing there, saffron.m:1713-1722) and has no decay for 4pESEEM; torchspin applies each
+  factor whenever its time is given, and 4pESEEM decays as `exp(-2 tau/T2) exp(-2 t/T1)` (the
+  HYSCORE factor at `t1 = t2 = t`). A custom sequence with `T1`/`T2` raises, as in EasySpin
+  (saffron.m:403); Mims ENDOR warns that they are not applied (they would only scale the
+  spectrum). Note that the 3pESEEM axis is `tau + T`, so its `T1` factor includes
+  `exp(-tau/T1)`; this is EasySpin's convention and is kept.
+- **`Exp.Dim1 = ['d1,-d2', dt]` (B175).** A leading `-` decrements that delay by the
+  increment; this is torchspin syntax (EasySpin uses one line per parameter with its own
+  increment, which torchspin does not accept). saffron's `Exp.Inc = [1, -1]` with real pulses
+  uses it. A delay or token that does not exist raises.
+- **`evolve`.** torchspin's `evolve` follows `evolve.m` for the schemes `[1]`, `[1 1]`,
+  `[1 -1]`, `[1 2]`, `[1 1 2]` and `[1 -1 2]` only (the others raise). Up to 1.1.0 only `[1]`
+  with a real symmetric detection operator was right (B175).
+- **Not fixed, shared with EasySpin: Mims ENDOR line intensities with several nuclei.**
+  `EndorMethod = 1` loops over the pairs of nuclear levels and inverts every transition
+  within the rf bandwidth of the pair's frequency. A line that belongs to several level pairs
+  (one nucleus among others: the same frequency for every state of the other nuclei) is
+  therefore counted once per pair. For 1H (A = 3 MHz) next to a second 1H (A = 0.6 MHz) the
+  area of the first line is 2.0 times that of the 1H alone; `EndorMethod = 0` with
+  `ProductRule` gives 0.5 times, and `EndorMethod = 0` without the product rule swaps
+  adjacent levels of the combined space, which are not single-nucleus transitions. Compare
+  relative intensities only within one method.
+
 ---
 
 ## Cardamom — validated against EasySpin (2026-09-02)
@@ -2171,7 +2229,10 @@ differentiable through the same approach (`test_salt_autograd.py`,
 `test_garlic_autograd.py`); `garlic` switches its nearest-bin stick spectrum to
 the two-bin linear split for grad tensors (sub-bin quantisation difference).
 `saffron` is differentiable for ESEEM/HYSCORE with grad tensors (returns tensors
-and uses `TimeDomain=True` accumulation; Mims-ENDOR raises). `chili` has
+and uses `TimeDomain=True` accumulation, with and without `ProductRule`; Mims-ENDOR raises).
+Since 1.1.1 this covers `HStrain`, `T1`, `T2`, `gnscale`, `sigma`, the component `weight`,
+`D` of S > 1/2 systems (the transition weights are on the graph) and systems with
+degenerate nuclear levels, e.g. two identical nuclei (B179). `chili` has
 first derivatives with respect to the spin system since 1.1.0 (`chili_grad.py`), not for
 `Potential` coefficients, with `PostConvNucs` or with a solver other than the default;
 `curry` is pure torch and differentiable.

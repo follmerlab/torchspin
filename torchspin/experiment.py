@@ -138,7 +138,11 @@ class Experiment:
         Requires ``Field``.  Default ``None``.
     ExciteWidth : float, optional
         Microwave excitation bandwidth (FWHM) in MHz for orientation selection
-        in fixed-field experiments (salt ENDOR, orisel, saffron).  ``None``
+        in fixed-field experiments (salt ENDOR, orisel, saffron): a transition
+        offset by half of it from ``mwFreq`` gets half the weight, and
+        ``Sys.HStrain`` (also a FWHM) adds in quadrature.  EasySpin's saffron
+        uses a profile 1.665 times wider for the same number; see
+        KNOWN_LIMITATIONS.md.  ``None``
         (default) = no orientation selection; :func:`~torchspin.orisel`
         requires it (``math.inf`` = no selection).
     Orientations : array_like or torch.Tensor, shape (N, 2), optional

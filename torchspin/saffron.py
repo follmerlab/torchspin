@@ -46,7 +46,7 @@ class PulseExperiment:
     t2: float = 0.0                      # µs — HYSCORE initial t2
     mwFreq: Optional[float] = None       # GHz — orientation selection;
                                          # required for real pulses
-    ExciteWidth: Optional[float] = None  # MHz — excitation bandwidth
+    ExciteWidth: Optional[float] = None  # MHz — excitation bandwidth (FWHM), with mwFreq
     Range: Optional[list] = None         # [lo, hi] MHz — ENDOR range
     tprf: float = 20.0                   # µs — ENDOR RF pulse length
     Temperature: Optional[float] = None  # K
@@ -445,7 +445,9 @@ def _build_nuclear_subspaces(
     ----------
     sys : SpinSystem
     shf_nuclei : list of int
-        0-based indices of nuclei participating in ESEEM/ENDOR.
+        0-based indices of nuclei participating in ESEEM/ENDOR.  An index that
+        occurs n times stands for n equivalent nuclei (``Sys.n``): each
+        occurrence is a nucleus of its own with the same parameters.
     product_rule : bool
         If True, each nucleus gets its own subspace.
     is_endor : bool
@@ -510,12 +512,11 @@ def _build_nuclear_subspaces(
             Iy = sop(spins, [[spin_idx, 2]], dtype=dtype, device=device)
             Iz = sop(spins, [[spin_idx, 3]], dtype=dtype, device=device)
 
-            # Nuclear Zeeman
-            gn = nucgval(sys.Nucs[inuc])
-            pre = -gn * NMAGN / (1e3 * PLANCK * 1e6)  # MHz/mT
-            sub.Hnzx = sub.Hnzx + pre * Ix
-            sub.Hnzy = sub.Hnzy + pre * Iy
-            sub.Hnzz = sub.Hnzz + pre * Iz
+            # Nuclear Zeeman (with Sys.gnscale and Sys.sigma)
+            nzx, nzy, nzz = _nuclear_zeeman_ops(sys, inuc, Ix, Iy, Iz, device)
+            sub.Hnzx = sub.Hnzx + nzx
+            sub.Hnzy = sub.Hnzy + nzy
+            sub.Hnzz = sub.Hnzz + nzz
 
             # Hyperfine
             A_mol = _get_A_matrix_mol(sys, inuc, dtype, device)
@@ -537,14 +538,91 @@ def _build_nuclear_subspaces(
                 sub.Iy = sub.Iy + Iy
                 sub.Iz = sub.Iz + Iz
 
+        # Nuclear-nuclear couplings (Sys.nn): independent of the field and of
+        # the electron manifold, so they join the quadrupole term.
+        sub.Hnq = sub.Hnq + _nuclear_nuclear_term(sys, shf_nuclei, spins, dtype, device)
+
         return [sub]
+
+
+def _nuclear_zeeman_ops(sys, inuc, Ix, Iy, Iz, device):
+    """Nuclear Zeeman operators per mT of field along molecular x, y, z.
+
+    ``H_nz = B . (Hnzx, Hnzy, Hnzz)`` with ``Hnz_c = -gn gnscale muN/h
+    sum_k sigma[c, k] I_k`` (MHz/mT), the same term as :func:`torchspin.ham_nz`
+    (``sigma`` multiplies the Zeeman term; the identity means no shielding).
+    """
+    gn = nucgval(sys.Nucs[inuc])
+    pre = -gn * NMAGN / (1e3 * PLANCK * 1e6)  # MHz/mT
+    gnscale = getattr(sys, 'gnscale', None)
+    if gnscale is not None:
+        pre = pre * torch.as_tensor(gnscale, dtype=torch.float64).reshape(-1)[inuc].to(device)
+    sigma = getattr(sys, 'sigma', None)
+    if sigma is None:
+        return pre * Ix, pre * Iy, pre * Iz
+    sigma = torch.as_tensor(sigma, dtype=torch.float64).to(device)
+    if sys.fullsigma:
+        sig = sigma[3 * inuc:3 * inuc + 3, :]
+    else:
+        sig = torch.diag(sigma[inuc, :])
+    frame = getattr(sys, 'sigmaFrame', None)
+    if frame is not None:
+        ang = torch.as_tensor(frame, dtype=torch.float64)[inuc].to(device)
+        if ang.requires_grad or bool(torch.any(ang != 0)):
+            R = erot(ang, device=device).T           # sigma frame -> molecular frame
+            sig = R @ sig @ R.T
+    eff = pre * sig
+    ops = (Ix, Iy, Iz)
+    return tuple(sum(eff[c, k] * ops[k] for k in range(3)) for c in range(3))
+
+
+def _nn_is_nonzero(sys) -> bool:
+    nn = getattr(sys, 'nn', None)
+    if nn is None:
+        return False
+    nn = torch.as_tensor(nn)
+    return bool(nn.requires_grad or torch.any(nn != 0))
+
+
+def _nuclear_nuclear_term(sys, shf_nuclei, spins, dtype, device):
+    """``sum_pairs I_a . nn . I_b`` (MHz) in the space of the nuclei *shf_nuclei*.
+
+    Pairs and frames as in :func:`torchspin.ham_nn`: rows of ``Sys.nn`` are the
+    pairs (1,2), (1,3), ..., (2,3), ... of ``Sys.Nucs``.
+    """
+    dim = int(np.prod([int(2 * I + 1) for I in spins]))
+    H = torch.zeros(dim, dim, dtype=dtype, device=device)
+    if not _nn_is_nonzero(sys) or len(shf_nuclei) < 2:
+        return H
+    from itertools import combinations
+    all_pairs = list(combinations(range(sys.nNuclei), 2))
+    nn = torch.as_tensor(sys.nn, dtype=torch.float64).to(device)
+    for ia, ib in combinations(range(len(shf_nuclei)), 2):
+        a, b = shf_nuclei[ia], shf_nuclei[ib]
+        if a == b:
+            continue                                  # rejected by the caller (Sys.n with Sys.nn)
+        i_pair = all_pairs.index((min(a, b), max(a, b)))
+        J = nn[3 * i_pair:3 * i_pair + 3, :] if sys.fullnn else torch.diag(nn[i_pair, :])
+        frame = getattr(sys, 'nnFrame', None)
+        if frame is not None:
+            ang = torch.as_tensor(frame, dtype=torch.float64)[i_pair].to(device)
+            if ang.requires_grad or bool(torch.any(ang != 0)):
+                R = erot(ang, device=device).T
+                J = R @ J @ R.T
+        if a > b:
+            J = J.T
+        for c1 in range(3):
+            I1 = sop(spins, [[ia + 1, c1 + 1]], dtype=dtype, device=device)
+            for c2 in range(3):
+                I2 = sop(spins, [[ib + 1, c2 + 1]], dtype=dtype, device=device)
+                H = H + J[c1, c2] * (I1 @ I2)
+    return (H + H.conj().T) / 2
 
 
 def _build_single_subspace(sys, inuc, spins, Ix, Iy, Iz,
                             is_endor, dtype, device):
     """Build a single-nucleus _NuclearSubspace."""
-    gn = nucgval(sys.Nucs[inuc])
-    pre = -gn * NMAGN / (1e3 * PLANCK * 1e6)  # MHz/mT
+    Hnzx, Hnzy, Hnzz = _nuclear_zeeman_ops(sys, inuc, Ix, Iy, Iz, device)
 
     A_mol = _get_A_matrix_mol(sys, inuc, dtype, device)
     Hhfx = A_mol[0, 0]*Ix + A_mol[0, 1]*Iy + A_mol[0, 2]*Iz
@@ -559,7 +637,7 @@ def _build_single_subspace(sys, inuc, spins, Ix, Iy, Iz,
                Iz @ (Q_mol[2, 0]*Ix + Q_mol[2, 1]*Iy + Q_mol[2, 2]*Iz))
 
     return _NuclearSubspace(
-        Hnzx=pre * Ix, Hnzy=pre * Iy, Hnzz=pre * Iz,
+        Hnzx=Hnzx, Hnzy=Hnzy, Hnzz=Hnzz,
         Hhfx=Hhfx, Hhfy=Hhfy, Hhfz=Hhfz,
         Hnq=Hnq,
         Ix=Ix if is_endor else None,
@@ -631,6 +709,76 @@ def _get_Q_matrix_mol(sys, inuc, dtype, device):
         return Q_mol
 
 
+def _eigh(H):
+    """``torch.linalg.eigh``; on the autograd graph with a backward that is
+    finite at degenerate levels.
+
+    Two identical nuclei (or a nucleus without hyperfine coupling) give exactly
+    degenerate nuclear levels, where the factors 1/(E_i - E_j) of eigh's own
+    backward are infinite and every gradient came back NaN (B179).  The signal
+    does not depend on the choice of basis inside a degenerate subspace, so
+    those terms are zero (:class:`torchspin._linalg._EighDegenerateSafe`).
+    """
+    if H.requires_grad:
+        return _eigh_safe_function().apply(H)
+    return torch.linalg.eigh(H)
+
+
+_EIGH_SAFE = None
+
+
+def _eigh_safe_function():
+    """:class:`torchspin._linalg._EighDegenerateSafe` with ``torch.linalg.eigh``
+    itself as the forward, so that a signal on the graph has the same values
+    as off the graph (the pooled solvers of ``_linalg`` differ in the last bit)."""
+    global _EIGH_SAFE
+    if _EIGH_SAFE is None:
+        from torchspin._linalg import _EighDegenerateSafe
+
+        class _SaffronEigh(_EighDegenerateSafe):
+            @staticmethod
+            def forward(ctx, H):
+                L, V = torch.linalg.eigh(H.detach())
+                ctx.save_for_backward(L, V)
+                return L, V
+
+        _EIGH_SAFE = _SaffronEigh
+    return _EIGH_SAFE
+
+
+def _excitation_weight(offset, hstrain_proj2, excite_width):
+    """Gaussian excitation weight ``exp(-4 ln2 offset^2 / (HStrain^2 + ExciteWidth^2))``.
+
+    ``offset``: transition frequency minus microwave frequency (MHz);
+    ``hstrain_proj2``: squared ``Sys.HStrain`` projected on the field direction
+    (MHz^2); ``excite_width``: ``Exp.ExciteWidth`` (MHz).  Both widths are full
+    widths at half maximum and add in quadrature: the weight is 1/2 at an
+    offset of half the combined FWHM, the profile of :func:`torchspin.orisel`
+    and :func:`torchspin.salt`.
+
+    EasySpin's saffron uses ``exp(-offset^2 / (HStrain^2 + ExciteWidth^2))``,
+    a profile 2 sqrt(ln 2) = 1.665 times wider (FWHM = 1.665 ExciteWidth), and
+    torchspin did so until 1.1.0 (B188).
+    """
+    return torch.exp(-4.0 * math.log(2.0) * offset**2 / (hstrain_proj2 + excite_width**2))
+
+
+def _component_weight(sys):
+    """``Sys.weight`` of a component; only ``None`` means 1.
+
+    ``weight or 1.0`` turned a weight of 0 into 1 (B177), and ``float()`` took
+    a tensor weight off the autograd graph (B179).
+    """
+    w = getattr(sys, 'weight', None)
+    if w is None:
+        return 1.0
+    return w if torch.is_tensor(w) else float(w)
+
+
+def _requires_grad(v) -> bool:
+    return v is not None and torch.is_tensor(v) and v.requires_grad
+
+
 # =====================================================================
 # Main public function
 # =====================================================================
@@ -672,6 +820,30 @@ def saffron(
     point per increment for single-point detection, with the transient axis
     appended to the indirect axes otherwise -- and requires ``Exp.mwFreq``.
     See its docstring.
+
+    Fast algorithm:
+
+    * Orientation selection (``Exp.mwFreq`` with ``Exp.ExciteWidth``): every
+      orientation (S = 1/2) or transition (S > 1/2) is weighted by
+      ``exp(-4 ln2 dnu^2 / (HStrain^2 + ExciteWidth^2))``, with ``dnu`` its
+      offset from the microwave frequency and ``HStrain`` the ``Sys.HStrain``
+      projected on the field direction.  Both widths are FWHM (MHz), as in
+      :func:`~torchspin.orisel` and :func:`~torchspin.salt`.  EasySpin's
+      saffron uses ``exp(-dnu^2 / (...))``: multiply both widths by
+      2 sqrt(ln 2) = 1.665 to reproduce it.
+    * ``Sys.n`` (equivalent nuclei), ``Sys.gnscale``, ``Sys.sigma`` and
+      ``Sys.nn`` are included.  ``Sys.nn`` cannot be combined with
+      ``Opt.ProductRule`` or with ``Sys.n > 1`` (``ValueError``).
+    * ``Sys.T1``/``Sys.T2`` (µs) multiply the signal of the predefined
+      sequences by ``exp(-2 t/T2)`` (2pESEEM), ``exp(-2 tau/T2) exp(-t/T1)``
+      (3pESEEM), ``exp(-2 tau/T2) exp(-2 t/T1)`` (4pESEEM) and
+      ``exp(-2 tau/T2) exp(-t1/T1) exp(-t2/T1)`` (HYSCORE), with ``t`` the
+      returned axes.  A custom sequence with ``T1``/``T2`` raises
+      ``NotImplementedError``; Mims ENDOR warns and does not apply them.
+    * ``Sys.lwEndor`` is the FWHM of the Gaussian Mims ENDOR line for every
+      ``Opt.EndorMethod``.
+    * With a list of spin systems, each signal is multiplied by its
+      ``Sys.weight`` (0 removes the component).
     """
     from torchspin.autograd import inputs_to_cpu
     sys, exp = inputs_to_cpu(sys), inputs_to_cpu(exp)
@@ -688,8 +860,7 @@ def saffron(
         infos = []
         for s in sys:
             x_i, y_i, info_i = saffron(s, exp, opt)
-            w = float(getattr(s, 'weight', 1.0) or 1.0)
-            signals.append(w * torch.as_tensor(y_i))
+            signals.append(_component_weight(s) * torch.as_tensor(y_i))
             infos.append(info_i)
             x_out = x_i
         if getattr(opt, 'separate', '') == 'components':
@@ -706,7 +877,7 @@ def saffron(
                 if all(p is not None for p in parts):
                     try:
                         combined = sum(
-                            float(getattr(s, 'weight', 1.0) or 1.0) * torch.as_tensor(p)
+                            _component_weight(s) * torch.as_tensor(p)
                             for s, p in zip(sys, parts))
                         info[key] = combined
                     except (ValueError, RuntimeError):
@@ -726,15 +897,20 @@ def saffron(
 
     device = opt.device
     dtype = torch.complex128
-    on_graph = any(t is not None and torch.is_tensor(t) and t.requires_grad
-                   for t in (sys.g, sys.A, sys.Q, sys.D, getattr(sys, 'ee', None), getattr(sys, 'nn', None),
-                             *(getattr(sys, f, None) for f in ('gFrame', 'AFrame', 'QFrame', 'DFrame',
-                                                               'eeFrame', 'nnFrame', 'sigmaFrame'))))
-    if on_graph and not opt.TimeDomain and not opt.ProductRule:
+    # Every tensor the fast algorithm reads.  HStrain, T1, T2, gnscale and
+    # sigma were missing: a gradient with respect to one of them alone came
+    # back as a detached NumPy array (B179).
+    on_graph = any(_requires_grad(getattr(sys, f, None)) for f in (
+        'g', 'A', 'Q', 'D', 'ee', 'nn', 'gFrame', 'AFrame', 'QFrame', 'DFrame',
+        'eeFrame', 'nnFrame', 'sigma', 'sigmaFrame', 'gnscale', 'HStrain',
+        'T1', 'T2'))
+    if on_graph and not opt.TimeDomain:
         # The default frequency-domain accumulation bins every peak into a
         # frequency bin before the inverse FFT (EasySpin sf_peaks), which is not
         # differentiable in the peak frequencies; the time-domain evolution
-        # (EasySpin Opt.TimeDomain) is the exact form and is used for gradients.
+        # (EasySpin Opt.TimeDomain) is the exact form and is used for gradients,
+        # with and without Opt.ProductRule (B179: the product rule used to keep
+        # the binned form and returned the gradient of the amplitudes only).
         import dataclasses as _dc
         opt = _dc.replace(opt, TimeDomain=True)
 
@@ -937,6 +1113,22 @@ def saffron(
     # --- Relaxation ---
     T1 = sys.T1 if sys.T1 is not None else float('inf')
     T2 = sys.T2 if sys.T2 is not None else float('inf')
+    has_relaxation = sys.T1 is not None or sys.T2 is not None
+    if has_relaxation and exp_id == -1:
+        # EasySpin saffron.m:403 raises as well.  The decay of a custom
+        # sequence depends on the pathway (T2 in coherence periods, T1 in
+        # polarization periods); it used to be left out without a word (B176).
+        raise NotImplementedError(
+            "saffron's fast algorithm does not support Sys.T1/Sys.T2 for a "
+            "custom sequence (Exp.Flip/Exp.Inc): the decays are only defined "
+            "for 2pESEEM, 3pESEEM, 4pESEEM and HYSCORE. Remove T1/T2 and "
+            "apply the decay to the result, or use real pulses "
+            "(Opt.SimulationMode='thyme'), which include relaxation.")
+    if has_relaxation and is_endor:
+        warnings.warn(
+            "saffron: Sys.T1/Sys.T2 are not applied to MimsENDOR. They would "
+            "scale the whole spectrum by one factor and leave its shape "
+            "unchanged.", UserWarning, stacklevel=2)
 
     # --- ENDOR range / linewidth ---
     if is_endor:
@@ -951,6 +1143,22 @@ def saffron(
         shf_nuclei = [n - 1 for n in opt.Nuclei]  # 1-based to 0-based
     else:
         shf_nuclei = list(range(n_nuclei))
+    # Equivalent nuclei (Sys.n): n copies of the nucleus, each a spin of its
+    # own in the nuclear subspace (or a subspace of its own with the product
+    # rule).  EasySpin's fast mode rejects Sys.n; torchspin ignored it (B176).
+    n_equiv = [int(v) for v in (sys.n if sys.n is not None else [1] * n_nuclei)]
+    if _nn_is_nonzero(sys) and len(shf_nuclei) > 1:
+        if any(n_equiv[i] > 1 for i in shf_nuclei):
+            raise ValueError(
+                "saffron: Sys.nn cannot be combined with equivalent nuclei "
+                "(Sys.n > 1): the couplings among the equivalent nuclei are "
+                "not defined. List every nucleus explicitly in Sys.Nucs.")
+        if opt.ProductRule:
+            raise ValueError(
+                "saffron: Opt.ProductRule treats every nucleus separately and "
+                "cannot include nuclear-nuclear couplings (Sys.nn). Set "
+                "ProductRule=False, or remove Sys.nn.")
+    shf_nuclei = [i for i in shf_nuclei for _ in range(n_equiv[i])]
 
     # EasySpin: Opt.EndorMethod defaults to 0 for a single SHF nucleus (or when
     # ProductRule splits the problem into one-nucleus subspaces), else 1.
@@ -1137,8 +1345,8 @@ def saffron(
             nu_mw_all = geff_all * BMAGN * exp.Field / (1e3 * PLANCK * 1e6)  # MHz
             hstrain = hstrain_local.to(torch.float64).to(device)
             lw_vec = zLab_all * hstrain if hstrain.ndim == 1 else zLab_all @ hstrain.T
-            lw2_all = (lw_vec * lw_vec).sum(dim=1) + exp.ExciteWidth**2
-            orisel_all = torch.exp(-(nu_mw_all - exp.mwFreq * 1e3)**2 / lw2_all)
+            orisel_all = _excitation_weight(nu_mw_all - exp.mwFreq * 1e3,
+                                            (lw_vec * lw_vec).sum(dim=1), exp.ExciteWidth)
             keep = orisel_all.detach() >= opt.OriThreshold
             n_skipped = int((~keep).sum())
             zLab_all, quant_all = zLab_all[keep], quant_all[keep]
@@ -1183,8 +1391,8 @@ def saffron(
                     lw_vec = torch.diag(hstrain) @ zLab_M
                 else:
                     lw_vec = hstrain @ zLab_M
-                lw2 = lw_vec.dot(lw_vec) + exp.ExciteWidth**2
-                orisel_weight = torch.exp(-(nu_mw - exp.mwFreq * 1e3)**2 / lw2)   # on the graph (g, HStrain)
+                orisel_weight = _excitation_weight(nu_mw - exp.mwFreq * 1e3, lw_vec.dot(lw_vec),
+                                                   exp.ExciteWidth)   # on the graph (g, HStrain)
                 if float(orisel_weight.detach()) < opt.OriThreshold:
                     n_skipped += 1
                     continue
@@ -1216,7 +1424,12 @@ def saffron(
             if orientation_selection:
                 # E_eig ascending; lower triangle (row a > col b) has E_a > E_b
                 dE = E_eig.unsqueeze(1) - E_eig.unsqueeze(0)
-                excit_amp = torch.exp(-((dE - exp.mwFreq * 1e3) / exp.ExciteWidth)**2)
+                # Sys.HStrain broadens every transition, as for S = 1/2 above
+                # (EasySpin leaves it out here, saffron.m:1077).
+                hstrain = hstrain_local.to(torch.float64).to(device)
+                lw_vec = hstrain * zLab_M if hstrain.ndim == 1 else hstrain @ zLab_M
+                excit_amp = _excitation_weight(dE - exp.mwFreq * 1e3, lw_vec.dot(lw_vec),
+                                               exp.ExciteWidth)
                 SyLab_eig = SyLab_eig * excit_amp
             if maxSy < 1e-30:
                 n_skipped += 1
@@ -1228,10 +1441,11 @@ def saffron(
             if a_idx_t.numel() == 0:
                 n_skipped += 1
                 continue
-            transitions_list = list(zip(
-                a_idx_t.tolist(), b_idx_t.tolist(),
-                lower_tri[a_idx_t, b_idx_t].tolist(),
-            ))
+            # The weights stay tensors: .tolist() took them off the autograd
+            # graph, so dL/dD lacked their derivative (B179).
+            tr_weights = lower_tri[a_idx_t, b_idx_t]
+            transitions_list = [(a, b, tr_weights[k]) for k, (a, b) in enumerate(
+                zip(a_idx_t.tolist(), b_idx_t.tolist()))]
 
         # --- Loop over EPR transitions (one for S=1/2, multiple for S>1/2) ---
         for a_m, b_m, tr_w in transitions_list:
@@ -1263,7 +1477,7 @@ def saffron(
                         S_exp[1] * sub.Hhfy +
                         S_exp[2] * sub.Hhfz)
                     Hnuc = (Hnuc + Hnuc.conj().T) / 2  # Hermitianize
-                    E_vals, V_mat = torch.linalg.eigh(Hnuc)
+                    E_vals, V_mat = _eigh(Hnuc)
                     manifold_E[i_m] = E_vals.real
                     manifold_V[i_m] = V_mat
 
@@ -1521,10 +1735,14 @@ def saffron(
                                 G2_ = torch.diag(torch.diag(Prfb @ G2 @ Prfb.conj().T))
                                 sig1 = (trG1D1 - torch.trace(G1_ @ D1)).real.item()
                                 sig2 = (trG2D2 - torch.trace(G2_ @ D2)).real.item()
+                                # Gaussian of FWHM Sys.lwEndor and unit area, as
+                                # in method 0.  EasySpin (saffron.m:1413) has
+                                # exp(-((rf-f)/Gam)^2) here, sqrt(2) wider than
+                                # lwEndor and not normalized by pre (B178).
                                 endorspc += (sig1 * pre_endor *
-                                             np.exp(-((rf - freq1) / Gam)**2))
+                                             np.exp(-2 * ((rf - freq1) / Gam)**2))
                                 endorspc += (sig2 * pre_endor *
-                                             np.exp(-((rf - freq2) / Gam)**2))
+                                             np.exp(-2 * ((rf - freq2) / Gam)**2))
 
                     elif endor_method == 2:
                         # Sweep method
@@ -1572,7 +1790,10 @@ def saffron(
                         # Build BlockL/BlockR by walking through intervals
                         blocks_l = []
                         blocks_r = []
-                        Left = torch.tensor(pf[ip] * prefactor, dtype=dtype, device=device)
+                        if torch.is_tensor(prefactor):       # transition weight on the graph
+                            Left = pf[ip] * prefactor.to(dtype=dtype, device=device)
+                        else:
+                            Left = torch.tensor(pf[ip] * prefactor, dtype=dtype, device=device)
                         Right = torch.tensor(1.0, dtype=dtype, device=device)
                         i_block = 0
 
@@ -1686,6 +1907,14 @@ def saffron(
                         td_ = td_ * this_td
                     total_td = total_td + prefactor_w * td_
 
+    if orientation_selection and n_skipped == n_orient:
+        warnings.warn(
+            "saffron: orientation selection left nothing to simulate: every "
+            "orientation (or transition) has an excitation weight below "
+            f"Opt.OriThreshold = {opt.OriThreshold:g}, so the signal is zero. "
+            "Check Exp.mwFreq against the resonance at Exp.Field, or widen "
+            "Exp.ExciteWidth (a FWHM, in MHz).", UserWarning, stacklevel=2)
+
     # ==================================================================
     # Postprocessing
     # ==================================================================
@@ -1749,17 +1978,27 @@ def saffron(
         td = td.to(torch.complex128)
     rdt = torch.float64
     t1_t = torch.as_tensor(t1, dtype=rdt, device=td.device)
-    if T1 != float('inf') or T2 != float('inf'):
-        if exp_id == 1 and T2 != float('inf'):
-            td = td * torch.exp(-2 * t1_t / T2)
-        elif exp_id == 2 and T1 != float('inf'):
-            td = td * math.exp(-2 * exp.tau / T2) * torch.exp(-t1_t / T1)
-        elif exp_id == 4 and T1 != float('inf'):
+    if has_relaxation:
+        # Phenomenological decays of the predefined sequences: T2 during the
+        # two tau periods, T1 along the incremented axes.  Each factor is
+        # applied whenever its time is given (EasySpin saffron.m:1701-1722
+        # applies the 3pESEEM and HYSCORE decays only if T1 is finite, so T2
+        # alone did nothing there; B176), and through torch, so that T1 and T2
+        # stay on the autograd graph (B179).
+        T1_t = torch.as_tensor(T1, dtype=rdt, device=td.device)
+        T2_t = torch.as_tensor(T2, dtype=rdt, device=td.device)
+        if exp_id == 1:
+            td = td * torch.exp(-2 * t1_t / T2_t)
+        elif exp_id == 2:
+            td = td * torch.exp(-2 * exp.tau / T2_t) * torch.exp(-t1_t / T1_t)
+        elif exp_id == 3:
+            # 4pESEEM is the diagonal t1 = t2 = t of HYSCORE: both incremented
+            # periods have length t.  (EasySpin has no decay for it.)
+            td = td * torch.exp(-2 * exp.tau / T2_t) * torch.exp(-2 * t1_t / T1_t)
+        elif exp_id == 4:
             t2_t = torch.as_tensor(t2, dtype=rdt, device=td.device)
-            decay = torch.exp(-t1_t / T1).reshape(-1, 1) * torch.exp(-t2_t / T1).reshape(1, -1)
-            if T2 != float('inf'):
-                decay = decay * math.exp(-2 * exp.tau / T2)
-            td = td * decay
+            decay = torch.exp(-t1_t / T1_t).reshape(-1, 1) * torch.exp(-t2_t / T1_t).reshape(1, -1)
+            td = td * (decay * torch.exp(-2 * exp.tau / T2_t))
     info['td'] = td
     # --- Apodization + FFT (torch) ---
     if n_dims == 1:

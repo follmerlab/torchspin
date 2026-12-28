@@ -1203,16 +1203,20 @@ class TestInternalConsistency:
         sys = SpinSystem(S=[0.5], g=[[2.0, 2.0, 2.2]],
                          Nucs='1H', A=[[1.0, 1.0, 6.0]])
         opt = SaffronOptions(GridSize=31, TimeDomain=True)
+        # EasySpin's ExciteWidth = 200 as a FWHM (B188); with a FWHM of 200 MHz
+        # every orientation is below Opt.OriThreshold here (mwFreq is 300 MHz
+        # below the nearest resonance) and both signals are zero.
+        width = 200.0 * 2 * np.sqrt(np.log(2))
 
         exp_pre = PulseExperiment(
             Field=350.0, Sequence='2pESEEM',
             mwFreq=9.5, dt=0.01, nPoints=120,
-            ExciteWidth=200.0, tau=0.0,
+            ExciteWidth=width, tau=0.0,
         )
         exp_man = PulseExperiment(
             Field=350.0, Sequence='custom',
             mwFreq=9.5, dt=0.01, nPoints=120,
-            ExciteWidth=200.0,
+            ExciteWidth=width,
             Flip=[1.0, 1.0], Inc=[1, 1], t=[0.0, 0.0], Phase=[1.0, 1.0],
         )
 

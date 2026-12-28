@@ -47,6 +47,13 @@ except ImportError:
 from torchspin import SpinSystem
 from torchspin.saffron import saffron, PulseExperiment, SaffronOptions
 
+# EasySpin's saffron weights orientations with exp(-(dnu/W)^2), W = Exp.ExciteWidth
+# (and HStrain added in quadrature).  torchspin's ExciteWidth and HStrain are full
+# widths at half maximum (B188): the same profile needs 2 sqrt(ln 2) = 1.665 times
+# the EasySpin number.  The MATLAB references below were generated with the plain
+# numbers, so the torchspin inputs carry this factor.
+ES_WIDTH = 2.0 * np.sqrt(np.log(2.0))
+
 
 DATA_DIR = Path(__file__).parent.parent.parent / "tests" / "data"
 
@@ -338,7 +345,7 @@ def test_S1_2pESEEM_orisel():
     )
     exp = PulseExperiment(Field=350.0, Sequence='2pESEEM',
                           dt=0.01, nPoints=256, tau=0.2,
-                          mwFreq=9.5, ExciteWidth=100.0)
+                          mwFreq=9.5, ExciteWidth=100.0 * ES_WIDTH)   # EasySpin: 100
     opt = SaffronOptions(GridSize=30)
     _, _, info = saffron(sys, exp, opt)
     y_py = np.asarray(info['td']).real.ravel()
@@ -548,7 +555,7 @@ def test_orientation_selective():
     exp = PulseExperiment(
         Field=350.0, Sequence='2pESEEM',
         mwFreq=9.5, dt=0.015, nPoints=128,
-        ExciteWidth=200.0, tau=0.001,
+        ExciteWidth=200.0 * ES_WIDTH, tau=0.001,   # EasySpin: 200
     )
     opt = SaffronOptions(GridSize=91)
     _, _, info = saffron(sys, exp, opt)
