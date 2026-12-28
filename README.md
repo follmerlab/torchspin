@@ -128,24 +128,23 @@ B, spec = garlic(sys, exp)
 
 ### Fitting (`esfit`)
 
+Load a Bruker CW file, give a start and how far each parameter may move, and fit:
+
 ```python
-import numpy as np
-from torchspin import esfit, FitOptions
+from torchspin import SpinSystem, esfit, load_cw, pepper
 
-def model(p):
-    sys_mod = SpinSystem(S=[0.5], g=[[p[0], p[1], p[2]]], lw=[1.0, 0.0])
-    _, spc = pepper(sys_mod, exp, Options(GridSize=31, Verbosity=0))
-    return spc.numpy()
+d = load_cw('sample.DSC')          # field in mT, frequency in GHz, matching Experiment in d.exp
+start = SpinSystem(S=0.5, g=[2.00, 2.10, 2.20], lwpp=[1.0, 0.0])
 
-result = esfit(
-    data_measured, model,
-    p0=np.array([2.00, 2.10, 2.20]),
-    lb=np.array([1.95, 2.05, 2.15]),
-    ub=np.array([2.05, 2.15, 2.25]),
-    options=FitOptions(method='global', progress='text'),
-)
-print('Best-fit g:', result.pfit)
+result = esfit(d.y, pepper, {'Sys': start, 'Exp': d.exp},
+               vary={'Sys': {'g': [0.02, 0.02, 0.02], 'lwpp': [0.8, 0]}})
+print(result)                      # values, errors, 95 % intervals and notes on the fit
 ```
+
+By default (`method='auto'`), `pepper` and `chili` fits of a spin system use Levenberg–Marquardt with exact
+derivatives, and other models use the simplex. From a poor start, search first with
+`FitOptions(method='global', progress='text')`. Any function that returns a spectrum can be the model; see the
+[fitting guide](docs/guide/fitting.md).
 
 `progress='text'` prints RMSD, evaluation count and ETA as it runs, and
 interrupting the kernel returns the best fit so far.
@@ -231,10 +230,10 @@ These match EasySpin, so parameters transfer directly:
 | Pulse EPR | `saffron` (ESEEM/HYSCORE), `spidyan` (arbitrary sequences), `saffron_thyme` (real pulses) |
 | Trajectory | `cardamom` (MD/diffusion/jump), `mdload`, `mdhmm` |
 | Magnetometry | `curry` (susceptibility, magnetization) |
-| Fitting | `esfit` — 10 methods (simplex, L-BFGS-B, Powell, Levenberg–Marquardt, trust-region reflective, grid, Monte Carlo, genetic, swarm, and `global` = swarm + simplex polish); `torchspin.fitgui` interactive panel |
-| Autograd | `differentiable_spectrum`; `pepper`, `garlic`, `salt`, `saffron` and `curry` are differentiable |
+| Fitting | `esfit` — 11 methods (Levenberg–Marquardt with exact derivatives or finite differences, simplex, L-BFGS-B, Powell, trust-region reflective, grid, Monte Carlo, genetic, swarm, and `global` = swarm + simplex polish); `torchspin.fitgui` interactive panel |
+| Autograd | `differentiable_spectrum`; `pepper`, `garlic`, `chili`, `salt`, `saffron` and `curry` are differentiable |
 | Machine learning | `torchspin.ml` — parameter packing, batched simulation, datasets, differentiable losses |
-| Data I/O | `eprload` (14 vendor formats), `eprsave` (BES3T), `orca2torchspin` |
+| Data I/O | `load_cw` (Bruker CW file to data and `Experiment`), `eprload` (14 vendor formats), `save_easyspin`/`load_easyspin` (`.mat`), `eprsave` (BES3T), `orca2torchspin` |
 | Batch / GPU | `batch_pepper`, `batch_simulate`; `Options(device='cuda')` |
 
 ---
@@ -254,14 +253,19 @@ offset.
 and an objective check (a closed form, a converged grid, a rotation invariance)
 disagree, torchspin follows the objective check: strain widths in tilted frames
 are rotation covariant (0.9.33), and projected `pepper`/`salt` spectra use
-centered bins instead of EasySpin's half-bin offset (0.9.35). The EasySpin
+centered bins instead of EasySpin's half-bin offset (0.9.35), and `pepper` keeps transitions of systems with
+several nuclei that EasySpin's selection drops (1.1.0). The EasySpin
 comparisons those changes move are kept as strict expected failures with
 their measured numbers. Details per simulator, with the evidence:
 [physics and validation](https://follmerlab.github.io/torchspin/physics_validation.html)
 and [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
 
-On speed, torchspin is competitive rather than uniformly faster. On an audited
-nine-workload comparison (measured on v0.2.2) it beat EasySpin on six — most strongly on
+On speed, version 1.1.0 adds compiled kernels for the main steps of `pepper`. Before and after them, on an
+8-core laptop: nitroxide powder 67 → 23 ms, Cu(II) powder 61 → 18 ms, nitroxide gradient 130 → 35 ms, a
+Levenberg–Marquardt fit 522 → 230 ms.
+
+The last audited comparison with EasySpin is older (nine workloads, torchspin 0.2.2) and does not include
+these changes. There torchspin beat EasySpin on six — most strongly on
 slow-motion `chili` (7.3×) and trajectory `cardamom` (2.0×) — and was slower on
 three, including matrix-method Cu(II) powders (0.34×). The GPU path pays off
 for batched and gradient-based work, not for single simulations. Numbers,

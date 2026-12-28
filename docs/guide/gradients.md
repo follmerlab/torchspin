@@ -26,6 +26,25 @@ True
 torch.Size([3])
 ```
 
+## Gradients through the other simulators
+
+garlic, chili, salt, saffron (ESEEM and HYSCORE) and curry work the same way.  For a slow-motion spectrum,
+the derivative with respect to the correlation time:
+
+```pycon
+>>> from torchspin import chili
+>>> logtcorr = torch.tensor(-8.5, dtype=torch.float64, requires_grad=True)
+>>> nitroxide = SpinSystem(S=0.5, g=[2.0088, 2.0061, 2.0027], Nucs='14N', A=[16, 16, 96],
+...                        logtcorr=logtcorr, lw=[0.0, 0.1])
+>>> B, slow = chili(nitroxide, Experiment(mwFreq=9.5, Range=[334, 344], nPoints=512))
+>>> slow.pow(2).sum().backward()
+>>> bool(logtcorr.grad != 0)
+True
+```
+
+chili gives first derivatives only, and none for `Potential` coefficients, `PostConvNucs` or solvers other
+than the default.  A tensor that requires grad in a place a simulator does not support raises an error.
+
 ## A compact differentiable model
 
 [`differentiable_spectrum`](../api/differentiable_spectrum.rst) takes the
@@ -49,7 +68,8 @@ torch.Size([3])
 Any PyTorch optimizer works on these tensors; the
 [GPU and autograd tutorial](../tutorials/02_gpu_and_autograd.ipynb) fits g
 values with Adam.  For least-squares fits with uncertainties, [esfit](fitting.md)
-is usually the better tool.  `torchspin.ml` ([API](../api/ml.rst)) adds
+is usually the better tool: it uses these exact derivatives by default for `pepper` and `chili`, and for
+your own model if that returns a tensor.  `torchspin.ml` ([API](../api/ml.rst)) adds
 parameter specifications, a simulated-spectrum dataset and losses for
 training networks.
 

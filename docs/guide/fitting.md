@@ -44,7 +44,7 @@ d = load_cw('cu.DSC', Range=[260, 360], average=3)   # mT; mean of every 3 point
 print(d)
 
 start = SpinSystem(S=0.5, g=[2.05, 2.05, 2.20], Nucs='63Cu', A=[50, 50, 560], lwpp=[2.0, 0.0])
-vary = {'g': [0.03, 0, 0.05], 'A': [40, 0, 80], 'lwpp': [1.5, 0]}
+vary = {'Sys': {'g': [0.03, 0, 0.05], 'A': [40, 0, 80], 'lwpp': [1.5, 0]}}
 res = esfit(d.y, pepper, {'Sys': start, 'Exp': d.exp}, vary=vary,
             options=FitOptions(baseline=1, tie={'Sys.g[0,1]': 'Sys.g[0,0]', 'Sys.A[0,1]': 'Sys.A[0,0]'}))
 print(res)
@@ -104,12 +104,12 @@ started from the `'int'` result.  The tutorials
 [blue copper](../tutorials/06_blue_copper_fitting.ipynb) compare the methods
 on hard cases.
 
-Fits with pepper's `matrix` method of S = 1/2 systems with a large metal hyperfine coupling and
-ligand nuclei (for example Cu(II) with 14N) can stall above the noise level: the simulated spectrum
-changes in small steps with the parameters there, which no local optimizer handles well.  Compare the
-final RMSD with the noise in your data, and try several nearby starts.  From 0.9.39 equivalent nuclei
-are simulated as total-spin blocks, which brings such fits much closer (RMSD 0.011 in place of 0.021
-at a noise level of 0.0097 in the documented example) but does not remove the steps.  See
+**Metal centers with ligand nuclei** (for example Cu(II) with 14N) need a finer powder grid than the
+default: use about `Options(GridSize=[61, 4])`, or `'adaptive'`.  On a coarse grid the simulated spectrum
+changes in small steps with the parameters, and a fit can stop above the noise level.  In a synthetic
+Cu(II) + 14N example with noise 0.010, the fit ended at RMSD 0.010 with 61 knots and at 0.015 with 31.
+Compare the final RMSD with the noise in your data.  Versions before 1.1.0 also lost
+transitions of such systems on every grid, so refit older results.  See
 [known limitations](../known_limitations.md) (matrix method, spectra with several nuclei).
 
 ## Uncertainties
@@ -180,9 +180,9 @@ For a closer look at one parameter use `profile_likelihood` (pass
 
 ## Before you fit
 
-- The local optimizers and the uncertainties use finite differences, so the
-  model must be smooth in its parameters: in a custom model that wraps garlic,
-  pass `Options(AccumMethod='linear')`.
+- The model must be smooth in its parameters, for exact derivatives and for the
+  finite differences used elsewhere: in a custom model that wraps garlic, pass
+  `Options(AccumMethod='linear')`.
 - With `autoscale='lsq'` the scale cannot be negative, so the model must have
   the sign of the data.
 - More in [Pitfalls](../pitfalls.md).  For an interactive panel with sliders,

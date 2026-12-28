@@ -17,7 +17,8 @@ function-by-function port of EasySpin's general Liouvillian method. It supports:
   Hamiltonian and diffusion operator agree to machine precision.
 - The symmetry-pruned basis is checked against the plain basis, and the Lanczos against the direct
   solver; four MATLAB checks confirm both against EasySpin's converged output.
-- chili is not differentiable.
+- First derivatives with respect to the spin system are checked against central differences and direct
+  solves (`test_chili_grad.py`).
 - No test checks convergence in the basis size; see Limitations.
 
 Test files are in `torchspin/tests/`.
@@ -121,4 +122,5 @@ an explicit `MpSymm=True` raises. See [chili_empirical_rules.md](../chili_empiri
 - `Exp.Ordering`;
 - `Opt.useLMKbasis`;
 - the automatic sweep range;
-- gradients.
+- gradients with respect to `Potential` coefficients, with `PostConvNucs` or with a solver other than the
+  default, and second derivatives.
