@@ -1266,7 +1266,9 @@ def chili_sle(sys, exp, opt: Optional[ChiliSLEOptions] = None, variations=None):
         w = float(sys_.get_lw()[1])
         if w <= 0:
             return 0.0
-        lorentz_fwhm = w * 28 * 1e6 if field_sweep else w * 1e6   # Hz (EasySpin: g ≈ 2.0006 for field sweeps)
+        # Hz. Field sweeps: mT -> MHz at the mean g of the system (EasySpin uses 28 MHz/mT,
+        # g = 2.0006, for every g, which makes the lines too narrow for g > 2; B166)
+        lorentz_fwhm = w * (mean_g(sys_) * BMAGN / PLANCK * 1e-3 if field_sweep else 1e6)
         T2 = 1.0 / lorentz_fwhm / math.pi
         return 1 / T2
 

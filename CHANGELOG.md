@@ -7,9 +7,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 **Default results that change:** `chili` spectra, usually by less than 0.1 % of the maximum, up to 1 % with an orienting
-potential (B153).
+potential (B153). `chili` field sweeps with a Lorentzian width (B166) and
+`garlic` fast-motion spectra with a negative hyperfine coupling (B156).
 
 ### Fixed
+
+- **`garlic` fast-motion line widths are assigned to the right lines for negative A** (B156). The lines of a nucleus with
+  A < 0 (15N, or 14N given with its sign) carried each other's widths, so the high-field and low-field lines were
+  exchanged. Spectra with positive A do not change. Correlation times fitted with a negative A should be refitted.
+- **`chili`: a Lorentzian width in mT is the width of the line at every g** (B166). Field sweeps converted it at 28 MHz/mT
+  (g = 2.0006), as EasySpin does: 1.0 mT gave 0.87 mT at g = 2.3 and 0.47 mT at g = 4.3. The mean g of the system
+  is used now. For nitroxides the width changes by 0.3 %.
 
 - **`chili` spectra are converged: the default Lanczos solver was off by up to 1 % of the maximum** (B153). It stopped too early
   (14N nitroxide, 0.1 mT lines, 0.5-100 ns: up to 0.07 % at X band and 0.2 % at W band), and with an orienting `Potential`
