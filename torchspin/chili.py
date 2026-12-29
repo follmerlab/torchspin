@@ -567,6 +567,13 @@ def chili(
     # rejects every Sys.Ham* (chili.m:160).
     if getattr(sys, 'Ham', None):
         raise ValueError("chili does not support Sys.Ham* parameters.")
+    # The SLE Hamiltonian has no nuclear quadrupole term. EasySpin's chili drops Sys.Q
+    # without a message (chili.m: includeNQI = false); torchspin raises.
+    from torchspin.spinsystem import _nonzero
+    for _s in (sys if isinstance(sys, (list, tuple)) else [sys]):
+        if _nonzero(getattr(_s, 'Q', None)):
+            raise ValueError("chili does not include the nuclear quadrupole interaction: Sys.Q must be zero or "
+                             "not given. (EasySpin's chili ignores Sys.Q without a message.)")
     # EasySpin-parity implementation (general Liouvillian method): torchspin.chili_sle
     from torchspin.chili_sle import chili_sle, ChiliSLEOptions
     sle_opt = ChiliSLEOptions(**{k: getattr(opt, k) for k in ChiliSLEOptions.__dataclass_fields__ if hasattr(opt, k)})
