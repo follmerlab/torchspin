@@ -120,12 +120,13 @@ def test_empty_bins_exactly_zero_vs_easyspin(cases, name, engine):
     # main: min -5.3e-14 (pepper) / -4.7e-14 (autograd) of max for rhombic_field_31x1,
     # -1.6e-14 (pepper) for rhombic_field_31x4, -3.9e-14 for rhombic_freq_31x1
     assert spc.min() >= 0.0, (name, spc.min() / spc.max())
-    assert np.all(spc[es_empty] == 0.0), (name, int((spc[es_empty] != 0).sum()))
+    # the fraction of bins is in the message so that the B85 registry can bound it (B189)
+    assert np.all(spc[es_empty] == 0.0), (name, float((spc[es_empty] != 0).sum() / spc.size))
     if name.endswith('31x4'):
         # B48: torchspin's 4x interpolation leaves 6 bins next to the empty
         # region uncovered that EasySpin fills, so only the inclusion holds here
         return
-    assert np.array_equal(spc == 0.0, es_empty), name
+    assert np.array_equal(spc == 0.0, es_empty), (name, float(((spc == 0.0) != es_empty).sum() / spc.size))
     err = np.abs(spc - ref).max() / ref.max()
     print(f'{name} {engine}: max |spc - ref| / max = {err:.2e}')
     assert err < VAL_TOL, (name, err)

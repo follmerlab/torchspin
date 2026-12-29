@@ -11,6 +11,8 @@ The approved pattern for such a comparison: the original assertion stays as it w
 strict xfail with the measured numbers (:func:`xfail_b85`), and a companion check compares
 torchspin with EasySpin's spectrum mapped onto centered hat bins (:func:`easyspin_centered`).
 """
+import re
+
 import numpy as np
 import pytest
 
@@ -23,6 +25,62 @@ def xfail_b85(detail: str):
     """Strict xfail for an EasySpin comparison moved by the centered bins; ``detail``
     gives the measured numbers (0.9.35 vs 0.9.34)."""
     return pytest.mark.xfail(strict=True, reason=REASON + detail)
+
+
+# ---------------------------------------------------------------------------
+# Upper bound on the moved comparisons (B189)
+# ---------------------------------------------------------------------------
+# A strict xfail only has to fail, so an error ten times larger would pass too.  The
+# failing assertion of every moved comparison carries its measured numbers (cosine,
+# relative deviation, amplitude ratio, bin counts) and the registry below stores them.
+# conftest compares the numbers of the current failure with the stored ones: each may
+# deviate from its ideal value by at most BOUND_FACTOR times the stored deviation.
+
+BOUND_FACTOR = 1.2
+_FLOAT = re.compile(r'(?<![\w.])[-+]?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)(?![\w.])')
+_NPSCALAR = re.compile(r'np\.float\d+\(([^()]*)\)')
+_MEASURED = (re.compile(r'vs centered EasySpin: (.*) \(vs stored EasySpin: ', re.S),
+             re.compile(r'0\.9\.35: (.*?); 0\.9\.34 passed', re.S))
+
+
+def measured_message(detail: str):
+    """The failing assertion recorded in a registry entry (None if it has none)."""
+    for rx in _MEASURED:
+        m = rx.match(detail)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _deviation(v: float) -> float:
+    """Distance from the ideal value: 1 for cosines and ratios, 0 for residuals."""
+    return abs(1.0 - v) if abs(v) > 0.5 else abs(v)
+
+
+def bound_problem(detail: str, message: str, factor: float = BOUND_FACTOR):
+    """Check the numbers of a failing moved comparison against the stored ones.
+
+    ``detail`` is the registry entry, ``message`` the current assertion message (first
+    line).  Returns None when every number deviates from its ideal value (1 for values
+    above 0.5 such as cosines and amplitude ratios, 0 otherwise) by at most ``factor``
+    times the stored deviation, else a description of the difference."""
+    stored = measured_message(detail)
+    if stored is None:
+        return f'registry entry has no measured assertion: {detail!r}'
+    message = message.strip().splitlines()[0] if message.strip() else ''
+    stored, message = (_NPSCALAR.sub(r'\1', t) for t in (stored, message))   # NumPy 2 reprs
+    old = [float(t) for t in _FLOAT.findall(stored)]
+    new = [float(t) for t in _FLOAT.findall(message)]
+    if not old:
+        return f'registry entry carries no number to bound: {stored!r}'
+    if len(old) != len(new) or _FLOAT.sub('#', stored) != _FLOAT.sub('#', message):
+        return f'a different assertion fails now: {message!r} (stored: {stored!r})'
+    for a, b in zip(old, new):
+        da, db = _deviation(a), _deviation(b)
+        if (abs(a) > 0.5) != (abs(b) > 0.5) or db > factor * da + 1e-12 or (b < 0) != (a < 0):
+            return (f'deviation {db:.3g} exceeds {factor} x the stored {da:.3g}: '
+                    f'{message!r} (stored: {stored!r})')
+    return None
 
 
 def easyspin_centered(y):
@@ -161,11 +219,11 @@ MOVED.update({
     'test_endor_enhancement.py::test_salt_vs_easyspin':
         '0.9.35: assert (4.688116650752188e-06 / 0.0003118499097152112) < 1e-09; 0.9.34 passed; also vs centered EasySpin: assert (4.688116650752188e-06 / 0.0003118499097152112) < 1e-09',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[0]':
-        '0.9.35: (0, False); 0.9.34 passed; also vs centered EasySpin: (0, False)',
+        '0.9.35: (0, False, 0.03435401659416821); 0.9.34 passed; also vs centered EasySpin: (0, False, 0.03435401659416821)',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[1]':
-        '0.9.35: (1, False); 0.9.34 passed; also vs centered EasySpin: (1, False)',
+        '0.9.35: (1, False, 0.029364537182681602); 0.9.34 passed; also vs centered EasySpin: (1, False, 0.029364537182681602)',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[2]':
-        '0.9.35: (2, False); 0.9.34 passed; also vs centered EasySpin: (2, False)',
+        '0.9.35: (2, False, 0.0778434169547871); 0.9.34 passed; also vs centered EasySpin: (2, False, 0.0778434169547871)',
     'test_nucspin_keep_fields.py::test_pepper_hybrid_core_matches_easyspin[S32_ham132]':
         '0.9.35: assert 0.9491567356915708 > 0.9999; 0.9.34 passed; also vs centered EasySpin: assert 0.9491567356915708 > 0.9999',
     'test_nucspin_keep_fields.py::test_pepper_hybrid_core_matches_easyspin[dimer_aniso_cu_core]':
@@ -263,13 +321,13 @@ MOVED.update({
     'test_pepper_dstrain_matlab_validation.py::test_dstrain_spectra_vs_matlab[dstraincorr_nostrain_gs15]':
         '0.9.35: dstraincorr_nostrain_gs15: cosine 0.99765; 0.9.34 passed; passes vs centered EasySpin',
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_field_31x1-pepper]':
-        "0.9.35: ('axial_field_31x1', 1); 0.9.34 passed; also vs centered EasySpin: axial_field_31x1",
+        "0.9.35: ('axial_field_31x1', 0.0016638935108153079); 0.9.34 passed; also vs centered EasySpin: ('axial_field_31x1', 0.0033277870216306157)",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_field_31x1-pepper_autograd]':
-        '0.9.35: ; 0.9.34 passed; also vs centered EasySpin: ',
+        "0.9.35: ('axial_field_31x1', 0.0016638935108153079); 0.9.34 passed; also vs centered EasySpin: ('axial_field_31x1', 0.0033277870216306157)",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_freq_31x1-pepper]':
-        "0.9.35: ('axial_freq_31x1', 1); 0.9.34 passed; also vs centered EasySpin: axial_freq_31x1",
+        "0.9.35: ('axial_freq_31x1', 0.0016638935108153079); 0.9.34 passed; also vs centered EasySpin: ('axial_freq_31x1', 0.0033277870216306157)",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[rhombic_freq_31x1-pepper]':
-        "0.9.35: ('rhombic_freq_31x1', 1); 0.9.34 passed; also vs centered EasySpin: rhombic_freq_31x1",
+        "0.9.35: ('rhombic_freq_31x1', 0.0016638935108153079); 0.9.34 passed; also vs centered EasySpin: ('rhombic_freq_31x1', 0.0033277870216306157)",
     'test_pepper_features_matlab_validation.py::test_pepper_feature_vs_matlab[iso_Cu]':
         "0.9.35: ('iso_Cu', 0.9974912508370765); 0.9.34 passed; passes vs centered EasySpin",
     'test_pepper_features_matlab_validation.py::test_pepper_feature_vs_matlab[separate_components]':
@@ -500,11 +558,11 @@ CENTERED_RESIDUAL.update({
     'test_endor_enhancement.py::test_salt_vs_easyspin':
         'vs centered EasySpin: assert (4.688116650752188e-06 / 0.0003118499097152112) < 1e-09 (vs stored EasySpin: assert (4.688116650752188e-06 / 0.0003118499097152112) < 1e-09); the tolerance was calibrated to EasySpin box binning',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[0]':
-        'vs centered EasySpin: (0, False) (vs stored EasySpin: (0, False)); the tolerance was calibrated to EasySpin box binning',
+        'vs centered EasySpin: (0, False, 0.03435401659416821) (vs stored EasySpin: (0, False, 0.03435401659416821)); the tolerance was calibrated to EasySpin box binning',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[1]':
-        'vs centered EasySpin: (1, False) (vs stored EasySpin: (1, False)); the tolerance was calibrated to EasySpin box binning',
+        'vs centered EasySpin: (1, False, 0.029364537182681602) (vs stored EasySpin: (1, False, 0.029364537182681602)); the tolerance was calibrated to EasySpin box binning',
     'test_endor_tps_selection.py::test_salt_vs_easyspin[2]':
-        'vs centered EasySpin: (2, False) (vs stored EasySpin: (2, False)); the tolerance was calibrated to EasySpin box binning',
+        'vs centered EasySpin: (2, False, 0.0778434169547871) (vs stored EasySpin: (2, False, 0.0778434169547871)); the tolerance was calibrated to EasySpin box binning',
     'test_nucspin_keep_fields.py::test_pepper_hybrid_core_matches_easyspin[S32_ham132]':
         'vs centered EasySpin: assert 0.9491567356915708 > 0.9999 (vs stored EasySpin: assert 0.9491567356915708 > 0.9999); the tolerance was calibrated to EasySpin box binning',
     'test_nucspin_keep_fields.py::test_pepper_hybrid_core_matches_easyspin[dimer_aniso_cu_core]':
@@ -542,13 +600,13 @@ CENTERED_RESIDUAL.update({
     'test_pepper_dinfh_interp_matlab_validation.py::test_dinfh_interp_vs_matlab[g_axial_gs10x10_h1-pepper_autograd]':
         "vs centered EasySpin: ('g_axial_gs10x10_h1', 0.999996714416767) (vs stored EasySpin: ('g_axial_gs10x10_h1', 0.9972425068267725)); the tolerance was calibrated to EasySpin box binning",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_field_31x1-pepper]':
-        "vs centered EasySpin: axial_field_31x1 (vs stored EasySpin: ('axial_field_31x1', 1)); the tolerance was calibrated to EasySpin box binning",
+        "vs centered EasySpin: ('axial_field_31x1', 0.0033277870216306157) (vs stored EasySpin: ('axial_field_31x1', 0.0016638935108153079)); the tolerance was calibrated to EasySpin box binning",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_field_31x1-pepper_autograd]':
-        'vs centered EasySpin:  (vs stored EasySpin: ); the tolerance was calibrated to EasySpin box binning',
+        "vs centered EasySpin: ('axial_field_31x1', 0.0033277870216306157) (vs stored EasySpin: ('axial_field_31x1', 0.0016638935108153079)); the tolerance was calibrated to EasySpin box binning",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[axial_freq_31x1-pepper]':
-        "vs centered EasySpin: axial_freq_31x1 (vs stored EasySpin: ('axial_freq_31x1', 1)); the tolerance was calibrated to EasySpin box binning",
+        "vs centered EasySpin: ('axial_freq_31x1', 0.0033277870216306157) (vs stored EasySpin: ('axial_freq_31x1', 0.0016638935108153079)); the tolerance was calibrated to EasySpin box binning",
     'test_pepper_exactzero.py::test_empty_bins_exactly_zero_vs_easyspin[rhombic_freq_31x1-pepper]':
-        "vs centered EasySpin: rhombic_freq_31x1 (vs stored EasySpin: ('rhombic_freq_31x1', 1)); the tolerance was calibrated to EasySpin box binning",
+        "vs centered EasySpin: ('rhombic_freq_31x1', 0.0033277870216306157) (vs stored EasySpin: ('rhombic_freq_31x1', 0.0016638935108153079)); the tolerance was calibrated to EasySpin box binning",
     'test_pepper_matlab_validation_ext.py::test_symmetry_frames_vs_matlab[frame_triplet_axial_D]':
         'vs centered EasySpin: frame_triplet_axial_D: cosine 0.99955 (vs stored EasySpin: frame_triplet_axial_D: cosine 0.98346); the tolerance was calibrated to EasySpin box binning',
     'test_pepper_matlab_validation_ext.py::test_symmetry_frames_vs_matlab[frame_triplet_axial_D_tilted]':
