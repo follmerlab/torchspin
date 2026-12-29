@@ -613,6 +613,38 @@ interpolated linearly; all others keep the global cubic `G3`. This is decided pe
 - `salt` (ENDOR) has its own rule and is unchanged: with any missing knot it skips the
   interpolation altogether.
 
+## Looping transitions lose intensity (measured 1.1.1, B190; not fixed)
+
+A looping transition resonates at two fields over part of the sphere and not at all over the
+rest. `pepper` drops every facet that has a knot without a resonance (see the section above), so
+the strip of facets along the boundary of the resonating region is missing, and that is where the
+intensity per solid angle is highest (the two resonances merge and dB/dν diverges). The lost
+share falls only as the square root of the knot spacing.
+
+Integrated intensity of the spectrum relative to a brute-force reference (every level pair at
+every field on a dense orientation grid, no resonance search; g = 2, 9.5 GHz, field range from 0):
+
+| System | [19 4] | [31 4] | [61 4] | [181 1] |
+|---|---|---|---|---|
+| S = 2, D = 6000, E = 600 MHz | 0.898 | 0.924 | 0.940 | 0.969 |
+| S = 5/2, D = 4000, E = 400 MHz | 0.941 | 0.960 | 0.970 | 0.986 |
+| S = 3/2, D = 4500, E = 300 MHz | 0.997 | 0.998 | 0.998 | 0.998 |
+| S = 1, D = 7000, E = 700 MHz | 1.000 | 1.000 | 1.000 | 1.000 |
+| S = 1, D = 300, E = 30 MHz (no loops) | 1.000 | | | |
+
+- The loss is in the looping features (typically the low-field and "forbidden" region of
+  integer-spin and large-D spectra), not spread evenly, so relative peak heights change.
+- The coarse-grid warning (B144) fires for the two lossy systems at [19 4] to [61 4] but not at
+  [181 1], where 3 % and 1.4 % are still missing. No warning counts the dropped facets yet.
+- A finer grid helps slowly (four times the knots halve the loss). `GridSize='adaptive'` accepts
+  a grid when the spectrum changes by less than 1 % from the previous one, which so slow a
+  convergence may satisfy before the loss is gone (not measured).
+- EasySpin drops the same facets (pepper.m), so its spectra show the same kind of loss; the
+  numbers above were not measured in EasySpin.
+- Frequency sweeps are not affected (every level pair has a frequency at every orientation).
+- Tests: `test_g3_minor_cw.py::test_looping_transitions_lose_a_documented_share_of_the_intensity`
+  and `::test_integrated_intensity_without_looping_transitions_is_exact`.
+
 ## Powder grid interpolation next to knots without a resonance (fixed 0.9.10)
 
 When some orientations have no resonance in the field range, pepper and pepper_autograd
@@ -1561,19 +1593,38 @@ template does not.
   (0.44 of the peak); 1H + 14N with Q (matrix path) on 1.5–19 MHz, 0.45 and 0.56. Both now agree
   with EasySpin at `PaddingMultiplier` 3, 1 and 0 (tests/data/range_padding_refs.mat).
 
-## ENDOR — `endorfrq_perturb` (0.8.8)
+## ENDOR — `endorfrq_perturb` (0.8.8; second order corrected in 1.1.1, B190)
 
+For systems without a quadrupole coupling, a zero-field splitting or a non-symmetric full A,
 `endorfrq_perturb` matches EasySpin's `endorfrq_perturb.m` element by element: frequencies within
 7.4e-16 and intensities within 4.9e-16 relative (tests/data/endorfrq_perturb_refs.mat: 1H with
-AFrame, 14N with Q/QFrame, 1H+14N, 55Mn with Q, strongly coupled 1H, 14N with a full Q, 1H+14N
-with full non-symmetric A and full Q, S = 3/2 with D; 4 orientations, PerturbOrder 1 and 2).
+AFrame, strongly coupled 1H; 4 orientations, PerturbOrder 1 and 2). The intensities match for
+all eight reference systems.
 Before 0.8.8 the intensities were wrong (lowest transition 0, ∏(2I+1) missing), the elements were
 in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
 
-- **Kept as in EasySpin.** The second-order quadrupole term uses P2² = 2·tr(P)² + (kPk)² − 4kPPk
-  (.m:281) with P already made traceless, so its first term is always 0 (tr(P²) was presumably
-  meant). With `nuclei=[...]` the intensities still carry ∏(2I+1) over all nuclei of the system,
-  as with EasySpin's `Opt.Nuclei`. `Sys.gnscale` is ignored (see § ENDOR (`salt`)).
+- **Deliberate deviations from EasySpin (1.1.1, B190), each checked against exact
+  diagonalization** (test_g3_minor_cw.py, test_endorfrq_perturb_matlab_validation.py):
+  1. *No strong-coupling sign flip.* endorfrq_perturb.m (239, 265) flips the sign of the
+     first- and second-order hyperfine energies when the hyperfine field exceeds the nuclear
+     Zeeman field and mS < 0, but not the quadrupole and D–A terms, which then have the wrong sign
+     relative to them. torchspin writes every term for mI along the nuclear quantization axis of
+     the mS manifold and flips nothing. S = 3/2 with D = [−100 −200 300] MHz and 1H A = 60–90 MHz
+     at 1.2 T: second-order error 0.84 MHz with the flip (worse than first order, 0.63 MHz),
+     0.06 MHz without; halving D and A cuts it eightfold.
+  2. *tr(P²) in the second-order quadrupole term.* EasySpin uses P2² = 2·tr(P)² + (kPk)² − 4kPPk
+     (.m:280) with P already traceless, so the first term is always 0. With tr(P²): 14N with
+     Q = [−0.4 −0.6 1.0] MHz, 0.03–0.06 MHz → 0.002–0.006 MHz; the 55Mn reference case
+     15.7 MHz → 0.66 MHz. (Up to 1.1.0 torchspin kept EasySpin's expression.)
+  3. *A non-symmetric full A is S·A·I*, as in the Hamiltonian (`ham`); see § Perturbation
+     theory — non-symmetric full A.
+  Consequences: at first order the frequencies are the same as EasySpin's as a set (unless A
+  is non-symmetric), but with a quadrupole coupling their order within a strongly coupled mS < 0 manifold is reversed; at
+  second order the six reference systems with Q, D or a non-symmetric A differ from EasySpin
+  and are 4 to 24 times closer to exact diagonalization.
+- **Kept as in EasySpin.** With `nuclei=[...]` the intensities still carry ∏(2I+1) over all
+  nuclei of the system, as with EasySpin's `Opt.Nuclei`. `Sys.gnscale` is ignored (see § ENDOR
+  (`salt`)).
 - **Deliberate deviation (0.9.29, B79): zero hyperfine principal values.** A zero principal value
   or a singular full A gives the exact A -> 0 limit; EasySpin's endorfrq_perturb.m has no check,
   and inv(A) (.m:176) warns and the frequencies are NaN. See § Perturbation theory — zero
@@ -1583,6 +1634,35 @@ in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
   `Info.Selectivity` output, no `Exp.ExciteWidth` orientation selection (.m:310-339). The function
   is not differentiable: values pass through `float()` and a tensor that requires grad gives an
   output without grad. Use `endorfrq` (matrix diagonalization) or `salt` for these.
+
+## Perturbation theory — non-symmetric full A, parallel mode, populations (1.1.1, B190)
+
+- **Non-symmetric full `Sys.A`: deliberate deviation from EasySpin.** A full hyperfine matrix
+  means S·A·I in the Hamiltonian (`ham`, and EasySpin's). The Iwasaki formulas in
+  `resfields_perturb(_batch)`, `resfreqs_perturb` and `endorfrq_perturb` (and in EasySpin's
+  three functions) take the hyperfine field as A·u, which is right for I·A·S, so a non-symmetric
+  A was used as its transpose. torchspin now transposes a full A on entry. 15N with
+  A = 3·[6 3 −2; −1 12 5; 8 0.5 20] MHz, one orientation: line positions 0.105 mT off before,
+  0.0001 mT now; ENDOR 6.5 MHz → 0.0001 MHz (exact
+  diagonalization). The `pepper(Method='perturb')` powder spectrum of that system was 9.9 % of
+  its maximum away from `Method='matrix'`, now 0.06 %. Symmetric A, and A given as principal values with `AFrame`, are unchanged.
+  `garlic` is not covered by this entry.
+- **Parallel mode raises.** With B1 along B0 the perturbation intensities are (1 − ξ1²) × … = 0
+  for every line, while matrix diagonalization gives a weak spectrum (63Cu, g = [2.05 2.06 2.2]:
+  0.3 % of the perpendicular intensity). `resfields_perturb(_batch)` and
+  `pepper(Method='perturb*')` returned an all-zero spectrum without a word (EasySpin does too);
+  they now raise `ValueError` and name `Method='matrix'`. Tilted linear, unpolarized and
+  circular modes are unchanged.
+- **`resfreqs_perturb` raises for `Exp.Temperature` and for any mode but perpendicular.** It
+  never applied populations or the excitation mode; the intensities were silently those of the
+  perpendicular mode without populations. Use `resfreqs_matrix`. (`pepper` does not use
+  `resfreqs_perturb`.)
+- **Two port errors, now as in EasySpin and exact diagonalization.** (1) `resfields_perturb`
+  used tr(D²) − (uDu)² for D1² instead of |Du|² − (uDu)², so second order was less accurate than
+  first order for every S > 1/2 with D: S = 5/2, D = [−30 −50 80] MHz at 9.5 GHz, 0.85 mT off
+  (first order 0.26 mT), now 0.006 mT. Only direct calls change: `pepper`, `pepper_autograd` and
+  `salt` send S > 1/2 with D to the matrix solver. (2) `resfreqs_perturb` had the D–A cross term with the opposite sign
+  (S = 3/2 with 63Cu: 7.9 MHz off, now 0.06 MHz).
 
 ## Perturbation theory — zero hyperfine principal values: deliberate deviation from EasySpin (0.9.29)
 
@@ -2411,6 +2491,23 @@ tests skip instead of running, so the skip count rises and the pass count
 falls correspondingly; no test fails.
 
 ---
+
+## Utilities: deliberate deviations from EasySpin (1.1.1, B190)
+
+- **`datasmooth(..., 'savgol', deriv=d)` returns the d-th derivative** per point spacing.
+  EasySpin's `datasmooth.m` returns the polynomial coefficient, which is the derivative divided
+  by d! (half the second derivative, a sixth of the third), although its help text says
+  "derivative". Up to 1.1.0 torchspin did the same. `deriv` 0 and 1 are unchanged.
+- **`rotmat2axi` at a rotation by π.** The antisymmetric part of R vanishes there; EasySpin
+  divides by its zero norm (NaN axis). torchspin takes the axis from the symmetric part. Up to
+  1.1.0 it used the first column of R + 1 only and returned z for an axis in the yz plane.
+- **`resonator` accepts a time axis that does not start at zero** and returns an axis starting
+  at `t0[0]`. EasySpin's `resonator.m` interpolates onto `0:dt:t0(end)` and assumes `t0(1) = 0`;
+  torchspin up to 1.1.0 did the same, extrapolating the pulse over [0, t0[0]) (Gaussian pulse on
+  an axis from 0.1 µs: peak 1.255 instead of 0.968).
+- **`spherharm(kind='r')`** now follows EasySpin (no Condon–Shortley phase in the real
+  harmonics); up to 1.1.0 odd M had the opposite sign. **`mdload` dihedral angles** now have the
+  IUPAC sign, as in EasySpin; up to 1.1.0 the sign was reversed. Neither is a deviation.
 
 ## How this document is maintained
 

@@ -338,7 +338,10 @@ def spherharm(L: int, M: int, theta, phi, kind: str = 'c') -> np.ndarray:
     (theta = polar, phi = azimuthal), which is the reverse of scipy's
     ``sph_harm(M, L, phi, theta)``.
 
-    Real harmonics follow Blanco et al. 1997, Table 1 (non-negative near θ=0, φ=0).
+    Real harmonics follow Blanco et al. 1997, Table 1, as in EasySpin: without
+    the Condon-Shortley phase, ``cos(M phi)`` for ``M > 0`` and
+    ``sin(|M| phi)`` for ``M < 0``, so that they are non-negative just off the
+    z axis at small positive ``theta`` and ``phi``.
     """
     L, M = int(L), int(M)
     theta = np.asarray(theta, dtype=float)
@@ -355,7 +358,8 @@ def spherharm(L: int, M: int, theta, phi, kind: str = 'c') -> np.ndarray:
         # Normalization
         p = math.factorial(L - absM) / math.factorial(L + absM)
         N = math.sqrt((2 * L + 1) / (4 * math.pi) * p)
-        P = sps.lpmv(absM, L, np.cos(theta))
+        # lpmv includes the Condon-Shortley phase (-1)^M; the real harmonics do not (B190)
+        P = (-1) ** absM * sps.lpmv(absM, L, np.cos(theta))
         if M > 0:
             return math.sqrt(2) * N * P * np.cos(M * phi)
         elif M < 0:
