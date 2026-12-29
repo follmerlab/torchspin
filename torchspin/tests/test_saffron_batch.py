@@ -75,7 +75,10 @@ def test_batch_equals_loop(name, time_domain, monkeypatch):
     assert td_b.shape == td_l.shape
     scale = np.abs(td_l).max()
     if name == 'no_nuclei':
-        assert scale == 0 and np.abs(td_b).max() == 0
+        # The unmodulated echo, 4 pi for a powder, from both paths.  (This used to
+        # assert 0 from both, which was the bug P19: no nuclei gave no signal.)
+        assert np.allclose(td_l, 4 * np.pi, rtol=1e-12, atol=0)
+        assert np.allclose(td_b, 4 * np.pi, rtol=1e-12, atol=0)
         return
     assert scale > 0
     assert np.abs(td_b - td_l).max() <= 1e-10 * scale

@@ -216,8 +216,10 @@ def _predefined_experiments(exp):
     Returns
     -------
     exp : dict
-        Updated with full Sequence, Dim1/Dim2, PhaseCycle, etc.
+        A copy, updated with full Sequence, Dim1/Dim2, PhaseCycle, etc.  The
+        caller's dict is left as it was (B175).
     """
+    exp = dict(exp)
     P90 = {'tp': 0.016, 'Flip': np.pi / 2}
     P180 = {'tp': 0.032, 'Flip': np.pi}
     default_points = 512
@@ -662,20 +664,37 @@ def _sequencer(exp, opt):
             inc_table = np.zeros((len(events), int(n_points[d])))
 
             # Parse event specification
-            delay_indices = []
+            if not isinstance(event_spec, str):
+                raise ValueError(
+                    f"Dim{d + 1} must be ['<events>', increment], e.g. "
+                    f"['d1,d2', 0.5]; got {dim_spec!r}.")
+            delay_events = [ei for ei, e in enumerate(events)
+                            if e.type == 'free evolution']
+            # Exp.DetWindow appends a detection event, which is not one of the
+            # user's delays
+            n_user_delays = sum(
+                1 for el in exp['Sequence']
+                if not (isinstance(el, dict) and 'tp' in el))
+            delay_indices = []          # (event index, sign)
             for part in event_spec.split(','):
                 part = part.strip()
-                if part.startswith('d'):
-                    idx = int(part[1:]) - 1  # Convert to 0-indexed
-                    # Find the delay at this position in the sequence
-                    delay_count = 0
-                    for ei, e in enumerate(events):
-                        if e.type == 'free evolution':
-                            if delay_count == idx:
-                                delay_indices.append(ei)
-                                break
-                            delay_count += 1
-                elif part.startswith('p'):
+                # A leading '-' decrements the delay by the increment while the
+                # others are incremented, e.g. 'd1,-d2' (B175; it used to be
+                # dropped without a word).
+                sign = 1.0
+                token = part
+                if token[:1] in '+-' and token[1:2] == 'd':
+                    sign = -1.0 if token[0] == '-' else 1.0
+                    token = token[1:]
+                if token.startswith('d') and token[1:].isdigit():
+                    idx = int(token[1:]) - 1  # Convert to 0-indexed
+                    if idx < 0 or idx >= n_user_delays:
+                        raise ValueError(
+                            f"Dim{d + 1}: delay '{token}' in '{event_spec}' "
+                            f"does not exist; Exp.Sequence has "
+                            f"{n_user_delays} delay(s) (d1..d{n_user_delays}).")
+                    delay_indices.append((delay_events[idx], sign))
+                elif token.startswith('p') and sign == 1.0 and part == token:
                     # Pulse parameter variation, e.g. 'p1.Flip'
                     sub = part[1:]
                     if '.' not in sub:
@@ -709,10 +728,16 @@ def _sequencer(exp, opt):
                                                   freq_shift, int_time_step)
                         variants.append(iq_v)
                     target.VariedIQ = (d, variants)
+                else:
+                    raise ValueError(
+                        f"Dim{d + 1}: cannot interpret '{part}' in "
+                        f"'{event_spec}'. Use delays 'd<n>' ('-d<n>' to "
+                        "decrement) or pulse parameters 'p<n>.<Parameter>', "
+                        "separated by commas.")
 
-            for ei in delay_indices:
+            for ei, sign in delay_indices:
                 for pt in range(int(n_points[d])):
-                    inc_table[ei, pt] = pt * increment
+                    inc_table[ei, pt] += sign * pt * increment
 
             vary.IncrementationTable.append(inc_table)
 
@@ -1132,6 +1157,12 @@ def _thyme(sigma, Ham0, det_ops, events, relaxation, vary):
 
         # ---------- Propagate through events ----------
         t_total = 0.0
+        # Summed phase-cycle weight carried by sigma (B174).  A cycled pulse
+        # replaces the state by sum_i w_i sigma_i, which is a density matrix
+        # times sum_i w_i (0 for a (+1, -1) cycle).  Relaxation drives each
+        # sigma_i toward the equilibrium state, so the combination relaxes
+        # toward (sum_i w_i) times it.
+        ss_weight = 1.0
         current_signal_parts = []
         current_time_parts = []
         current_state_traj = []
@@ -1141,13 +1172,13 @@ def _thyme(sigma, Ham0, det_ops, events, relaxation, vary):
             evt_length = new_event_lengths[i_seq_pos]
 
             if evt.type == 'pulse':
-                sigma, sig_part, t_part, dm_part = _propagate_pulse(
-                    sigma, evt, det_ops, n_det, t_total
+                sigma, sig_part, t_part, dm_part, ss_weight = _propagate_pulse(
+                    sigma, evt, det_ops, n_det, t_total, ss_weight
                 )
             else:
                 sigma, sig_part, t_part, dm_part = _propagate_delay(
                     sigma, evt, evt_length, Ham0_rad, det_ops, n_det,
-                    relaxation, t_total, prop_cache
+                    relaxation, t_total, prop_cache, ss_weight
                 )
 
             if sig_part is not None:
@@ -1369,10 +1400,15 @@ def _detection_array(det_ops, n_det, n):
     return det_array
 
 
-def _propagate_pulse(sigma, evt, det_ops, n_det, t_offset):
+def _propagate_pulse(sigma, evt, det_ops, n_det, t_offset, ss_weight=1.0):
     """Propagate through a pulse event.
 
-    Returns (sigma, signal, time, density_matrices).
+    ``ss_weight`` is the summed phase-cycle weight that ``sigma`` carries from
+    earlier cycled pulses (1 for a plain density matrix); the steady state of
+    the relaxation is scaled by it (B174).
+
+    Returns (sigma, signal, time, density_matrices, ss_weight), the last one
+    updated for this pulse's own phase cycle.
     """
     n = sigma.shape[0]
     n_phase_cycle = evt.PhaseCycle.shape[0]
@@ -1416,7 +1452,7 @@ def _propagate_pulse(sigma, evt, det_ops, n_det, t_offset):
 
             for i_w in range(n_steps):
                 L = L_total[i_pc][i_w]
-                ss = ss_total[i_pc][i_w]
+                ss = ss_weight * ss_total[i_pc][i_w]
                 sigma_vec = ss + L @ (sigma_vec - ss)
                 sigma = sigma_vec.reshape(n, n)
 
@@ -1452,13 +1488,17 @@ def _propagate_pulse(sigma, evt, det_ops, n_det, t_offset):
         sigma = loop_state
         if evt.Detection:
             signal = pc_signal
+        ss_weight = ss_weight * (np.sum(evt.PhaseCycle[:, 1]) / pc_norm)
 
-    return sigma, signal, t_vec, density_matrices if density_matrices else None
+    return sigma, signal, t_vec, density_matrices if density_matrices else None, ss_weight
 
 
 def _propagate_delay(sigma, evt, duration, Ham0_rad, det_ops, n_det,
-                     relaxation, t_offset, prop_cache=None):
+                     relaxation, t_offset, prop_cache=None, ss_weight=1.0):
     """Propagate through a free evolution event.
+
+    ``ss_weight``: summed phase-cycle weight carried by ``sigma`` (see
+    :func:`_propagate_pulse`).
 
     Returns (sigma, signal, time, density_matrices).
     """
@@ -1536,6 +1576,7 @@ def _propagate_delay(sigma, evt, duration, Ham0_rad, det_ops, n_det,
     # Propagate
     if use_relaxation:
         sigma_vec = sigma.reshape(-1)
+        ss = ss_weight * ss              # not in place: ss is cached
         for i_t in range(n_steps):
             sigma_vec = ss + L @ (sigma_vec - ss)
             sigma = sigma_vec.reshape(n, n)
@@ -1598,6 +1639,17 @@ def _complex_trace_needs_doubling(trace: np.ndarray) -> bool:
     return trace_kind(trace) == 'complex'
 
 
+def _reject_equivalent_nuclei(sys, who):
+    n = getattr(sys, 'n', None)
+    if n is not None and any(int(v) != 1 for v in np.atleast_1d(n)):
+        raise ValueError(
+            f"{who} does not support equivalent nuclei given as Sys.n = "
+            f"{[int(v) for v in np.atleast_1d(n)]}: the real-pulse engine "
+            "propagates the density matrix of the nuclei listed in Sys.Nucs "
+            "and would treat each entry as a single nucleus. List every "
+            "nucleus explicitly, e.g. Nucs='1H,1H' with one row of A each.")
+
+
 def spidyan(
     sys: SpinSystem,
     exp: dict,
@@ -1624,12 +1676,18 @@ def spidyan(
         - DetFreq : float — detection frequency (GHz)
         - mwFreq : float — microwave frequency (GHz)
         - nPoints : int or list — indirect dimension sizes
-        - Dim1, Dim2 : list — dimension specifications
+        - Dim1, Dim2 : list — ``['<events>', increment]``: the delays
+          (``'d1,d2'``; ``'-d2'`` decrements that delay instead) or pulse
+          parameters (``'p1.Flip'``) changed along the dimension, and the
+          step.  An event that does not exist raises ``ValueError``.
         - PhaseCycle : dict or list — phase cycling
         - DetWindow : float — detection window
         - DetSequence : list of bool — per-event detection flags
     opt : SpidyanOptions, optional
         Simulation options.
+
+    ``exp`` and ``opt`` are not modified.  ``Sys.n`` (equivalent nuclei) is
+    not supported: list every nucleus in ``Sys.Nucs``.
 
     Returns
     -------
@@ -1640,8 +1698,17 @@ def spidyan(
     info : SpidyanInfo
         Additional information (FinalState, StateTrajectories, Events).
     """
-    if opt is None:
-        opt = SpidyanOptions()
+    # Work on copies: the predefined-experiment expansion, the Field default,
+    # Opt.Relaxation and Opt.DetOperator used to be written into the caller's
+    # exp and opt, so a reused dict returned the previous sequence and a
+    # DetOperator stayed in force for later calls (B175).
+    import dataclasses as _dc
+    opt = SpidyanOptions() if opt is None else _dc.replace(opt)
+    exp = dict(exp)
+
+    # Sys.n is not expanded by ham(): the density matrix would hold one nucleus
+    # per entry of Sys.Nucs whatever Sys.n says (B176).
+    _reject_equivalent_nuclei(sys, 'spidyan')
 
     # Validate inputs
     if 'Field' not in exp:
@@ -1691,7 +1758,15 @@ def spidyan(
         sys_sim.g = torch.tensor(g_rows, dtype=torch.float64)
     if frame_shift != 0:
         gshift = (frame_shift * 1e9) * PLANCK / (BMAGN * field_T)
-        sys_sim.g = sys_sim.g - gshift
+        if sys_sim.fullg:
+            # Full 3x3 matrices (stacked for several electrons): the isotropic
+            # shift is gshift times the identity.  Subtracting the scalar from
+            # all nine elements also changed the off-diagonal ones (B175).
+            n_e = sys_sim.g.shape[0] // 3
+            sys_sim.g = sys_sim.g - gshift * torch.eye(
+                3, dtype=sys_sim.g.dtype, device=sys_sim.g.device).repeat(n_e, 1)
+        else:
+            sys_sim.g = sys_sim.g - gshift
 
     # Set up spin system, operators, relaxation
     sigma0, det_ops, events, relaxation = _propagation_setup(

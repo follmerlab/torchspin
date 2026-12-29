@@ -31,6 +31,11 @@ import torch
 
 from torchspin.saffron_peaks import _dft_bin
 
+
+def _eigh(H):
+    from torchspin.saffron import _eigh as _saffron_eigh
+    return _saffron_eigh(H)
+
 __all__ = ['manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks',
            'sf_evolve_batch', 'accumulate_td']
 
@@ -68,7 +73,7 @@ def manifolds(sub, field: float, zLab: torch.Tensor, quant: torch.Tensor):
              + S[:, 1].reshape(-1, 1, 1) * sub.Hhfy
              + S[:, 2].reshape(-1, 1, 1) * sub.Hhfz)
         H = (H + H.conj().transpose(-1, -2)) / 2
-        E, V = torch.linalg.eigh(H)
+        E, V = _eigh(H)                    # degeneracy-safe backward on the graph (B179)
         levels.append((E.real, V))
     (Ea, Va), (Eb, Vb) = levels
     return Ea, Eb, Va.conj().transpose(-1, -2) @ Vb
