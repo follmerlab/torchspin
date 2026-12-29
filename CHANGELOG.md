@@ -17,6 +17,53 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `salt`: S > 1/2 with a zero-field splitting, large hyperfine couplings (B169) and single crystals (B170).
 - `esfit`: error bars of parameters of very different size, which were far too small (B157).
 - Batch functions: summed output with `Sys.weight` (B167).
+- `cardamom` and `stochtraj_diffusion` with `Sys.Potential` (the ordering was reversed, B171); `cardamom` with `lwpp`,
+  `gFrame` or `AFrame` (B172); jump models with unequal populations (B173).
+- `garlic`: fast-motion spectra whose lines are narrower than five field steps, by 1 to 9 % (B185).
+- `chili` with `PostConvNucs`: full 3x3 g or A (B181), a half-point shift at even `nPoints` and all frequency sweeps (B190).
+- `saffron`: `ExciteWidth` and `HStrain` are full widths at half maximum in orientation selection, 1.665 times narrower
+  than before for the same numbers (B188); `Sys.n`, `gnscale`, `sigma`, `nn` and relaxation times that were ignored now
+  act (B176); Mims ENDOR lines with two or more nuclei are sqrt(2) narrower (B178); a component with weight 0 no longer
+  contributes (B177); a system without nuclei gives the unmodulated echo instead of 0 (B190).
+- `spidyan`: phase cycles with relaxation (B174), full 3x3 g and decremented delays (B175). `evolve`: all schemes except
+  the simplest (B191).
+- `esfit`: `simplex` fits that ended on a bound continue from there (B183); data with NaN or Inf raise (B182).
+  `fitstats` intervals for `target='int'`/`'diff'` and for global fits (B184).
+- `orca2torchspin`: isotopes of ORCA 5 property files (B186); spin of scan files and multi-job outputs (B187).
+- `pepper` with `Method='perturb*'` and a non-symmetric full A, and with an `Ordering` function of the second or third
+  angle (B190). Direct calls of the perturbation solvers for S > 1/2 with D, with Q, or with a non-symmetric A (B190).
+- `fieldmod` with harmonic 0, `mlpsvd(method2d='stack')`, `estimate_parameters`, `datasmooth` (`savgol`, `deriv >= 2`),
+  `spherharm(kind='r')`, `rotmat2axi` at 180 degrees, dihedral angles of `mdload`, `resonator` with a time axis that does
+  not start at 0, `eprload` of 2D `.eco` and multi-dimensional `.d00` files (B190).
+- Default `pepper`, `chili` and `garlic` spectra outside the cases above, and `esfit` fits and error bars that ended
+  inside their bounds, do not change.
+
+### Changed
+
+- **saffron: `Exp.ExciteWidth` is now a true full width at half maximum (B188).** The
+  documentation always said FWHM, and `salt` and `orisel` used it that way, but saffron's
+  fast algorithm followed EasySpin's `exp(-(dnu/ExciteWidth)^2)`, whose FWHM is 1.665 times
+  `ExciteWidth`: a transition half an `ExciteWidth` off resonance got the weight 0.779, not
+  0.5. The weight is now `exp(-4 ln2 dnu^2 / (HStrain^2 + ExciteWidth^2))`, with
+  `Sys.HStrain` (also a FWHM) projected on the field direction. Orientation-selected
+  saffron results change: the selection is 1.665 times narrower for the same input. **To get
+  the old numbers (or EasySpin's saffron), multiply `Exp.ExciteWidth`, and `Sys.HStrain`
+  if you set it, by 2 sqrt(ln 2) = 1.665.** This is a deliberate deviation from EasySpin
+  (`KNOWN_LIMITATIONS.md`).
+- **saffron, S > 1/2: `Sys.HStrain` now widens the excitation profile (B188).** It was added
+  to `ExciteWidth` for S = 1/2 only and ignored for S > 1/2 (as in EasySpin). Both paths now
+  use the same combined width. Only simulations with S > 1/2, `ExciteWidth` and `HStrain`
+  change.
+- **saffron warns when orientation selection leaves nothing.** If every orientation (or
+  transition) falls below `Opt.OriThreshold`, the signal is zero; saffron now says so
+  (`UserWarning`) instead of returning zeros without a message.
+- **`esfit` warns when uncertainties are computed with `autoscale='maxabs'`** (R4-15), and the docs say what it is good
+  for. `'maxabs'` takes the scale from the single largest data point, which noise pushes above the true peak: the scale
+  comes out 28 % too large at a peak-to-noise ratio of 6 (4 % at 30; 201 points), and the fitted width 7 % (1 %) too
+  small, which is 2.5 (1.8) times its scatter. A nominal 95 % interval of the width then covered 62 % (83 %) of 300
+  data sets, and 22 to 46 % for a Lorentzian, where the default `'lsq'` covered 95 % on the same data. The bias is in
+  the fitted value, so no error bar repairs it; no numbers were changed. Use the default `'lsq'` on measured data.
+  Table in `KNOWN_LIMITATIONS.md`.
 
 ### Fixed
 
@@ -74,6 +121,290 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   gradients nearly always. The tensors are now brought to the CPU on the autograd graph, where the
   Hamiltonian is built; `Options.device` still selects where the simulation runs, and gradients arrive on the
   device of the parameters. Results do not change. Present in 1.0.0 and 1.1.0; no wrong numbers were returned.
+- **cardamom with an orienting potential ordered the wrong way (B171).** With `Sys.Potential`, the
+  trajectories of `stochtraj_diffusion` were pushed by the wrong torque (derivatives with respect to the Euler
+  angles were used as torques about the molecular axes). For `Potential = [2 0 0 2]` the order parameter ⟨P2⟩
+  came out at −0.14; the Boltzmann distribution gives +0.44. The torque is now the analytical derivative for
+  rotations about the molecular axes, for any L, M, K, and the same definition of the potential as in `chili`.
+  Trajectories with a potential now start from the Boltzmann distribution instead of uniformly, and a potential
+  given on a 3-D grid is handled the same way. With λ = 2, cardamom now agrees with chili at cosine 0.997
+  (before: 0.81). The documentation said the old torque was exact for axial potentials; that statement is
+  corrected. **Every cardamom or `stochtraj_diffusion` result with a potential changes.** Results without a
+  potential are unchanged. Potential rows that chili rejects (K < 0, or M < 0 with K = 0, complex λ for
+  M = K = 0, |M| or |K| > L) now raise in cardamom too.
+- **cardamom ignored `Sys.lwpp`, `Sys.gFrame` and `Sys.AFrame` (B172).** `lwpp` gave an unbroadened spectrum
+  (peak-to-peak width 0.02 mT where 0.3 mT was requested); it is now converted to FWHM as in the other
+  simulators. Tilted g and A frames were ignored without a message (cosine 0.38 to chili for a 60° g tilt);
+  `Method='fast'` now rotates the tensors (cosine 0.997 to 0.999 to chili), and `Method='ISTOs'` raises for
+  nonzero frames instead of ignoring them.
+- **Jump models started from equal populations (B173).** `stochtraj_jump`, and so cardamom with
+  `Model='jump'`, drew the starting state of every trajectory with equal probability. For two states with
+  90:10 populations in slow exchange the two lines had a peak-to-peak ratio of 1.17; two-site exchange theory
+  gives 10.6. Starting states are now drawn from the equilibrium populations of `TransRates`/`TransProb`
+  (new ratio 11.1 ± 0.9 with 1500 trajectories). `JumpPar.StatesStart` still overrides this and is now checked.
+  This differs from EasySpin, which also starts with equal populations.
+- **No gradient with respect to a component `weight` (B180).** `garlic` detached the weight (`weight.grad` was
+  `None`); with a natural isotope mixture (for example `Nucs='N'`) `chili` gave no gradient and `pepper` gave
+  0. The weight now stays on the autograd graph. Spectra are unchanged.
+- **chili `PostConvNucs` with full 3×3 g or A matrices (B181).** A g matrix was averaged over its nine elements
+  (a third of the isotropic g), and rows of a stacked full A were read as nuclei, also for the nuclei left in
+  the SLE. Spectra were off by 1.3 times (full g) and 11.5 times (full A) the peak height compared with the
+  same system given as principal values; they are now identical to 1e-6.
+- **garlic interpolated narrow fast-motion lines (B185).** Lines narrower than five field steps were computed
+  on a finer axis and interpolated linearly, as EasySpin does. First-derivative spectra were 2 to 9 % off
+  (absorption spectra 1 to 2 %), and the peak-to-peak amplitude jumped by up to 8.5 % between neighboring
+  `tcorr` values, which disturbs fits. The lines are now evaluated exactly at the output field points; with a
+  Gaussian `lw` the convolution runs on a subdivided axis and is read off at the output points. A spectrum
+  point no longer depends on `nPoints`, and the amplitude changes smoothly with `tcorr` (0.4 % for a 0.2 %
+  step, as it should).
+- **chili `PostConvNucs` shifted the spectrum.** With an even number of points (the default 1024) the
+  post-convolved spectrum was shifted up by half a field step (0.007 mT for 1024 points over 15 mT; pointwise
+  up to 5 % of the peak in absorption and 26 % in the first derivative for 0.1 mT wide lines). In frequency
+  sweeps it was shifted by the distance of the resonance from the middle of `Exp.mwRange` (3.4 MHz for a
+  centered range, 45 MHz for a range 50 MHz off center). The convolution kernel is now centered on a point of
+  the axis. Field sweeps with an odd `nPoints` are unchanged (bit-identical).
+- **chili ignored `Sys.Q`.** chili has no nuclear quadrupole term; a nonzero `Sys.Q` now raises instead of being
+  dropped without a message (EasySpin drops it). Zero or absent `Q` is unchanged.
+- **cardamom ignored `MDInput.FrameTrajwrtProt`, `DiffGlobal` and `tauR`.** `Model='MD-direct'` always simulates
+  `FrameTraj` as given. `FrameTrajwrtProt` together with `removeGlobal=True` (the default) and
+  `MDInput.DiffGlobal` now raise with a hint (pass the protein-frame trajectory as `FrameTraj`; use
+  `Sys.DiffGlobal`), and `tauR` warns. A plain `MDInput(FrameTraj, dt)` runs as before.
+- **spidyan / real-pulse saffron: `PhaseCycle` with relaxation (B174).** After a
+  phase-cycled pulse the combined state kept relaxing toward the full equilibrium state, as if
+  it were one density matrix. For a cycle whose weights sum to zero (the `[+1, -1]` cycles of
+  the predefined 3pESEEM, for example) this put back the polarization the cycle had removed.
+  A stimulated echo with T1 = 5 µs, T2 = 1 µs gave |V| = 0.394, 0.409, 0.428 at T = 0.5, 2,
+  5 µs (it grew with T); the explicit four-step cycle gives 0.350, 0.260, 0.142, which is what
+  `PhaseCycle` returns now. Without relaxation nothing changes.
+- **spidyan no longer changes its inputs (B175).** A predefined sequence (`'2pESEEM'`, ...)
+  was expanded inside the caller's `exp` dict, so calling again with the same dict and a new
+  `tau` returned the trace of the old `tau`. `Exp['DetOperator']` and the automatic
+  `Relaxation` switch were written into the caller's `SpidyanOptions` and stayed in force for
+  later calls. Both are now copied on entry.
+- **spidyan: full 3x3 `g` matrix (B175).** The shift into the simulation frame was subtracted
+  from all nine elements instead of the diagonal. A full `g` whose principal values and frame
+  equal those of a `g`/`gFrame` system gave a transient that differed by 125 % (relative L2);
+  they now agree to 1e-9. Principal-value input was not affected.
+- **Decremented delays with real pulses (B175).** saffron's `Exp.Inc = [1, -1]` with real
+  pulses ran as `[1, 1]` (143 % off the explicit sequence). spidyan's `Dim1 = ['d1,-d2', dt]`
+  dropped `-d2` without a message (99 % off), and a delay that does not exist (`'d7'`) or an
+  unreadable token returned a constant trace. `'-d<n>'` now decrements that delay, and unknown
+  tokens and delays raise `ValueError`.
+- **`evolve` (B175, plus a larger fault found while testing it).** `evolve` changed the
+  caller's `Mix` list (a second call with the same list differed by 57 %). Checking it against
+  explicit propagation showed more: the detection operator was vectorized transposed, and
+  `U*Mix*U` was applied as `U^2*Mix`. Only scheme `[1]` with a real symmetric detection
+  operator was right; `[1]` with `S+` detection returned the complex-conjugate signal, and
+  `[1 1]`, `[1 -1]`, `[1 1 2]`, `[1 -1 2]` (and `[1 2]` with a non-symmetric detector) were
+  wrong by order 100 %. All six schemes now match explicit matrix-exponential propagation to
+  1e-15. saffron and spidyan do not use `evolve`; only direct calls change.
+- **saffron no longer ignores `Sys.n`, `Sys.gnscale`, `Sys.sigma` and `Sys.nn` (B176).** The
+  fast algorithm built its nuclear Hamiltonian from `Nucs`, `A` and `Q` alone: `n = 2` gave
+  exactly the one-nucleus signal, and `gnscale`, `sigma` and `nn` changed nothing. They are now
+  included, and checked against brute-force matrix exponentials (1e-10). `nn` together with
+  `Opt.ProductRule` or with `n > 1` raises `ValueError`. The real-pulse engines (`spidyan`,
+  `SimulationMode='thyme'`), which also ignored `Sys.n`, now raise for `n > 1`.
+- **saffron relaxation (B176).** `T2` alone did nothing for 3pESEEM and HYSCORE (the decay was
+  applied only if `T1` was also set), and `T1`/`T2` did nothing at all for 4pESEEM, custom
+  sequences and Mims ENDOR. Now: 3pESEEM and HYSCORE apply `exp(-2 tau/T2)` whenever `T2` is
+  given; 4pESEEM decays as `exp(-2 tau/T2) exp(-2 t/T1)`; a custom sequence with `T1`/`T2`
+  raises `NotImplementedError` (as EasySpin does); Mims ENDOR warns that they are not applied.
+- **saffron: a component with `weight = 0` counted with weight 1 (B177).**
+  `saffron([sysA, sysB], ...)` with `sysB.weight = 0` returned A + B. Only `weight=None` means
+  1 now.
+- **Mims ENDOR, `Opt.EndorMethod = 1`: lines were sqrt(2) too broad (B178).** Method 1 is the
+  default for two or more nuclei without `ProductRule`. With `lwEndor = 0.1` MHz its lines had
+  a FWHM of 0.1414 MHz and sqrt(2) too much area; method 0 gave 0.1000. Both now give
+  `lwEndor`, and for one nucleus the two methods return the same spectrum. EasySpin has the
+  same factor (saffron.m:1413); this is a deliberate deviation.
+- **saffron gradients (B179).**
+  - With `Opt.ProductRule=True` (and the default `TimeDomain=False`) the gradient was that of
+    the binned signal, which has no derivative with respect to the peak positions: for a
+    crystal 2pESEEM, dL/dA = [34.2, 0, -57.1] against central differences [38.3, 0, -49.9].
+    saffron now switches to the time-domain evolution for gradients with the product rule too.
+  - S > 1/2: the transition weights were detached, so dL/dD was wrong ([0.0004, 0.0004,
+    -0.0008] against [-0.0020, -0.0050, 0.0070]; with `ExciteWidth` 0.0002 against 0.07).
+  - `HStrain`, `T1`, `T2`, `gnscale` or a component `weight` as the only tensors that require
+    grad returned a NumPy array without a graph; the 3pESEEM `T2` factor was detached.
+  - Two identical nuclei (degenerate nuclear levels) gave NaN gradients.
+  All are now checked against central differences (1e-5 relative).
+- `saffron` for a spin system without nuclei returned an all-zero signal (but 4 pi with
+  `Opt.ProductRule=True`). It now returns the unmodulated echo, 1 per orientation and 4 pi for a
+  powder, for every ESEEM sequence, HYSCORE and custom sequences, in both the binned and the
+  `TimeDomain` mode. This is the limit of a vanishing hyperfine coupling. Mims ENDOR without
+  nuclei is still an empty spectrum.
+- `saffron` with a custom sequence (`Exp.Flip`/`Exp.Inc`) and `Opt.ProductRule=True` raised
+  `KeyError` (`TimeDomain=True`) or `UnboundLocalError` (binned). It now runs and gives the
+  full-space signal (to 1e-15 in the time-domain mode when there are no nucleus-nucleus couplings).
+- The frequency axes returned by `saffron` (`info['f']`, `info['f1']`, `info['f2']`) were half a
+  bin too low when the transformed length was odd (odd `Exp.nPoints` with an odd
+  `Opt.ZeroFillFactor`), so no point sat at 0 and every peak was read 1/(2 N dt) too low. They are
+  now the axis of `fftshift(fft(...))`, as in EasySpin's `fdaxis`. Even lengths are unchanged, bit
+  for bit; the spectrum `info['fd']` itself is unchanged in all cases.
+- **`esfit` no longer takes NaN for the best fit** (B182). One NaN or Inf in the data made every RMSD NaN: the start point
+  came back as the fit, with `success=True` for `'lm'`, `'swarm'`, `'genetic'`, `'montecarlo'`, `'grid'` and `'global'`.
+  `esfit` (and `fitstats`) now raise `ValueError` and name the first such point; remove or replace those points before
+  fitting. A model that returns NaN or Inf at some parameters (without raising) was ranked as the best point by `np.argmin`:
+  `'swarm'` and `'global'` returned a NaN fit ([1.81, 2.05] for a true [0.4, 1.1]) and `'grid'` and `'montecarlo'` could
+  return the start point, all with `success=True` and `n_failed_evals=0`. Such evaluations now count as failed, exactly like
+  a model that raises (RMSD 1e10, one warning, `FitResult.n_failed_evals`); the same fits now return [0.4006, 1.1002]. If
+  the model is not finite at the best point found (for example everywhere), `esfit` raises `ValueError` instead of
+  returning it. `'levmar'` and `'trf'` stop with `ValueError` at the first non-finite residual vector, as before.
+- **`'simplex'` no longer stops on a bound that is not a minimum** (B183). This is also what `method='auto'` uses for a
+  NumPy model. Parameters are clipped to the bounds, so the objective is flat beyond a bound, and a simplex that had
+  crossed it contracted onto a bound point and reported success: 3 of 200, 18 of 200 and 4 of 200 random starts in three
+  test problems (for example [0.70, 3.0] with RMSD 0.56 where the minimum is [0.7, 1.3] with RMSD 0). A run that ends on a
+  bound is now restarted from that point and the lower result is kept; all of those fits now reach a point where the RMSD
+  no longer falls into the box (0 of 600). Fits that end inside the bounds are bit-identical, with the same number of
+  evaluations (571 of 571 in those problems). A fit that ends on a bound costs about one more simplex run (64 to 405
+  evaluations more here); if the minimum really is on the bound, the result is the same point as before (75 of 81 such
+  fits; the other 6 had stopped at the wrong corner). `FitResult.message` reports the restarts.
+- **`fitstats` is right for `target='int'`/`'diff'` and for global fits** (B184). `profile_likelihood` and `mcmc` took the
+  minimized sum of squares as a chi-square of independent noise, which holds only for a single data set with
+  `target='fcn'`. Coverage of nominal 95 % intervals (derivative Lorentzian, position / width; Monte Carlo):
+
+  | | before | now |
+  |---|---|---|
+  | `profile_likelihood`, `'int'` (200 / 300 sets) | 0.35 / 0.02 | 0.95 / 0.97 |
+  | `profile_likelihood`, `'diff'` | 1.00 / 1.00 (unbounded) | 0.95 / 0.96 |
+  | `profile_likelihood`, global fit, equal lengths (100 / 300 sets) | 1.00 / 1.00 (unbounded) | 0.94 / 0.94 |
+  | `profile_likelihood`, global fit, unequal lengths | NumPy shape error | 0.95 / 0.96 |
+  | `residual_bootstrap`, global fit, equal lengths (100 sets) | 1.00 / 1.00 (16 x too wide) | 0.89 / 0.89 |
+  | `residual_bootstrap`, global fit, unequal lengths | NumPy shape error | 0.91 / 0.93 |
+  | `residual_bootstrap`, `'int'` (100 sets) | 0.99 / 0.99 | 0.98 / 0.95 |
+  | `mcmc`, `'int'` (40 / 60 sets) | 0.33 / 0.13 | 0.95 / 0.95 |
+  | `mcmc`, `'diff'` | 1.00 / 1.00 (4 to 6 x too wide) | 0.92 / 0.93 |
+  | `mcmc`, global fit, equal / unequal lengths (60 sets) | not measured (blocks read as one data set) / NumPy shape error | 0.95 / 0.90 and 0.97 / 0.97 |
+
+  (The standard error of these fractions is 0.013 at 300 sets, 0.02 at 100 and 0.03 at 60. For comparison, the plain
+  `'fcn'` single-spectrum case gives 0.94 / 0.94 for the profile and 0.94 / 0.92 for the bootstrap, before and after.)
+  A global fit is now passed to `fitstats` exactly as to `esfit` (the list of blocks, the same `FitOptions.weights`);
+  each block keeps its scale, baseline, weight and noise level. `profile_likelihood` calibrates the threshold of each
+  parameter with the sandwich covariance (new field `ProfileLikelihoodResult.calibration`); `residual_bootstrap`
+  resamples within each block; `mcmc` uses the likelihood of independent noise on `fit - data` with one variance per
+  block, so its posterior does not depend on `target` or the weights (it is centered on the `'fcn'` optimum, close to
+  but not equal to `pfit`), and its `sigma` argument now means the noise of `fit - data` (one value per block allowed;
+  `MCMCResult.sigma` is an array for a global fit). Handing a global-fit result to `fitstats` with a single array (or
+  the reverse) raises `ValueError`.
+- **`orca2torchspin`, ORCA 5 `_property.txt`: the isotope of the calculation was ignored (B186).** The file
+  states the isotope of every nucleus (`Isotope: 2` for deuterium, 15 for 15N, ...), and its A tensor and field
+  gradient are the ones ORCA calculated for that isotope. torchspin labeled the nucleus with the most abundant
+  isotope instead (`1H`, `14N`, `63Cu`), so a simulation used the right A values with the wrong nuclear spin and
+  the wrong nuclear Zeeman frequency, and Q was computed with the wrong quadrupole moment (for example 27 % too
+  large for 37Cl). The nucleus now carries the isotope of the file and Q uses that isotope's quadrupole moment,
+  as the main output and ORCA 6 readers already did. A values are not rescaled. Files of calculations with
+  ORCA's default isotopes give the same result as before.
+- **`orca2torchspin`, ORCA 5 scan `_property.txt`: every structure came out with S = 0 (B187).** Scan property
+  files have no `$ Calculation_Info` section, and the multiplicity then defaulted to 1 without a warning; a
+  simulation of the returned spin system was empty. The multiplicity is now read from the tensor sections
+  (`Spin multiplicity: 2`). A text file that states the multiplicity nowhere raises an error that says to pass
+  the new argument `multiplicity=`.
+- **`orca2torchspin`, old binary `.prop` files without a multiplicity record were silently read as S = 1/2
+  (B187).** For triplet O2 (`dioxygen_gD.prop`) this gave S = 1/2 together with a D tensor. The result is the
+  same as before, but there is now a warning that says so, and `orca2torchspin(file, multiplicity=3)` gives the
+  correct spin.
+- **`orca2torchspin`, main output with several jobs (`$new_job`): the jobs were mixed (B187).** Multiplicity and
+  charge came from the first job, geometry and tensors from the last. One job is read now: the last one by
+  default, with a warning, or the one chosen with the new argument `job=` (1-based). Several ORCA runs appended
+  to one file (a restarted batch job) are handled the same way: the last run is read, with a warning.
+- `orca2torchspin` warns when a file names an isotope that torchspin does not know as a magnetic isotope, or a
+  nuclear spin that contradicts the isotope, instead of silently relabeling the nucleus.
+- **Perturbation theory with a non-symmetric full hyperfine matrix** (`resfields_perturb`,
+  `resfields_perturb_batch`, `resfreqs_perturb`, `endorfrq_perturb`, and `pepper` with
+  `Method='perturb*'`). A full `Sys.A` means S·A·I, but these solvers used it as its transpose.
+  15N with a non-symmetric A: line positions were 0.105 mT off (now 0.0001 mT), ENDOR frequencies
+  6.5 MHz off (now 0.0001 MHz), and the `pepper(Method='perturb')` powder spectrum was 9.9 % of
+  its maximum away from `Method='matrix'` (now 0.06 %). A symmetric A, and A given as principal
+  values with `AFrame`, are unchanged. (B190, R1-6)
+- **`resfields_perturb` / `resfields_perturb_batch`, second order with a zero-field splitting.**
+  One invariant used tr(D²) where |D·u|² belongs, so second order was less accurate than first
+  order for every S > 1/2 with D (S = 5/2, D = [−30 −50 80] MHz at 9.5 GHz: 0.85 mT off, now
+  0.006 mT). `pepper` and `salt` are not affected: they use the matrix solver for S > 1/2 with D.
+  (found while rechecking B190)
+- **`resfreqs_perturb`, second order with D and a hyperfine coupling.** The D–A cross term had
+  the wrong sign (S = 3/2 with 63Cu: 7.9 MHz off, now 0.06 MHz). (found while rechecking B190)
+- **`endorfrq_perturb`, second order.** (1) For a strongly coupled nucleus the D–A cross term and
+  the quadrupole terms had the wrong sign relative to the hyperfine terms in the mS < 0 manifolds
+  (S = 3/2 with D and 1H A = 60–90 MHz: 0.84 MHz off, worse than first order; now 0.06 MHz).
+  (2) The second-order quadrupole term used tr(Q)², which is zero, instead of tr(Q²) (14N with
+  Q ≈ 1 MHz: 0.03–0.06 MHz off, now 0.002–0.006 MHz; a 55Mn case 15.7 MHz, now 0.66 MHz).
+  EasySpin has both; see KNOWN_LIMITATIONS.md. Systems without Q, D or a non-symmetric A are
+  unchanged. (B190, P15)
+- **`resfreqs_matrix` with `Exp.Temperature`** divided the intensities by the number of nuclear
+  states a second time (63Cu: 4 times too small, 0.0421 instead of 0.1683 at 300 K). Without a
+  temperature, and in `resfreqs_batch` and `pepper`, nothing changes. (B190, R1-7)
+- **Perturbation theory in parallel mode** returned an all-zero spectrum without a message
+  (`resfields_perturb`, `resfields_perturb_batch`, `pepper(Method='perturb*')` with
+  `Mode='parallel'`). It now raises a `ValueError` that points to `Method='matrix'`. (B190, R1-7)
+- **`resfreqs_perturb`** ignored `Exp.Temperature` and the excitation mode. It now raises a
+  `ValueError` for a temperature or a non-perpendicular mode and points to `resfreqs_matrix`.
+  (B190, R1-7)
+- **`Exp.Ordering` given as a function of all three angles.** Facet centers were wrong where the
+  powder grid wraps from φ = 2π to 0 and at the pole. A distribution peaked along the molecular
+  x axis at `GridSize=[19, 4]`: 1.2 % of the maximum off, now 0.2 %. A numeric `Ordering` (λ) and
+  functions of β alone are unchanged bit for bit. (B190, R1-8)
+- **`rotmat2axi`** returned the z axis for a rotation by π about any axis in the yz plane (for
+  example about y). (B190, R2-11)
+- **`mdload` side-chain dihedral angles** (`MD['dihedrals']`) had the sign opposite to the IUPAC
+  convention and to EasySpin (+60° was returned as −60°). (B190, R2-11)
+- **`datasmooth(y, m, 'savgol', deriv=d)`** returned the derivative divided by d! (half the second
+  derivative: x² gave 1 instead of 2). The result is now the d-th derivative per point spacing.
+  `deriv=0` and `deriv=1` are unchanged. EasySpin returns the smaller value; see
+  KNOWN_LIMITATIONS.md. (B190, R2-11)
+- **`spherharm(L, M, theta, phi, kind='r')`** had the wrong sign for odd M (it kept the
+  Condon–Shortley phase that real harmonics do not have). Complex harmonics are unchanged.
+  (B190, R2-11)
+- **`resonator`** assumed that the time axis starts at zero. A Gaussian pulse on an axis starting
+  at 0.1 µs came out with peak 1.255 instead of 0.968. The output time axis now starts at
+  `t0[0]`; for an axis starting at 0 nothing changes. (B190, P18)
+- **`eprsave` refused nothing: a non-uniform x axis was written as a linear one (B190).** The BES3T
+  file stores only the first value, the width and the number of points, so for
+  `x = np.geomspace(1, 1000, 50)` the point at 33.9 was read back as 510.7. `eprsave` now raises
+  `ValueError` for an axis that is not uniformly spaced (to within 0.1 % of a step) and says how to
+  interpolate onto a uniform axis. No file is written in that case.
+- **`eprsave(params=...)` with the parameters of a 2D file wrote a file that could not be read
+  (B190).** `YPTS` and the other second-axis entries were carried into the 1D file, and `eprload`
+  then failed with "cannot reshape array of size 400 into shape (400,400)". The `Y*`/`Z*` axis
+  entries are now left out; all other parameters are kept.
+- **`eprload('name.exp')` now works (B190).** `.exp` was documented as an input but raised
+  "Unsupported file extension". It loads the SpecMan `.d01` (or ESE `.d00`) file next to it.
+- **A SpecMan `.d01` without its `.exp` now warns (B190).** It used to return the point index
+  0, 1, 2, ... as the x axis and empty parameters without a word.
+- **Multi-dimensional `.eco` and `.d00` files are arranged as in EasySpin, and `eprload` warns
+  (B190).** torchspin filled 2D arrays of these two old ETH/Weizmann formats row by row; EasySpin
+  fills them column by column (first index fastest). torchspin now does the same. Neither order
+  has been checked against a real 2D file (none is available and the formats are undocumented),
+  so reading one gives a warning that names the alternative. One-dimensional files are unchanged.
+- **`fieldmod(B, spc, ModAmp, harmonic=0)` returned half the spectrum plus an offset (B190).** For
+  a unit Gaussian and a small modulation amplitude: maximum 0.511 and 0.011 in the wings, where
+  the answer is 1 and 0. It now returns the spectrum averaged over the modulation cycle (the
+  modulation-broadened absorption). EasySpin has the same defect; see `KNOWN_LIMITATIONS.md`.
+  The same fix is in `fieldmod_t`.
+- **`fieldmod` kept one negative-frequency FFT bin that EasySpin zeroes (B190).** Off-by-one index.
+  Simulated spectra with `ModAmp` change by 3e-16 to 2e-7 of their maximum (measured for `pepper`
+  and `chili`); for a noisy trace passed to `fieldmod`
+  directly it was 0.2 % (first harmonic) to 0.8 % (second harmonic) of the maximum.
+- **`mlpsvd(method2d='stack')` gave wrong poles (B190).** For two decays with common poles
+  (damping 5 and 8, no noise): `'ss'` returned 6.27 and 7.41, `'tls'` 5.11 and 1.03, and `'kt'`
+  raised. All three methods now return 5 and 8. EasySpin has the same defect.
+- **`estimate_parameters` returned the first three peaks as the g values (B190).** For a rhombic
+  spectrum with g = [2.15, 2.05, 1.95] it returned [2.150, 2.141, 2.052]; it now returns
+  [2.150, 2.052, 1.958] (one value per feature).
+- **`rescaledata(mode='lsq')`: the documentation now says what is computed (B190).** As in
+  EasySpin, the reference is fitted to the data and the scale is the inverse of that factor; it
+  is not the scale that minimizes `|a·y − yref|²`, as the docstring said. For noisy data the two
+  differ (0.524 against 0.248 where the true scale is 0.5) and the EasySpin choice is the better
+  one. The numbers returned did not change.
+- **Looping transitions lose intensity** (KNOWN_LIMITATIONS.md, new section). Facets with a knot
+  where the transition does not resonate are dropped. S = 2, D = 6000, E = 600 MHz at 9.5 GHz
+  keeps 0.898 of the integrated intensity at `GridSize=[19, 4]`, 0.924 at `[31, 4]`, 0.940 at
+  `[61, 4]` and 0.969 at `[181, 1]`; S = 5/2, D = 4000, E = 400 MHz keeps 0.941 to 0.986; S = 1
+  and S = 3/2 examples lose less than 0.3 %. Not fixed. (B190, R1-9)
+
+### Added
+
+- `orca2torchspin(filename, multiplicity=..., job=...)`: keyword-only arguments, for files that do not state the
+  multiplicity and for main outputs with several jobs. A `multiplicity` that contradicts the file raises.
 
 ## [1.1.0] — 2026-12-27
 

@@ -2535,7 +2535,7 @@ torchspin's matrix path is not the slower of the two.
 
 ## Test counts (2026-12-28, after 1.1.0)
 
-`pytest --collect-only -q torchspin/tests` collects **7325 tests** (it was 2666
+`pytest --collect-only -q torchspin/tests` collects **7702 tests** (it was 2666
 at v0.3.0, the last time this section was updated).  The suite is not summarized
 here as pass/xfail/skip totals any more, because those depend on the machine
 (CUDA, optional packages, `TORCHSPIN_RUN_EXPENSIVE`, the stored EasySpin
