@@ -90,12 +90,26 @@ class TestPhysics:
         assert np.all(np.abs(Mz - 1.0) < 0.1)
 
     def test_larger_b1_saturates(self):
-        """Larger B1 → more saturation → smaller peak My."""
-        _, _, My_weak, _ = _default_call(B1=0.001)
-        _, _, My_strong, _ = _default_call(B1=1.0)
-        # Large B1 saturates; |My| should still be nonzero but behavior varies
-        # Just check both produce output without errors
-        assert My_weak is not None and My_strong is not None
+        """Larger B1 → more saturation → smaller peak My, and Mz collapses.
+
+        Without modulation the steady state on resonance is
+        My = γB1·T2/(1+s), Mz = 1/(1+s), with s = (γB1)²·T1·T2
+        (s = 0.31 at B1 = 0.001 mT, 3.1e5 at B1 = 1 mT).
+        """
+        from torchspin.constants import BMAGN, PLANCK
+        gamma = 2 * math.pi * 2.0 * BMAGN / PLANCK * 1e-9       # rad/µs/mT
+        for B1 in (0.001, 1.0):                                  # modAmp → 0: analytic
+            _, _, My, Mz = _default_call(B1=B1, modAmp=1e-6)
+            s = (gamma * B1) ** 2 * 10.0 * 1.0
+            np.testing.assert_allclose(My, gamma * B1 * 1.0 / (1 + s), rtol=1e-4)
+            np.testing.assert_allclose(Mz, 1 / (1 + s), rtol=1e-4)
+        _, _, My_weak, Mz_weak = _default_call(B1=0.001)
+        _, _, My_strong, Mz_strong = _default_call(B1=1.0)
+        # 1000 times the B1 gives 1/100 of the peak absorption (0.061 → 5.9e-4) ...
+        assert np.max(np.abs(My_strong)) < 0.05 * np.max(np.abs(My_weak))
+        # ... because the spins are saturated over the whole modulation cycle
+        assert np.max(np.abs(Mz_strong)) < 0.01                  # 0.005
+        assert np.min(Mz_weak) > 0.9                             # 0.99
 
     def test_shorter_t2_broader(self):
         """Shorter T2 → more broadening → smaller peak signal at resonance."""

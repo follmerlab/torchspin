@@ -140,7 +140,10 @@ def estimate_parameters(
             
             # Try to identify principal g-values
             # Look for cluster of peaks (from hyperfine) vs separate features
-            g_diff = np.diff(g_sorted)
+            # Gaps between neighbors.  g_sorted is descending, so np.diff is
+            # negative: without abs() the threshold below was negative and the
+            # first three peaks were taken whatever their spacing (B190).
+            g_diff = np.abs(np.diff(g_sorted))
             
             # Find large gaps (indicating different g-values)
             gap_threshold = np.median(g_diff) * 2 if len(g_diff) > 2 else 0.05

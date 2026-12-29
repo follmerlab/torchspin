@@ -188,20 +188,58 @@ class TestGarlicFastMotion:
         spectra with the same number of lines (3 for 14N) but possibly
         different linewidths.  Both should be non-zero within the range.
         """
+        from scipy.signal import find_peaks
+
         sys_iso = _nitroxide_sys()
         sys_iso.tcorr = 0.0
+        sys_iso.lw = [0.0, 0.02]         # Lorentzian FWHM 0.02 mT, the same for all lines
         sys_fast = _nitroxide_sys()
         sys_fast.tcorr = 1e-10
 
-        exp = _nitroxide_exp()
+        # The fast-motion lines are 0.014 to 0.039 mT wide: resolve them (0.7 µT steps).
+        exp = Experiment(mwFreq=9.5, Range=[335.5, 341.0], nPoints=8192, Harmonic=1)
         opt = Options(Verbosity=0)
 
-        _, spec_iso = garlic(sys_iso, exp, opt)
+        B, spec_iso = garlic(sys_iso, exp, opt)
         _, spec_fast = garlic(sys_fast, exp, opt)
+        B = B.numpy()
+        dB = B[1] - B[0]
 
-        # Both have content
-        assert spec_iso.abs().max() > 0
-        assert spec_fast.abs().max() > 0
+        def lines(spec):
+            """(center, peak-to-peak width, peak-to-peak height) of each derivative line."""
+            y = spec.detach().numpy()
+            hi, _ = find_peaks(y, height=0.02 * y.max())
+            lo, _ = find_peaks(-y, height=0.02 * y.max())
+            assert len(hi) == len(lo) == 3, (B[hi], B[lo])
+            return (B[hi] + B[lo]) / 2, B[lo] - B[hi], y[hi] - y[lo]
+
+        c_iso, w_iso, h_iso = lines(spec_iso)
+        c_fast, w_fast, h_fast = lines(spec_fast)
+
+        # Same three line positions (the isotropic g and A do not depend on tcorr)
+        np.testing.assert_allclose(c_fast, c_iso, atol=3 * dB)
+        # Isotropic limit: three equal Lorentzians, peak-to-peak width FWHM/sqrt(3)
+        np.testing.assert_allclose(w_iso, 0.02 / math.sqrt(3), atol=1.5 * dB)
+        np.testing.assert_allclose(h_iso, h_iso.mean(), rtol=0.02)
+        # Fast motion: Lorentzians with the Kivelson widths A + B·mI + C·mI², the
+        # high-field line (mI = -1) the broadest (0.0142, 0.0160, 0.0387 mT FWHM)
+        lw, mI = fastmotion(_nitroxide_sys(), float(B.mean()), 1e-10)
+        lw_by_field = lw[np.argsort(-mI.ravel())]            # mI = +1 is at low field (A > 0)
+        np.testing.assert_allclose(w_fast * math.sqrt(3), lw_by_field, rtol=0.07, atol=1.5 * dB)
+        assert w_fast[2] > 2 * w_fast[0] and w_fast[2] > 2 * w_fast[1]
+        assert h_fast[2] < 0.25 * h_fast[0] and h_fast[2] < 0.25 * h_fast[1]
+        # The lines only broaden: each keeps its intensity (integrated absorption
+        # between the midpoints to its neighbors; Lorentzian tails cost < 2 %) ...
+        def intensities(spec, centers):
+            absorption = np.cumsum(spec.detach().numpy()) * dB
+            edges = [B[0], (centers[0] + centers[1]) / 2, (centers[1] + centers[2]) / 2, B[-1] + dB]
+            return np.array([absorption[(B >= a) & (B < b)].sum() * dB for a, b in zip(edges, edges[1:])])
+
+        I_iso, I_fast = intensities(spec_iso, c_iso), intensities(spec_fast, c_iso)
+        np.testing.assert_allclose(I_iso, I_iso.mean(), rtol=0.02)
+        np.testing.assert_allclose(I_fast, I_iso, rtol=0.04)
+        # ... and so does the whole spectrum (double integral)
+        assert I_fast.sum() == pytest.approx(I_iso.sum(), rel=0.02)
 
     def test_tcorr_broadens_lines(self):
         """
