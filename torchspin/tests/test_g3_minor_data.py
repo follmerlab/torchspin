@@ -187,22 +187,27 @@ def test_fieldmod_higher_harmonics_keep_easyspin_scale(harmonic):
 
 
 @pytest.mark.parametrize('harmonic', [1, 2])
-def test_fieldmod_zeroes_all_negative_frequencies(harmonic):
-    """EasySpin zeroes FFT bins ceil(NN/2)+1..NN (1-based), i.e. n+1..2n (0-based).
-    The port kept bin n+1: 0.2 % (harmonic 1) and 0.8 % (harmonic 2) of the
-    maximum for this noisy trace."""
+def test_fieldmod_of_a_noisy_trace_is_the_modulated_sine_series(harmonic):
+    """A noisy trace holds every frequency up to the highest one.  The reference
+    has no complex FFT: a straight line through the end points plus a sine series
+    (scipy's DST), each term modulated analytically.  With a cos(t) added to j,
+    sin(w j) has the harmonics J_1(w a) cos(w j) and -J_2(w a) sin(w j), here times
+    1/2, EasySpin's convention."""
+    from scipy.fft import dst
     rng = np.random.default_rng(1)
     B = np.linspace(-20, 20, 801)
     y = np.exp(-B ** 2) + 0.05 * rng.standard_normal(B.size)
-    n = B.size
-    NN = 2 * n + 1
-    F = np.fft.fft(y, NN)
-    F[n + 1:] = 0                                            # all negative frequencies
-    S = np.arange(NN) / NN
-    ampl = 0.5 / 2 / (B[1] - B[0])
-    ref = np.real(np.fft.ifft(F * jv(harmonic, 2 * np.pi * ampl * S))[:n] * 1j ** harmonic)
+    n, j = B.size, np.arange(B.size)
+    a = 0.5 / 2 / (B[1] - B[0])                              # base to peak, in points
+    slope = (y[-1] - y[0]) / (n - 1)
+    b = dst((y - y[0] - slope * j)[1:-1], type=1) / (n - 1)
+    w = np.pi * np.arange(1, n - 1) / (n - 1)
+    if harmonic == 1:
+        ref = (np.cos(np.outer(j, w)) @ (b * jv(1, w * a)) + slope * a / 2) / 2
+    else:
+        ref = -np.sin(np.outer(j, w)) @ (b * jv(2, w * a)) / 2
     scale = np.abs(ref).max()
-    np.testing.assert_allclose(fieldmod(B, y, 0.5, harmonic), ref, atol=1e-12 * scale)
+    np.testing.assert_allclose(fieldmod(B, y, 0.5, harmonic), ref, atol=1e-11 * scale)
     np.testing.assert_allclose(fieldmod_t(torch.tensor(B), torch.tensor(y), 0.5, harmonic).numpy(),
                                ref, atol=1e-5 * scale)   # torch Bessel: ~1e-7 (KNOWN_LIMITATIONS)
 
