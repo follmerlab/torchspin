@@ -165,7 +165,7 @@ def isotopologues(sys, n=None, abund=None, rel_threshold: float = DEFAULT_ISO_CU
                                                             and isinstance(abund[0], (list, tuple, np.ndarray))):
             abund = [abund]
         sys = SpinSystem(S=[0.5], Nucs=nuc_list, n=n_list, Abund=None if abund is None else list(abund))
-    from .spinsystem import _replace
+    from .spinsystem import _MOSSBAUER_FIELDS, _replace
     if rel_threshold is None:
         rel_threshold = DEFAULT_ISO_CUTOFF
     nucs = list(sys.Nucs)
@@ -271,6 +271,7 @@ def isotopologues(sys, n=None, abund=None, rel_threshold: float = DEFAULT_ISO_CU
                 if g['gnscale'] is not None:
                     gs_.append(g['gnscale'])
         kw = dict(Nucs=nucs_, n=n_ if nucs_ else None, Abund=None, A_=None,   # A_ already folded into A
+                  **{name: None for name in _MOSSBAUER_FIELDS},               # one row per entry of Nucs, not used in EPR
                   weight=base_weight * float(ab_tot))
         if nucs_:
             kw['A'] = _cat(A_, A)

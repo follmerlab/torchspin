@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from torchspin.dataproc import _bessel_j01, _besselj_t, fieldmod_t
+from torchspin.dataproc import _bessel_j01, _besselj_t, fieldmod, fieldmod_t
 from torchspin.experiment import Experiment, Options
 from torchspin.pepper import pepper
 from torchspin.pepper_autograd import pepper_autograd
@@ -163,49 +163,60 @@ def test_besselj_order_limit():
         fieldmod_t(torch.linspace(0.0, 1.0, 11, dtype=F64), torch.ones(11, dtype=F64), 0.2, 31)
 
 
-def test_fieldmod_t_harmonic3_gradient_vs_converged_central_differences():
-    """Harmonic 3 (reachable only by calling fieldmod_t directly; pepper caps
-    Harmonic at 2).  The kernel argument runs 0-22, across x = 3.  Measured
-    (torch 2.10 and 2.15), five-point CD of fieldmod_t at h = 1e-3, 3e-4, 1e-4:
-    -3.2705542042e-4 for all three (spread 1e-10 relative); autograd
-    -3.2705543431e-4, 4.2e-8 relative from them (CD differentiates torch's own
-    J_0/J_1 forward values, the autograd backward the exact identities; against
-    CD of the scipy-based dataproc.fieldmod autograd is 1.9e-9 off).  Main: the
-    CD did not converge (-3.27055385e-4, -3.27055403e-4, -3.27055674e-4,
-    -3.27060250e-4 at h = 1e-5)."""
-    B = torch.linspace(330.0, 350.0, 401, dtype=F64)
-    spc = torch.exp(-((B - 339.0) / 0.6) ** 2) + 0.5 * torch.exp(-((B - 343.0) / 0.4) ** 2)
-    w = torch.cos(B / 3.0)
-
-    def f(m):
-        return (w * fieldmod_t(B, spc, m, 3)).sum()
-
-    m = torch.tensor(0.7, dtype=F64, requires_grad=True)
-    (g,) = torch.autograd.grad(f(m), m)
-    cds = []
-    with torch.no_grad():
-        for h in (1e-3, 3e-4, 1e-4):
-            cds.append(float((8 * (f(m + h) - f(m - h)) - (f(m + 2 * h) - f(m - 2 * h))) / (12 * h)))
-    assert max(cds) - min(cds) <= 1e-8 * abs(cds[-1]), cds   # converged
-    assert abs(float(g) - cds[-1]) <= 2e-7 * abs(cds[-1]), (float(g), cds)
-
-
-# Harmonic 1-2 (pepper_autograd's range); Harmonic 3 above.
-@pytest.mark.parametrize('H', [1, 2])
+@pytest.mark.parametrize('H', [1, 2, 3])
 def test_fieldmod_t_gradient_vs_central_differences(H):
+    """Five-point differences of the SciPy-based ``fieldmod``: torch's own J_0/J_1 are accurate to
+    about 1e-7 only, and differences of ``fieldmod_t`` show it (2e-8 of the gradient).  Harmonic 3
+    is reachable only by calling fieldmod_t directly; its kernel argument crosses x = 3."""
     B = torch.linspace(330.0, 350.0, 401, dtype=F64)
     spc = torch.exp(-((B - 339.0) / 0.6) ** 2) + 0.5 * torch.exp(-((B - 343.0) / 0.4) ** 2)
     w = torch.cos(B / 3.0)
-
-    def f(m):
-        return (w * fieldmod_t(B, spc, m, H)).sum()
-
     m = torch.tensor(0.7, dtype=F64, requires_grad=True)
-    (g,) = torch.autograd.grad(f(m), m)
+    (g,) = torch.autograd.grad((w * fieldmod_t(B, spc, m, H)).sum(), m)
+
+    def f(a):
+        return float((w.numpy() * fieldmod(B.numpy(), spc.numpy(), a, H)).sum())
     h = 1e-3
-    with torch.no_grad():
-        cd = (8 * (f(m + h) - f(m - h)) - (f(m + 2 * h) - f(m - 2 * h))) / (12 * h)
-    assert abs(float(g) - float(cd)) <= 1e-8 * abs(float(cd))
+    cd = (8 * (f(0.7 + h) - f(0.7 - h)) - (f(0.7 + 2 * h) - f(0.7 - 2 * h))) / (12 * h)
+    assert abs(float(g) - cd) <= 1e-8 * abs(cd)
+
+
+# ---------------------------------------------------------------------------
+# Spectra that do not end at zero
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize('H', [1, 2])
+def test_no_ringing_where_the_axis_ends_inside_the_spectrum(H):
+    """The part of the axis equals the same part of a wide axis, except within the modulation
+    amplitude of the ends."""
+    B = np.linspace(300.0, 380.0, 1601)
+    y = np.exp(-((B - 339.0) / 3.0) ** 2) + 1 / (1 + ((B - 345.0) / 2.0) ** 2)
+    part = slice(700, 860)                                   # 335 to 343 mT
+    wide = fieldmod(B, y, 0.5, H)[part]
+    for cut in (fieldmod(B[part], y[part], 0.5, H), fieldmod_t(B[part], torch.tensor(y[part]), 0.5, H).numpy()):
+        inside = slice(12, -12)
+        assert np.abs(cut - wide)[inside].max() < 2e-3 * np.abs(wide).max()
+        if H == 1:                                           # the ends themselves: 0.079 measured
+            assert np.abs(cut - wide).max() < 0.1 * np.abs(wide).max()
+
+
+def test_straight_line_is_modulated_exactly():
+    B = np.linspace(300.0, 310.0, 101)
+    assert np.allclose(fieldmod(B, 2.0 + 3.0 * B, 0.4, 1), 0.4 / 8 * 3.0, rtol=1e-9)
+    assert np.allclose(fieldmod(B, 2.0 + 3.0 * B, 0.4, 2), 0.0, atol=1e-9)
+
+
+def test_pepper_with_modamp_and_a_range_that_ends_inside_the_spectrum():
+    """pepper leaves out lines beyond the range, so the last line width is wrong with or without
+    modulation (0.35 of the maximum here); modulation must not add to it or carry it inward."""
+    s = SpinSystem(S=0.5, g=[2.0, 2.05, 2.1], lw=1.0)
+
+    def error(**kw):
+        wide, cut = (pepper(s, Experiment(mwFreq=9.5, Range=r, nPoints=n, **kw), Options(GridSize=[31, 4]))[1].numpy()
+                     for r, n in (([300.0, 360.0], 1201), ([300.0, 330.0], 601)))
+        return np.abs(cut - wide[:601]) / np.abs(wide).max()
+    plain, mod = error(), error(ModAmp=0.5)
+    assert mod.max() < 1.1 * plain.max()
+    assert mod[:-40].max() < 1e-3                            # more than 2 mT from the end
 
 
 # ---------------------------------------------------------------------------

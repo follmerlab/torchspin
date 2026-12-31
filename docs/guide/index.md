@@ -15,6 +15,7 @@ full list of parameters of a function or class, follow the links to the
 | [ENDOR and pulse EPR](endor_pulse.md) | ENDOR spectra with `salt`, pulse experiments with `saffron` |
 | [Fitting spectra](fitting.md) | fit simulation parameters to measured data with `esfit` |
 | [Gradients and differentiable simulation](gradients.md) | get derivatives of spectra, use a GPU |
+| [Mössbauer spectra](mossbauer.md) | simulate <sup>57</sup>Fe Mössbauer spectra and fit them together with EPR |
 | [Ligand-field tools](ligand_field.md) | go from a ligand-field model to g values, magnetometry and spectra |
 
 Units throughout: energies and couplings in MHz, magnetic fields in mT,
@@ -31,6 +32,7 @@ powder
 grid
 solution
 endor_pulse
+mossbauer
 fitting
 gradients
 ligand_field
