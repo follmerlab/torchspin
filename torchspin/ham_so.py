@@ -26,6 +26,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.spinops import sop
 from torchspin.spinsystem import SpinSystem
 
@@ -62,7 +63,7 @@ def ham_so(
     if sys.nL == 0 or sys.soc is None:
         return H
 
-    if torch.all(sys.soc == 0):
+    if absent(sys.soc):
         return H
 
     n_electrons = sys.nElectrons
@@ -83,7 +84,7 @@ def ham_so(
 
         # Get soc coefficients for this electron
         soc_row = sys.soc[iS_0based]
-        if torch.all(soc_row == 0):
+        if absent(soc_row):
             continue
 
         # Skip if corresponding OAM is zero
@@ -103,8 +104,8 @@ def ham_so(
         n_orders = soc_row.shape[0]
         SL_power = SL  # (S·L)^1
         for order in range(n_orders):
-            coeff = soc_row[order].item()
-            if coeff == 0:
+            coeff = soc_row[order].to(dtype=dtype, device=device)
+            if absent(coeff):
                 if order < n_orders - 1:
                     SL_power = SL_power @ SL
                 continue

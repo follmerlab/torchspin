@@ -33,8 +33,10 @@ from typing import Optional
 
 import numpy as np
 import torch
+
 from scipy.special import lpmv
 
+from torchspin._coupling import absent
 from torchspin.angmom import wigner3j
 from torchspin.rotutils import vec2ang
 from torchspin.stev import stev
@@ -428,7 +430,7 @@ def _ham_orders_present(sys: SpinSystem) -> set:
     if sys.Ham is None:
         return out
     for key, val in sys.Ham.items():
-        if val is not None and bool(torch.any(torch.as_tensor(val) != 0)):
+        if not absent(val):
             out.add(int(key[0]))
     return out
 
@@ -528,7 +530,7 @@ def ham_linear_g(sys: SpinSystem, e: int) -> Optional[torch.Tensor]:
         v = torch.as_tensor(val, dtype=torch.float64)
         if v.ndim == 1:
             v = v.unsqueeze(0)
-        if e < v.shape[0] and bool(torch.any(v[e] != 0)):
+        if e < v.shape[0] and not absent(v[e]):
             sub[k] = v[e:e + 1]
     if not sub:
         return None

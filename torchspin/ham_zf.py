@@ -25,6 +25,7 @@ from typing import Optional
 import numpy as np
 import torch
 
+from torchspin._coupling import absent
 from torchspin.rotations import erot
 from torchspin.spinops import sop
 from torchspin.spinsystem import SpinSystem
@@ -81,7 +82,7 @@ def ham_zf(
             else:
                 D = torch.diag(sys.D[i0, :]).double().to(device=device)  # (3,3) diagonal
 
-            if not D.any():
+            if absent(D):
                 continue
 
             # Rotate D into molecular frame
@@ -122,7 +123,7 @@ def ham_zf(
                 i0 = i - 1  # 0-based
                 Bk_M = Bk[i0, :]  # coefficients for this electron
 
-                if not Bk_M.any():  # skip if all zero
+                if absent(Bk_M):
                     continue
 
                 # Frame rotation (Sys.BFrame): transform the Stevens
@@ -164,10 +165,10 @@ def ham_zf(
 
                 for iq, q in enumerate(q_vals):
                     coeff = Bk_M[iq]
-                    if coeff == 0 and not coeff.requires_grad:
+                    if absent(coeff):
                         continue
                     O_kq = stev(all_spins, k_actual, q, i, dtype=dtype)
-                    H = H + coeff.to(dtype) * O_kq
+                    H = H + coeff.to(dtype=dtype, device=device) * O_kq.to(device)
 
     # Hermitianise (guards against small imaginary noise on diagonal)
     H = (H + H.conj().T) / 2
