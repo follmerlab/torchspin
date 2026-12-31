@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from torchspin._linalg import eigh as _eigh, line_positions
 from torchspin.ham import ham
 from torchspin.ham_nz import ham_nz
 from torchspin.spinsystem import SpinSystem
@@ -187,13 +188,13 @@ def endorfrq(
 
     # ── Step 4: Diagonalize H at B_field ──────────────────────────────────
     H_B = H0 - float(B_field) * muzL
-    E, V = torch.linalg.eigh(H_B)   # eigenvalues ascending, columns = eigvecs
+    E, V = _eigh(H_B)               # eigenvalues ascending, columns = eigvecs
 
     # ── Step 5: Positions and intensities of the selected pairs ───────────
     # (EasySpin returns them at every orientation, inside the range or not.)
-    freqs_t = (E[pairs_j_t] - E[pairs_i_t]).abs()
-    me_x = (V[:, pairs_i_t].conj() * (op_x @ V[:, pairs_j_t])).sum(dim=0)
-    me_y = (V[:, pairs_i_t].conj() * (op_y @ V[:, pairs_j_t])).sum(dim=0)
+    me_x, me_y = (V.conj().T @ op @ V for op in (op_x, op_y))
+    freqs_t = line_positions(H_B, E, V, [me_x, me_y])[pairs_i_t, pairs_j_t].abs()
+    me_x, me_y = me_x[pairs_i_t, pairs_j_t], me_y[pairs_i_t, pairs_j_t]
     intens_t = ((me_x.abs() ** 2 + me_y.abs() ** 2) / 2.0).real
 
     # Sort by frequency (ascending)
@@ -240,7 +241,6 @@ def _tps_rates(ops: tuple, field_mT: float, grid_symm: str = TPS_GRID_SYMM,
     Also returns the minimum and maximum of ``|E_u - E_v|`` over the grid.
     Detached (the selection is discrete); float64 ``(n, n)`` CPU tensors.
     """
-    from torchspin._linalg import eigh as _eigh
     from torchspin.sphgrid import sphgrid
     H0, mux, muy, muz, snmux, snmuy, snmuz = (t.detach() for t in ops)
     dev = H0.device

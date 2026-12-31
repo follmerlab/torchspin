@@ -25,7 +25,7 @@ from typing import Optional
 import torch
 
 from torchspin import _native
-from torchspin._linalg import eigh
+from torchspin._linalg import _same_level, eigh, fixed_level_bases, line_shifts
 from torchspin.experiment import Experiment, Options
 from torchspin.spinsystem import SpinSystem
 
@@ -396,6 +396,20 @@ def resfields_batch(
             out = out + (v @ hoH.transpose(-1, -2) if v.ndim == 3 else (hoH @ v.unsqueeze(-1)).squeeze(-1))
         return out
 
+    def _level_shifts(same, V, Bv, mv, ii, jj):
+        """:func:`torchspin._linalg.line_shifts` of the lines (i, j) at fixed field."""
+        from torchspin.excitation import excitation_geometry, exp_mw_mode
+        geom = excitation_geometry(exp_mw_mode(exp))
+        Vr, Vh = V.transpose(-1, -2), V.conj().transpose(-1, -2)
+        Y = _H_apply(Vr, Bv, mv)                                        # rows = H v
+        X = (same - torch.eye(dim, dtype=same.dtype, device=same.device)) * (Vh @ (Y - Y.detach()).transpose(-1, -2))
+        ops = [Vh @ op @ V for op in _mu_d]
+        along = Vh @ _muzL_apply(Vr, mv, _mu_d).transpose(-1, -2)
+        x2 = geom.xi1 ** 2 if geom.kind == 'linear' else (1.0 - geom.xik ** 2) / 2.0
+        ci, cj = line_shifts(X, same, [(1.0 - x2, m) for m in ops] + [(3.0 * x2 - 1.0, along)])
+        r = torch.arange(ii.numel(), device=ii.device)
+        return ci[r, ii, jj], cj[r, ii, jj]
+
     def _on_graph(Bv, B_new, mv, ii, jj, E, V, vi, vj, Zi, Zj, fd, all_levels):
         """Graph-connected resonance field, energies and transition eigenvectors at
         the candidate diagonalization (B14).  Values are those of the detached
@@ -407,7 +421,20 @@ def resfields_batch(
         gets no derivative."""
         Yi = _H_apply(vi, Bv, mv); Yi = Yi - Yi.detach()            # ∂H/∂θ v_i (value 0)
         Yj = _H_apply(vj, Bv, mv); Yj = Yj - Yj.detach()
-        df = (vj.conj() * Yj).sum(-1).real - (vi.conj() * Yi).sum(-1).real
+        dEi, dEj = (vi.conj() * Yi).sum(-1).real, (vj.conj() * Yj).sum(-1).real
+        # lines of degenerate levels: what the single states lack (torchspin._linalg)
+        r = torch.arange(E.shape[0], device=E.device)
+        same = _same_level(E)
+        near = same[r, ii], same[r, jj]                                 # (K, dim)
+        deg = torch.where((near[0].sum(-1) > 1) | (near[1].sum(-1) > 1))[0]
+        extra = None
+        if deg.numel():
+            ci, cj = _level_shifts(same[deg].to(E.dtype), V[deg], Bv[deg], mv[deg], ii[deg], jj[deg])
+            extra = [(near[0], ii, torch.zeros_like(dEi).index_put((deg,), ci)),
+                     (near[1], jj, torch.zeros_like(dEj).index_put((deg,), cj))]
+        df = dEj - dEi
+        if extra is not None:
+            df = df + extra[1][2] - extra[0][2]
         ok = fd.abs() > 1e-12
         dB = -torch.where(ok, df / torch.where(ok, fd, torch.ones_like(fd)), torch.zeros_like(df))
         Xi = Yi + dB.unsqueeze(-1) * Zi                                 # total dH v_i (θ and field)
@@ -428,10 +455,14 @@ def resfields_batch(
             Z = _dHdB_apply(Vr, Bv.view(-1, 1, 1), mv, True)
             E = E + ((Vr.conj() * (Y + dB.view(-1, 1, 1) * Z)).sum(-1)).real
         else:
-            r = torch.arange(E.shape[0], device=E.device)
             dE = torch.zeros_like(E)
             dE = dE.index_put((r, ii), (vi.conj() * Xi).sum(-1).real).index_put((r, jj), (vj.conj() * Xj).sum(-1).real)
             E = E + dE
+        if extra is not None:
+            for mask, n, shift in extra:                                # the sum over a level stays
+                one = torch.nn.functional.one_hot(n, E.shape[1]).to(E.dtype)
+                others = mask.to(E.dtype) - one
+                E = E + shift.unsqueeze(-1) * (one - others / others.sum(-1, keepdim=True).clamp(min=1.0))
         return B_new + (dB - dB.detach()), E, psi_i, psi_j
 
     def _interpolate_candidates(B_c, m_c, p_c, s_c, t_c, lo, hi, boltz, B_list, m_list, p_list, E_list,
@@ -606,6 +637,9 @@ def resfields_batch(
                     H = H + _ho_H(Bb, mv, detached=True)
                 E_v, V_v = eigh(H)
                 del H
+                # the lines of a degenerate level are computed at separate fields: they
+                # add up only if they all use the same basis of the level
+                V_v = fixed_level_bases(E_v, V_v)
                 vi, vj = V_v[r, :, ii], V_v[r, :, jj]                   # (K, dim)
                 # Hellmann-Feynman slopes dE/dB of the two transition levels:
                 # (dH/dB) v as one batched product per vector (few kernels, small systems)

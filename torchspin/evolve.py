@@ -72,8 +72,8 @@ def evolve(
     IncScheme = list(IncScheme)
     if Mix is None:
         Mix = []
-    if not isinstance(Mix, list):
-        Mix = [Mix]
+    # a new list: its elements are replaced below by their eigenbasis form
+    Mix = list(Mix) if isinstance(Mix, (list, tuple)) else [Mix]
 
     n_periods = len(IncScheme)
     n_dims = max(abs(s) for s in IncScheme)
@@ -140,8 +140,10 @@ def evolve(
             diagUX = diagU
             diagUY = np.exp(-2j * np.pi * dty * E)
 
-    # Vectorized detector for trace: Tr(Det @ rho) = Det_vec . rho_vec
-    Det_vec = Detector.T.ravel()
+    # Tr(D rho) = sum_ij D[i, j] rho[j, i]: the detector row by row (C order) against the
+    # density matrix column by column (order='F').  EasySpin's reshape(D.', 1, N^2) is the
+    # same order, because MATLAB flattens by columns.
+    Det_vec = Detector.ravel()
 
     # Dispatch to scheme implementation
     if IncScheme == [1]:
@@ -189,7 +191,7 @@ def _scheme_1(Density, Det_vec, diagU, n, N):
 def _scheme_1_1(Density, Det_vec, diagU, Mix1, n, N):
     """Scheme [1, 1]: 2p-ESEEM, CP, RIDME."""
     Signal = np.zeros(n, dtype=np.complex128)
-    UU_ = diagU[:, None] * diagU[None, :].T  # U*Mix*U pattern
+    UU_ = diagU[:, None] * diagU[None, :]  # U*Mix*U pattern
     M = Mix1.copy()
     for ix in range(n):
         FD = M @ Density @ M.conj().T
@@ -203,7 +205,7 @@ def _scheme_1_m1(Density, Det_vec, diagU, Mix1, n, N):
     Signal = np.zeros(n, dtype=np.complex128)
     # Pre-propagate to end of second period
     MixX = np.diag(diagU ** n) @ Mix1
-    UtU_ = diagU.conj()[:, None] * diagU[None, :].T
+    UtU_ = diagU.conj()[:, None] * diagU[None, :]
     for ix in range(n):
         FD = MixX @ Density @ MixX.conj().T
         Signal[ix] = Det_vec @ FD.ravel(order='F')
@@ -229,7 +231,7 @@ def _scheme_1_2(Density, Det_vec, diagUX, diagUY, Mix1, nx, ny, N):
 def _scheme_1_1_2(Density, Det_vec, diagUX, diagUY, Mix, nx, ny, N):
     """Scheme [1, 1, 2]: 2p-ESEEM with echo transient."""
     Signal = np.zeros((nx, ny), dtype=np.complex128)
-    UUX_ = diagUX[:, None] * diagUX[None, :].T
+    UUX_ = diagUX[:, None] * diagUX[None, :]
     UY_ = (diagUY[:, None] * diagUY[None, :].conj()).ravel(order='F')
     Mix1 = Mix[0].copy()
     Mix2 = Mix[1]
@@ -246,7 +248,7 @@ def _scheme_1_1_2(Density, Det_vec, diagUX, diagUY, Mix, nx, ny, N):
 def _scheme_1_m1_2(Density, Det_vec, diagUX, diagUY, Mix, nx, ny, N):
     """Scheme [1, -1, 2]: 3/4p-DEER with echo transient."""
     Signal = np.zeros((nx, ny), dtype=np.complex128)
-    UtUX_ = diagUX.conj()[:, None] * diagUX[None, :].T
+    UtUX_ = diagUX.conj()[:, None] * diagUX[None, :]
     UY_ = (diagUY[:, None] * diagUY[None, :].conj()).ravel(order='F')
     MixX = np.diag(diagUX ** nx) @ Mix[0]
     Mix2 = Mix[1]

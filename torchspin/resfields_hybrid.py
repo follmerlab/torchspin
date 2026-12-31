@@ -54,6 +54,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin._linalg import eigh
 from torchspin.constants import NMAGN, PLANCK
 from torchspin.isotopologues import multisetlist
@@ -145,7 +146,7 @@ def _one_nucleus_sublines(sys, i_nuc, S_core, psi_u, psi_v, B_res, dBdE, nvec,
             A_pri = A_tensor[3 * i_nuc:3 * i_nuc + 3, eidx]
         else:
             A_pri = torch.diag(A_tensor[i_nuc, eidx])
-        if not A_pri.any():
+        if absent(A_pri):
             continue
         A_mol = _tensor_in_molecular_frame(A_pri, sys.AFrame[i_nuc, eidx], device)
         Hhfi[e] = torch.einsum('ab,bij->aij', A_mol.to(dtype), I_vec)
@@ -155,7 +156,7 @@ def _one_nucleus_sublines(sys, i_nuc, S_core, psi_u, psi_v, B_res, dBdE, nvec,
     if float(sys.I[i_nuc]) >= 1 and sys.Q is not None:
         Q_pri = (sys.Q[3 * i_nuc:3 * i_nuc + 3, :] if sys.fullQ
                  else torch.diag(sys.Q[i_nuc, :]))
-        if Q_pri.any():
+        if not absent(Q_pri):
             Q_mol = _tensor_in_molecular_frame(Q_pri, sys.QFrame[i_nuc], device)
             H_const = H_const + torch.einsum('ab,aij,bjk->ik', Q_mol.to(dtype), I_vec, I_vec)
 

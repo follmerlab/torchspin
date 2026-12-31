@@ -21,6 +21,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.ham_cf import ham_cf
 from torchspin.ham_ee import ham_ee
 from torchspin.ham_ez import ham_ez
@@ -139,7 +140,7 @@ def ham(
     # Quadratic and cubic terms (G2, G3) are not representable as H0 - mu.B and
     # are included only by ham(Sys, B0).
     ho_zeeman = sys.Ham is not None and any(
-        bool(torch.any(v != 0)) for v in sys.Ham.values()
+        not absent(v) for v in sys.Ham.values()
     )
 
     if B0 is None:
