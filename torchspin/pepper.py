@@ -1445,8 +1445,8 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
         max_rate = torch.maximum(max_rate, rate.amax(dim=0).to(torch.float64))
         level_rate = torch.maximum(level_rate, level_sums(E_c, rate).amax(dim=0).to(torch.float64))
     keep = torch.triu(torch.ones(n, n, dtype=torch.bool, device=dev), diagonal=1)
-    if sys.nNuclei > 0:
-        nu = float(exp.mwFreq) * 1e3 if not freq_sweep else 1e9   # MHz (frequency sweeps: no exclusion)
+    if sys.nNuclei > 0 and not freq_sweep:   # frequency sweeps may reach fields where A mixes the levels (B163)
+        nu = float(exp.mwFreq) * 1e3   # MHz
         A = sys.A.detach().cpu().numpy()
         Amax = np.abs(A).reshape(sys.nNuclei, -1).max(axis=1)
         hfi = Amax * (0.5 + np.asarray(sys.I, dtype=float)) / nu
@@ -1937,6 +1937,8 @@ def pepper(sys_or_list, exp: Experiment, opt: Optional[Options] = None):
     >>> round(float(nu[0]), 2), round(float(nu[-1]), 2), exp.Harmonic
     (9.4, 9.7, 0)
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys_or_list, exp = inputs_to_cpu(sys_or_list), inputs_to_cpu(exp)
     opt_ = opt if opt is not None else Options()
     from torchspin.experiment import require_positive_field
     require_positive_field(exp, opt_)    # Field = 0 only with Options.ZeroField
@@ -2120,8 +2122,9 @@ def _pepper_single(
             grid_sym, R_sym2mol = 'Ci', torch.eye(3, dtype=torch.float64)
         elif grid_sym != 'Ci':
             raise ValueError('For partially ordered samples, Ci grid symmetry is required.')
-    if getattr(sys, 'initState', None) is not None and grid_sym == 'Dinfh' and opt.GridSymmetry in ('auto', ''):
-        grid_sym = 'D2h'
+    if getattr(sys, 'initState', None) is not None and opt.GridSymmetry in ('auto', '') and ordering_fun is None:
+        from torchspin.initstate import state_grid_symmetry
+        grid_sym, R_sym2mol = state_grid_symmetry(sys, grid_sym, R_sym2mol)
     # Exp.Orientations: user-supplied field directions (molecular frame) replace
     # the powder grid; GridSize/GridSymmetry are not used.
     user_ori = _user_orientations(exp)

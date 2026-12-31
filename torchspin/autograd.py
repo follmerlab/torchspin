@@ -95,6 +95,49 @@ def _grad_tensors(v, out: list, seen: set) -> None:
             _grad_tensors(u, out, seen)
 
 
+def _to_cpu(v):
+    """``v`` with every tensor on the CPU (lists, tuples and dicts, any depth); ``v`` itself
+    when nothing has to move."""
+    if torch.is_tensor(v):
+        return v if v.device.type == 'cpu' else v.cpu()
+    if isinstance(v, dict):
+        new = {k: _to_cpu(u) for k, u in v.items()}
+        return new if any(new[k] is not v[k] for k in v) else v
+    if type(v) in (list, tuple):
+        new = [_to_cpu(u) for u in v]
+        return type(v)(new) if any(a is not b for a, b in zip(new, v)) else v
+    return v
+
+
+def inputs_to_cpu(obj):
+    """SpinSystem/Experiment (or a list of them) with its tensors on the CPU (B155).
+
+    The simulators build the Hamiltonian on the CPU and move it to
+    ``Options.device`` themselves, so parameters given on a GPU are brought back
+    first. The move stays on the autograd graph: gradients arrive on the device
+    of the caller's tensors. ``obj`` is never modified, and is returned as is when
+    every tensor is on the CPU already.
+    """
+    import copy
+    import dataclasses
+    if isinstance(obj, (list, tuple)):
+        new = [inputs_to_cpu(o) for o in obj]
+        return type(obj)(new) if any(a is not b for a, b in zip(new, obj)) else obj
+    if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+        return obj
+    moved = {}
+    for name, v in vars(obj).items():
+        u = _to_cpu(v)
+        if u is not v:
+            moved[name] = u
+    if not moved:
+        return obj
+    new = copy.copy(obj)
+    for name, u in moved.items():
+        object.__setattr__(new, name, u)         # already normalized
+    return new
+
+
 def connect_inputs(spec: torch.Tensor, objs, fields, *tensors) -> torch.Tensor:
     """Return ``spec`` connected to the differentiable inputs that require grad.
 

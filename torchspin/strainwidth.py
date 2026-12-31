@@ -92,6 +92,15 @@ def astrain_level_mI(
 
 
 
+def has_zero_field_splitting(sys: SpinSystem) -> bool:
+    """One electron with S > 1/2 and D, Stevens or ``Ham`` terms: the Zeeman energy of a
+    transition then differs from the microwave quantum."""
+    if sys.nElectrons != 1 or float(sys.S[0]) < 1.0:
+        return False
+    terms = [sys.D, *(sys.B or [])]
+    return bool(sys.Ham) or any(t is not None and bool(torch.any(torch.as_tensor(t).detach() != 0)) for t in terms)
+
+
 def compute_strain_widths(
     sys: SpinSystem,
     H0: torch.Tensor,        # field-independent Hamiltonian
@@ -372,20 +381,30 @@ def compute_strain_widths_batch(
     # HStrain (transition-independent)
     lw2 = lw2_H_vec[m_of].clone()
 
+    # g strain is a distribution of g: the width scales with the Zeeman energy of the
+    # transition, B |<v|mu|v> - <u|mu|u>|.  gStrainMatrix assumes the microwave quantum, which
+    # holds for one electron without zero-field splitting; ratio corrects it otherwise (B165).
+    B_of = B0_batch.to(torch.float64)[m_of]
+    zeeman_ratio = None
+    if sys.gStrain is not None and has_zero_field_splitting(sys):
+        zeeman_ratio = B_of * torch.abs(muzL_diag[m_of, v_col] - muzL_diag[m_of, u_col]) / (mwFreq * 1e3)
+
     # gStrain (+AStrain combined)
     if multi_g:
         for e in range(sys.nElectrons):
             w_e = torch.abs(kSzL_diag_e[e][m_of, v_col] - kSzL_diag_e[e][m_of, u_col])
-            lw2 += w_e * gterm_e[e][m_of]
+            ratio = w_e * B_of * _larmor_per_mT(sys, e, zLab_M, device)[m_of] / (mwFreq * 1e3)
+            lw2 += ratio ** 2 * gterm_e[e][m_of]
     elif sys.gStrain is not None and AStrainMatrix is None:
-        lw2 += lw2_g_vec[m_of]
+        lw2 += lw2_g_vec[m_of] if zeeman_ratio is None else zeeman_ratio ** 2 * lw2_g_vec[m_of]
     elif AStrainMatrix is not None:
         # SM = G (if gStrain) + corr * mI_avg * A, lw2 += z^T SM SM z = |SM z|^2 per
         # transition (SM symmetric; matrix square, not EasySpin's SM.^2: B84; for a
         # diagonal SM, SM @ SM == SM ** 2 exactly, so untilted frames are unchanged)
         mI_avg = 0.5 * (mI_levels[u_idx] + mI_levels[v_idx])                            # (K,)
         G = gStrainMatrix if sys.gStrain is not None else torch.zeros_like(AStrainMatrix)
-        SM = G.unsqueeze(0) + (corr * mI_avg).view(-1, 1, 1) * AStrainMatrix.unsqueeze(0)  # (K, 3, 3)
+        G_t = G.unsqueeze(0) if zeeman_ratio is None else zeeman_ratio.view(-1, 1, 1) * G
+        SM = G_t + (corr * mI_avg).view(-1, 1, 1) * AStrainMatrix.unsqueeze(0)  # (K, 3, 3)
         z = zLab_M[m_of]                                                                   # (K, 3)
         lw2 += torch.einsum('ki,kij,kj->k', z, SM @ SM, z)
 
@@ -509,6 +528,14 @@ def _gstrain_matrices(sys: SpinSystem, mwFreq: float, device) -> list:
                 M = R_g2M @ M @ R_g2M.T
         mats.append(M)
     return mats
+
+
+def _larmor_per_mT(sys: SpinSystem, e: int, n: torch.Tensor, device) -> torch.Tensor:
+    """``|g'n| muB/h`` (MHz/mT) of electron ``e`` for the field directions ``n`` (M, 3)."""
+    from torchspin.constants import BMAGN, PLANCK
+    g = _strain_g_values(sys, e, device)
+    R = erot(sys.gFrame[e], device=device).to(dtype=torch.float64)       # molecular -> g frame
+    return torch.linalg.norm((n @ R.T) * g, dim=1) * BMAGN / PLANCK * 1e-9
 
 
 def _electron_spin_ops(sys: SpinSystem, e: int, device, dtype):

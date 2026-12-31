@@ -33,6 +33,35 @@ from torchspin.rotations import erot
 from torchspin._adjugate import _adjugate3
 
 
+def _nuclear_projections(sys: SpinSystem, device, dtype=torch.float64):
+    """Nuclear projections of the hyperfine lines, sets of equivalent nuclei combined (B161).
+
+    Returns ``(sets, m1, m2, share)``: ``sets`` is a list of ``(nucleus index, count)``, ``m1``
+    and ``m2`` (lines, sets) are the sums of mI and mI^2 over the nuclei of each set, on
+    which all energies depend, and ``share`` (lines,) is the fraction of the nuclear states
+    in each line.  For single nuclei the lines are the products of mI = -I..I, last nucleus fastest."""
+    from torchspin.strainwidth import _astrain_active
+    counts = [1] * sys.nNuclei if sys.n is None else [int(v) for v in sys.n]
+    sets = [(i, c) for i, c in enumerate(counts) if c > 0]
+    if sets and sets[0][1] > 1 and _astrain_active(sys):
+        sets = [(0, 1), (0, sets[0][1] - 1)] + sets[1:]      # AStrain needs mI of the first nucleus alone
+    options = []
+    for i, c in sets:
+        I = float(sys.I[i])
+        lines = []
+        for combo in itertools.combinations_with_replacement(torch.arange(-I, I + 1, 1).tolist(), c):
+            ways = math.factorial(c)
+            for m in set(combo):
+                ways //= math.factorial(combo.count(m))
+            lines.append((sum(combo), sum(m * m for m in combo), ways / (2 * I + 1) ** c))
+        options.append(lines)
+    rows = list(itertools.product(*options))
+    m1 = torch.tensor([[v[0] for v in row] for row in rows], dtype=dtype, device=device)
+    m2 = torch.tensor([[v[1] for v in row] for row in rows], dtype=dtype, device=device)
+    share = torch.tensor([math.prod(v[2] for v in row) for row in rows], dtype=dtype, device=device)
+    return sets, m1, m2, share
+
+
 def resfields_perturb_batch(
     sys: SpinSystem,
     phi_batch: torch.Tensor,
@@ -113,7 +142,9 @@ def resfields_perturb_batch(
     n_nuclei = sys.nNuclei
     A_list = []
     if n_nuclei > 0:
-        for iNuc in range(n_nuclei):
+        nuc_sets, mI_combos, mI2_combos, line_share = _nuclear_projections(sys, device, dtype)
+        n_nuclei = len(nuc_sets)
+        for iNuc, _ in nuc_sets:
             if sys.fullA:
                 A_mat = sys.A[3 * iNuc: 3 * iNuc + 3, :].to(dtype=dtype, device=device)
             else:
@@ -122,16 +153,9 @@ def resfields_perturb_batch(
                 A_mat = R_A2M @ A_diag @ R_A2M.T
             A_list.append(A_mat)
 
-        mI_ranges = [
-            torch.arange(-I, I + 1, 1, dtype=dtype, device=device)
-            for I in sys.I
-        ]
-        mI_combos = torch.tensor(
-            list(itertools.product(*[r.tolist() for r in mI_ranges])),
-            dtype=dtype, device=device,
-        )  # (n_combos, n_nuclei)
     else:
         mI_combos = None
+        line_share = torch.ones(1, dtype=dtype, device=device)
 
     high_spin = S > 0.5
     if high_spin and sys.D is not None:
@@ -253,10 +277,9 @@ def resfields_perturb_batch(
         intens_M = intens_factor_batch[idx_mS]  # (M,)
         if photo_weights is not None:
             intens_M = intens_M * photo_weights.to(device=intens_M.device, dtype=intens_M.dtype)
-        # Each hyperfine line carries 1/nNucSublevels of the electron transition
-        # intensity (EasySpin: Int = repelem(Intensity,nNucSublevels)/nNucSublevels)
-        if mI_combos is not None:
-            intens_M = intens_M / mI_combos.shape[0]
+        # Each hyperfine line carries its share of the nuclear states, 1/nNucSublevels for
+        # single nuclei (EasySpin: Int = repelem(Intensity,nNucSublevels)/nNucSublevels)
+        intens_lines = intens_M.unsqueeze(1) * line_share               # (M, n_combos)
 
         # First-order ZFS: (M,)
         if high_spin and D is not None:
@@ -293,7 +316,7 @@ def resfields_perturb_batch(
                     adjA = adjA_list_prep[iNuc]        # (3, 3)
                     tr_AA = tr_AA_list_prep[iNuc]
                     mI_vals = mI_combos[:, iNuc]       # (n_combos,)
-                    I_nuc = sys.I[iNuc]
+                    I_nuc = sys.I[nuc_sets[iNuc][0]]
 
                     Ak_b = k_b @ A_mat               # (M, 3)  = A.T @ k per orientation
                     k_A_u_b = (Ak_b * u_batch).sum(dim=1)   # (M,)
@@ -308,10 +331,10 @@ def resfields_perturb_batch(
                     Au_norm_sq_b = (Au_b * Au_b).sum(dim=1)  # (M,)
                     A3_b = tr_AA - Au_norm_sq_b - k_AA_k_b + k_A_u_b ** 2  # (M,)
 
-                    II1 = I_nuc * (I_nuc + 1)
+                    II1 = nuc_sets[iNuc][1] * I_nuc * (I_nuc + 1)      # summed over the set
                     # x[m, c] = A1_sq[m]*mI[c]^2 - A2[m]*(1-2*mS)*mI[c] + A3[m]/2*(II1-mI[c]^2)
                     # Broadcast (M,) × (n_combos,) → (M, n_combos)
-                    mI2 = mI_vals ** 2                        # (n_combos,)
+                    mI2 = mI2_combos[:, iNuc]                 # (n_combos,)
                     x_batch_nuc = (
                         A1_sq_b.unsqueeze(1) * mI2.unsqueeze(0)
                         - A2_b.unsqueeze(1) * (1 - 2 * mS) * mI_vals.unsqueeze(0)
@@ -344,9 +367,9 @@ def resfields_perturb_batch(
         # Field range filter
         in_range = (B_res_batch >= B_lo) & (B_res_batch <= B_hi)  # (M, n_combos)
 
-        # Intensity threshold
+        # Intensity threshold, relative to the strongest electron transition (B162)
         if opt.Threshold > 0:
-            above_thresh = intens_M >= opt.Threshold          # (M,)
+            above_thresh = intens_factor_batch[idx_mS] >= opt.Threshold * intens_factor_batch.max()   # (M,)
         else:
             above_thresh = torch.ones(M, dtype=torch.bool, device=device)
 
@@ -373,9 +396,9 @@ def resfields_perturb_batch(
             # With large ZFS the ordering can flip — but pop difference remains the right sign
             # if computed from actual state energies (hence amin normalization above)
             pol = pop[..., idx_mS] - pop[..., idx_mS + 1]    # (M, n_combos)
-            intens_weighted = intens_M.unsqueeze(1) * pol
+            intens_weighted = intens_lines * pol
         else:
-            intens_weighted = intens_M.unsqueeze(1).expand_as(B_res_batch)
+            intens_weighted = intens_lines
 
         if return_full:
             # Keep all combos with consistent indexing; out-of-range → NaN / 0
@@ -463,9 +486,7 @@ def perturb_strain_widths(
     dBdE = 1e9 * PLANCK / (g_eff * BMAGN)                                     # (M,) mT/MHz
 
     if sys.nNuclei > 0:
-        mI_first = torch.tensor(
-            [c[0] for c in itertools.product(*[torch.arange(-I, I + 1, 1).tolist() for I in sys.I])],
-            dtype=dtype, device=device)                                       # (n_combos,)
+        mI_first = _nuclear_projections(sys, device, dtype)[1][:, 0].contiguous()   # (n_combos,)
     else:
         mI_first = torch.zeros(1, dtype=dtype, device=device)
     n_combos = mI_first.shape[0]
@@ -539,260 +560,8 @@ def resfields_perturb(
     if opt is None:
         opt = Options()
 
-    from torchspin.ham_ezho import check_quadratic_zeeman_unsupported
-    check_quadratic_zeeman_unsupported(sys, opt, 'resfields_perturb')
-
-    # Validate system
-    from torchspin.spinsystem import _reject_h0extra, _reject_ham
-    _reject_h0extra(sys, 'resfields_perturb (perturbation theory)')
-    _reject_ham(sys, 'resfields_perturb (perturbation theory)',
-                "resfields or pepper with Options(Method='matrix')")
-    if sys.nElectrons != 1:
-        raise ValueError(
-            f"Perturbation theory requires exactly 1 electron, system has {sys.nElectrons}."
-        )
-
-    S = sys.S[0]  # electron spin
-    n_transitions = int(2 * S)  # number of allowed EPR transitions
-
-    # Extract system parameters
     device = torch.device(opt.device)
-    dtype_real = torch.float64
-
-    # g tensor (3x3) in molecular frame
-    if sys.fullg:
-        g = sys.g[:3, :].to(dtype=dtype_real, device=device)  # (3, 3)
-    else:
-        # Rotate from g-frame to molecular frame
-        g_diag = torch.diag(sys.g[0, :].to(dtype=dtype_real, device=device))  # (3, 3)
-        R_g2M = erot(sys.gFrame[0, :], device=device).T  # g → molecular
-        g = R_g2M @ g_diag @ R_g2M.T
-
-    # D tensor for high-spin (3x3, traceless)
-    high_spin = S > 0.5
-    if high_spin and sys.D is not None:
-        if sys.fullD:
-            D = sys.D[:3, :].to(dtype=dtype_real, device=device)  # (3, 3)
-        else:
-            D_diag = torch.diag(sys.D[0, :].to(dtype=dtype_real, device=device))
-            R_D2M = erot(sys.DFrame[0, :], device=device).T
-            D = R_D2M @ D_diag @ R_D2M.T
-        # Make traceless (required for Iwasaki)
-        D = D - torch.eye(3, dtype=dtype_real, device=device) * D.trace() / 3
-    else:
-        D = None
-
-    # Nuclear spins and hyperfine
-    n_nuclei = sys.nNuclei
-    I_list = []
-    A_list = []
-    mI_combos = None
-
-    if n_nuclei > 0:
-        I_list = sys.I
-        # Build list of A tensors (each 3x3)
-        for iNuc in range(n_nuclei):
-            if sys.fullA:
-                A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dtype=dtype_real, device=device)
-            else:
-                A_diag = torch.diag(sys.A[iNuc, :].to(dtype=dtype_real, device=device))
-                R_A2M = erot(sys.AFrame[iNuc, :], device=device).T
-                A_mat = R_A2M @ A_diag @ R_A2M.T
-            A_list.append(A_mat)
-
-        # Enumerate all nuclear spin combinations: mI = -I, -I+1, ..., I
-        # For N nuclei with spins I_k, this gives prod(2*I_k + 1) combinations
-        mI_ranges = [
-            torch.arange(-I, I + 1, 1, dtype=dtype_real, device=device)
-            for I in I_list
-        ]
-        # Cartesian product
-        mI_combos = torch.tensor(
-            list(itertools.product(*[r.tolist() for r in mI_ranges])),
-            dtype=dtype_real,
-            device=device,
-        )  # (n_nuc_states, n_nuclei)
-
-    # Field direction in molecular frame
-    sin_theta = math.sin(theta)
-    cos_theta = math.cos(theta)
-    sin_phi = math.sin(phi)
-    cos_phi = math.cos(phi)
-    n0 = torch.tensor(
-        [sin_theta * cos_phi, sin_theta * sin_phi, cos_theta],
-        dtype=dtype_real,
-        device=device,
-    )
-
-    # Effective g along field direction
-    g_n = g.T @ n0  # (3,)
-    g_eff = torch.linalg.norm(g_n)
-    u = g_n / g_eff  # unit vector in g·n direction
-
-    # Microwave frequency in MHz
-    E0 = exp.mwFreq * 1e3  # GHz → MHz
-
-    # Frequency-to-field conversion factor (MHz → mT)
-    # B = E / (g_eff * β), where β = BMAGN in J/T
-    pre = 1e9 * PLANCK / (g_eff * BMAGN)  # MHz → mT
-
-    # Transition intensity prefactor (for perpendicular mode)
-    # I ∝ |<i|μ_perp|j>|² ∝ c² * (Tr[g·g^T] - |g·u|²)
-    # where c² = (β/2)² * [S(S+1) - m_S(m_S-1)]
-    # Generate mS values for each transition: mS = S, S-1, ..., -S+1
-    mS_transitions = torch.arange(S, -S, -1, dtype=dtype_real, device=device)  # n_transitions values
-    c_sq = (BMAGN / 2) ** 2 * (S * (S + 1) - mS_transitions * (mS_transitions - 1))
-    c_sq = c_sq / (PLANCK * 1e9) ** 2  # normalize
-
-    gg = g @ g.T
-    tr_gg = gg.trace()
-    g_u_norm_sq = torch.linalg.norm(g @ u) ** 2
-    intensity_factor = c_sq * (tr_gg - g_u_norm_sq) / 2  # average over chi
-    # × dBdE = (h/μB·1e9)/g_eff (mT/MHz), as in EasySpin resfields_perturb.m
-    intensity_factor = intensity_factor * pre
-
-    # Compute resonance fields for each transition
-    B_res_list = []
-    Int_list = []
-
-    # Precompute ZFS-related quantities if needed
-    if high_spin and D is not None:
-        u_D_u = u @ D @ u
-        Du = D @ u
-        u_D_Du = u @ D @ Du
-        tr_DD = (D @ D).trace()
-        # Iwasaki D invariants
-        D1_sq = tr_DD - u_D_u ** 2
-        D2_sq = 2 * tr_DD + u_D_u ** 2 - 4 * u_D_Du
-
-    # Precompute hyperfine quantities
-    k_list = []  # unit vectors k for each nucleus
-    nK_list = []  # |A·u| for each nucleus
-    adjA_list = []   # adj(A) = det(A) inv(A), defined for a singular A too
-    tr_AA_list = []
-
-    if n_nuclei > 0:
-        for iNuc in range(n_nuclei):
-            A_mat = A_list[iNuc]
-            K = A_mat @ u  # (3,)
-            nK = torch.linalg.norm(K)
-            k = K / (nK + 1e-30)  # avoid division by zero
-            nK_list.append(nK)
-            k_list.append(k)
-
-            if order >= 2:
-                adjA_list.append(_adjugate3(A_mat))
-                tr_AA_list.append((A_mat @ A_mat).trace())
-
-    # Loop over electron spin transitions (mS → mS-1)
-    for idx_mS in range(n_transitions):
-        mS = S - idx_mS  # S, S-1, ..., -S+1
-
-        # First-order ZFS correction
-        if high_spin and D is not None:
-            E1D = -u_D_u / 2 * (3 - 6 * mS)
-        else:
-            E1D = 0.0
-
-        # First-order hyperfine correction (depends on mI)
-        if n_nuclei > 0:
-            # E1A[i] = mI[combos[i], nuc] * nK[nuc] summed over nuclei
-            E1A = torch.zeros(
-                mI_combos.shape[0], dtype=dtype_real, device=device
-            ) # (n_nuc_states,)
-            for iNuc in range(n_nuclei):
-                E1A += mI_combos[:, iNuc] * nK_list[iNuc]
-        else:
-            E1A = torch.tensor([0.0], dtype=dtype_real, device=device)
-
-        # Second-order corrections
-        if order >= 2:
-            # ZFS second-order
-            if high_spin and D is not None:
-                x = D1_sq * (
-                    4 * S * (S + 1) - 3 * (8 * mS ** 2 - 8 * mS + 3)
-                ) - D2_sq / 4 * (2 * S * (S + 1) - 3 * (2 * mS ** 2 - 2 * mS + 1))
-                E2D = -x / (2 * E0)
-            else:
-                E2D = 0.0
-
-            # Hyperfine second-order
-            if n_nuclei > 0:
-                E2A = torch.zeros(mI_combos.shape[0], dtype=dtype_real, device=device)
-                E2DA = torch.zeros(mI_combos.shape[0], dtype=dtype_real, device=device)
-
-                for iNuc in range(n_nuclei):
-                    k_vec = k_list[iNuc]
-                    A_mat = A_list[iNuc]
-                    mI_vals = mI_combos[:, iNuc]  # (n_nuc_states,)
-                    I_nuc = I_list[iNuc]
-
-                    # A·k and related quantities
-                    Ak = A_mat.T @ k_vec  # (3,)
-                    k_A_u = Ak @ u
-                    k_AA_k = torch.linalg.norm(Ak) ** 2
-
-                    # Iwasaki A invariants
-                    A1_sq = k_AA_k - k_A_u ** 2
-                    A2 = u @ adjA_list[iNuc] @ k_vec   # det(A) u·inv(A)·k
-                    A3 = (
-                        tr_AA_list[iNuc]
-                        - torch.linalg.norm(A_mat @ u) ** 2
-                        - k_AA_k
-                        + k_A_u ** 2
-                    )
-
-                    II1 = I_nuc * (I_nuc + 1)
-                    x = (
-                        A1_sq * mI_vals ** 2
-                        - A2 * (1 - 2 * mS) * mI_vals
-                        + A3 / 2 * (II1 - mI_vals ** 2)
-                    )
-                    E2A += x / (2 * E0)
-
-                    # ZFS-hyperfine cross term
-                    if high_spin and D is not None:
-                        DA = Du @ Ak - u_D_u * k_A_u
-                        y = DA * (3 - 6 * mS) * mI_vals
-                        E2DA -= y / E0
-            else:
-                E2A = torch.tensor([0.0], dtype=dtype_real, device=device)
-                E2DA = torch.tensor([0.0], dtype=dtype_real, device=device)
-        else:
-            E2D = 0.0
-            E2A = 0.0 if n_nuclei == 0 else torch.zeros(mI_combos.shape[0], dtype=dtype_real, device=device)
-            E2DA = 0.0 if n_nuclei == 0 else torch.zeros(mI_combos.shape[0], dtype=dtype_real, device=device)
-
-        # Total energy correction and resonance field
-        # B_res = (E0 - E1D - E2D - E1A - E2A - E2DA) * pre
-        E_total = E0 - E1D - E2D
-        if isinstance(E1A, torch.Tensor):
-            B_res = (E_total - E1A - E2A - E2DA) * pre  # (n_nuc_states,)
-        else:
-            B_res = torch.tensor([E_total * pre], dtype=dtype_real, device=device)
-
-        # Filter by field range
-        in_range = (B_res >= exp.Range[0]) & (B_res <= exp.Range[1])
-        B_res_valid = B_res[in_range]
-
-        # Intensity is same for all nuclear transitions of this mS transition
-        intensity = intensity_factor[idx_mS].item()
-        if n_nuclei > 0:
-            # 1/nNucSublevels per hyperfine line (EasySpin resfields_perturb.m)
-            intensity = intensity / mI_combos.shape[0]
-        intensities = torch.full_like(B_res_valid, intensity)
-
-        # Apply threshold
-        if intensity >= opt.Threshold:
-            B_res_list.append(B_res_valid)
-            Int_list.append(intensities)
-
-    # Concatenate results
-    if len(B_res_list) > 0:
-        B_res_all = torch.cat(B_res_list)
-        Int_all = torch.cat(Int_list)
-    else:
-        B_res_all = torch.tensor([], dtype=dtype_real, device=device)
-        Int_all = torch.tensor([], dtype=dtype_real, device=device)
-
-    return B_res_all, Int_all
+    B, intensity = resfields_perturb_batch(
+        sys, torch.tensor([float(phi)], dtype=torch.float64, device=device),
+        torch.tensor([float(theta)], dtype=torch.float64, device=device), exp, opt, order=order)
+    return B[0], intensity[0]

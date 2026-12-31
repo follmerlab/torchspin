@@ -19,10 +19,10 @@ rule.
 - **`highField=True`.** There is no −1 half (pSmin = +1), so nothing is mirrored and the factor is 1.
 - **An explicit `MpSymm=True` where the symmetry does not hold** (director tilt, or M ≠ 0 potential
   terms) raises `ValueError`.
-- **Lanczos stopping.** A step that passes the continued-fraction test is accepted only if the
-  spectrum then moves by less than 100 × `Threshold` over the next interval. A full-length
-  tridiagonalization, or an exact breakdown, counts as converged. If the Lanczos does not converge,
-  chili warns once (`RuntimeWarning`) and uses the direct solver.
+- **Lanczos stopping.** Since B153 the recursion stops when the residual of the linear system is below
+  10 × `Threshold` at every field point, and the spectrum is computed from the solution. (0.9.38 to 1.1.0: a step
+  that passes the continued-fraction test was accepted if the spectrum then moved by less than 100 × `Threshold`
+  over the next interval.) If the Lanczos does not converge, chili warns once (`RuntimeWarning`) and uses the direct solver.
 
 **Deviations from EasySpin, by design** (also in
 [KNOWN_LIMITATIONS § Chili](../KNOWN_LIMITATIONS.md#chili--slow-motion-sle-rewritten-2026-09-01)):
@@ -32,7 +32,7 @@ rule.
 - EasySpin's general method prunes under director tilt too, and the result is wrong. torchspin raises
   instead.
 - EasySpin's Lanczos accepts the first passing check step. On a near-breakdown that can be far from
-  converged, and a non-converged run returns `ones(nPoints)`. torchspin checks one more interval and
+  converged, and a non-converged run returns `ones(nPoints)`. torchspin checks the residual and
   falls back to the direct solver.
 
 ## Before 0.9.38: the empirical rule

@@ -585,7 +585,9 @@ def pepper_autograd(sys_or_list, exp: Experiment, opt: Optional[Options] = None)
 
     Returns ``(B, spec)``: field axis (mT) and spectrum on the autograd graph.
     """
+    from torchspin.autograd import inputs_to_cpu
     from torchspin.isotopologues import expand_components
+    sys_or_list, exp = inputs_to_cpu(sys_or_list), inputs_to_cpu(exp)
     opt = opt if opt is not None else Options()
     if str(getattr(opt, 'separate', '') or ''):
         raise NotImplementedError("pepper_autograd: Options.separate is not supported.")

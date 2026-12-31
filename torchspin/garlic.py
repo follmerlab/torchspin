@@ -222,6 +222,8 @@ def garlic(
     >>> round(float(nu[0]), 3), round(float(nu[-1]), 3)
     (9.4, 9.6)
     """
+    from torchspin.autograd import inputs_to_cpu
+    sys_or_list, exp = inputs_to_cpu(sys_or_list), inputs_to_cpu(exp)
     opt_ = opt if opt is not None else Options()
     from torchspin.experiment import require_positive_field
     require_positive_field(exp)          # Field = 0 is a pepper/salt-only option
@@ -596,7 +598,10 @@ def _resonance_lines(
     for i_grp in range(n_nuc):
         I_nuc = float(I_all[i_grp])
         n_eq = int(n_all[i_grp])
-        aiso = a_all_J[i_grp].abs()               # J; sign is irrelevant for the spectrum
+        # The positions are those of |A|: the sign of A only exchanges the labels mI and
+        # -mI, which matter for the mI-dependent fast-motion widths
+        aiso = a_all_J[i_grp].abs()               # J
+        negative_a = float(a_all_J[i_grp].detach()) < 0
         gn = float(gn_all[i_grp])
         F_list, mult_list = equivcouple(I_nuc, n_eq)
         n_lines_grp = (2 * I_nuc + 1) ** n_eq
@@ -617,6 +622,8 @@ def _resonance_lines(
                 else:
                     pos = _perturb_freq(F, aiso, giso, gn, B_T, perturb_order)
             mI = np.arange(-F, F + 0.5, 1.0)
+            if negative_a:
+                mI = -mI   # the line at the position of mI for |A| belongs to -mI (B156)
             pos_list.append(pos)
             amp_list.append(torch.full((pos.numel(),), float(mult) / n_lines_grp, dtype=dt))
             lab_list.append(mI if n_eq == 1 else np.full(pos.numel(), np.nan))

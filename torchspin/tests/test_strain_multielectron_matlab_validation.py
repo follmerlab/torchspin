@@ -84,12 +84,26 @@ def cosine(a, b):
 # Spectrum-level thresholds (after PORT_SPEC_2 1.2/1.3: first-principles intensity,
 # level-pair transition bookkeeping, EasySpin's strain summation on the fine grid).
 THRESHOLDS = {
-    'two_spinhalf_gstrain_both': 0.999,
-    'two_spinhalf_gstrain_second': 0.999,
     'triplet_dstrain_tilted': 0.999,
     'two_triplets_dstrain_corr': 0.999,
     'triplet_dstrain_corr': 0.999,
 }
+
+
+@pytest.mark.parametrize("name", ['two_spinhalf_gstrain_both', 'two_spinhalf_gstrain_second'])
+def test_coupled_g_strain_keeps_intensity_and_position(cases, name):
+    """Deliberate deviation in the widths (B165): EasySpin weights each electron's squared
+    g-strain width by |m(kSzL_e)| instead of its square.  Widths are checked against dB/dg in
+    test_review_cw.py and EasySpin's formula in test_strain_widths_matlab_validation.py; here
+    the integral and center must still agree with EasySpin."""
+    c = cases[name]
+    B, spc = (np.asarray(v) for v in pepper(sys_from_mat(c.Sys), exp_from_mat(c.Exp),
+                                            Options(GridSize=[int(c.Opt.GridSize), 4])))
+    ref = np.asarray(c.spc, dtype=float)
+    if int(c.Exp.Harmonic) == 1:
+        spc, ref = np.cumsum(spc), np.cumsum(ref)
+    assert spc.sum() == pytest.approx(ref.sum(), rel=0.01)
+    assert (B * spc).sum() / spc.sum() == pytest.approx((B * ref).sum() / ref.sum(), abs=0.05)
 
 
 @pytest.mark.parametrize("name", list(THRESHOLDS))

@@ -334,6 +334,10 @@ low-frequency noise that drives the parameter variance); its test floor is 0.70.
 
 ---
 
+**Undetermined parameters.** If the data fix only a combination of parameters (two amplitudes
+that enter as a sum), `pstd` is NaN for each of them (B157); before, a pseudo-inverse gave them
+a finite error bar that was too small.
+
 ## Hybrid populations and the `ham_nz` sign: deliberate deviations from EasySpin (1.1.0)
 
 **Hybrid at finite temperature / with `initState`.** In `Method='hybrid'` every core level
@@ -1332,6 +1336,27 @@ pepper follows EasySpin's summation scheme for anisotropic widths (per-facet
 Gaussians on the interpolated grid with Lambda smoothing) and its level-pair
 transition bookkeeping.
 
+## `gStrain` with several electrons or a zero-field splitting: deliberate deviation from EasySpin (B165)
+
+A distribution of g with FWHM `gStrain` gives a line the width `gStrain · |dB/dg|`. EasySpin's formula,
+`gStrain/g · mwFreq`, is that derivative for one electron without zero-field splitting, where the Zeeman energy of the
+transition is the microwave quantum. In two cases it is not, and torchspin deviates:
+
+- **S > 1/2 with D or Stevens terms.** The width scales with the Zeeman energy of the transition, `B · |Δ⟨μ⟩|`. S = 1, D = 5 GHz,
+  9.5 GHz, field along z, gStrain = 0.02 at g = 2: 5.18 mT at 518 mT and 1.61 mT at 161 mT; EasySpin's formula gives 3.39 mT for both.
+- **Several electrons.** EasySpin (resfields.m) adds `|Δ⟨S_z,e⟩| · |G_e n|²` per electron. The change of an energy is linear in `Δ⟨S_z,e⟩`,
+  so the squared width needs its square. Two strongly coupled S = 1/2 with independent, equal strains: the width of each
+  divided by sqrt(2), where EasySpin gives the full width.
+
+`test_review_cw.py` compares the widths with finite differences of the solver's own fields;
+`test_strain_widths_matlab_validation.py` reproduces EasySpin's numbers with EasySpin's formula.
+
+## Automatic powder grid with `Sys.initState` (B164)
+
+EasySpin takes the grid symmetry from the Hamiltonian and lowers Dinfh to D2h. An initial state with a lower symmetry
+(populations of a frame tilted from D, a density matrix, the `'uncoupled'` basis) then gives a wrong powder average. torchspin
+checks the density matrix under inversion of the field and pi rotations about the symmetry axes and uses D2h, C2h, Ci or C1.
+
 ## Pepper — strain broadening with non-equilibrium populations (fixed 0.9.40)
 
 Up to 0.9.39, `Sys.initState` together with any `HStrain`, `gStrain`, `AStrain` or `DStrain`
@@ -1367,6 +1392,12 @@ its continued fraction early (with `Opt.Threshold=1e-10` EasySpin's own output
 moves by cosine 0.9979 / amplitude 1.069 and matches torchspin to cosine
 0.9999966, tested separately).
 
+**Lorentzian width in field sweeps: deliberate deviation from EasySpin (B166).** `Sys.lw(2)`
+in mT enters the Liouvillian as a rate in MHz. EasySpin converts with 28 MHz/mT for every
+system, which is right at g = 2.0006 only (requested 1.0 mT, obtained 0.87 mT at g = 2.3 and
+0.47 mT at g = 4.3). torchspin converts at the mean g of the system. At g = 2.006 the width
+differs from EasySpin's by 0.3 %.
+
 M–pS–pI symmetry basis (`MpSymm`; derived rule since the B114/B115 fix,
 replacing the empirical rule of 2026-09-02).  Without director tilt, and with
 an orienting potential that has only M = 0 terms, the Liouvillian conserves
@@ -1396,7 +1427,7 @@ EasySpin, by design:
   which is what torchspin's default matches (MATLAB: highField fast vs general
   direct, ratio 1.00000; 0.9.32 returned 0.5× with `highField=True`, B114).
 
-Lanczos stopping rule (B116).  EasySpin stops at the first check step (every
+Lanczos evaluation and stopping rule (B116, B153).  EasySpin stops at the first check step (every
 min(10, ⌈N/20⌉) steps) whose Lentz change is below `Opt.Threshold`.  In the
 pseudo-norm (complex-symmetric) recursion a near-breakdown makes that one-step
 change small while the continued fraction is far from converged: for the ¹⁴N
@@ -1404,11 +1435,14 @@ nitroxide at τc = 100 ns (default LLMK, plain basis, 256 points) EasySpin's
 general Lanczos and torchspin 0.9.32 both stop at step 40 with cosine 0.9648
 against the direct solve, and EasySpin's default `fast` output stops early in
 the same way (cosine 0.9647 against general-direct; with `Opt.Threshold=1e-10`
-it converges to cosine 0.999998).  torchspin accepts a Lentz-converged spectrum
-only if it then moves by less than 100 × `Threshold` (relative to its maximum)
-over the next interval, and returns that spectrum, so converged results are
-unchanged.  A full-length tridiagonalization (the Krylov space is the whole
-basis) or an exact breakdown counts as converged.  If the Lanczos does not
+it converges to cosine 0.999998).  With an orienting potential the continued
+fraction can also settle on a wrong value for some orientations at any
+`Threshold` (up to 1 % of the maximum for a ¹⁴N nitroxide at W band, B153): it
+assumes that the Lanczos vectors stay orthogonal, which roundoff destroys.
+torchspin computes the spectrum from the solution of the linear system, which
+does not need orthogonality, and stops when its residual is below
+10 × `Threshold` at every field point; the error was then below 1e-6 of the
+maximum in our tests.  If the Lanczos does not
 converge, EasySpin returns `ones(nPoints)` with a message; torchspin warns once
 (`RuntimeWarning`) and uses the direct solver.  On the stored EasySpin cases
 that use the plain basis on a powder grid (`simplepotential_grid19`,
@@ -1454,9 +1488,11 @@ points over 10 MHz 2.6 / 7.8 / 15 % -> 0.10 / 0.88 / 3.4 % of the maximum (lw 0.
 at width dx/100 and convolves; it skips a Gaussian lw of at most two increments, which the
 template does not.
 
-- **Method choice.** `salt` ignores `Options.Method`. For one electron without Q and without
-  `Sys.Ham` it uses first-order perturbation theory (EasySpin `Opt.Method='perturb1'`),
-  otherwise the matrix path; EasySpin's default is always `'matrix'`. Since 0.8.1 both give the same intensity
+- **Method choice.** `salt` ignores `Options.Method`. For one electron without Q, D, Stevens terms and
+  `Sys.Ham`, and with a second-order hyperfine shift A²/(4 ν_e) of at most 0.02 MHz (A up to about 28 MHz at
+  X band), it uses first-order perturbation theory (EasySpin `Opt.Method='perturb1'`),
+  otherwise the matrix path (B169). Spin systems with more than 64 states keep first order for a large A and
+  warn above 0.1 MHz; `Options.Transitions='all'` forces the matrix path; EasySpin's default is always `'matrix'`. Since 0.8.1 both give the same intensity
   scale (|⟨i|μ⊥|j⟩|² in (MHz/mT)²); the first-order path matches EasySpin `perturb1` to
   round-off and EasySpin's default to the first-order error (0.3 % in area for 1H and
   1H+14N with |A| ≤ 7 MHz at 326.5 mT, about 1 % for 1H with |A| up to 16 MHz).
@@ -1466,6 +1502,9 @@ template does not.
   nuclear-sublevel polarization, as EasySpin's resfields and resfields_perturb do; before, the
   matrix path was prod(2I+1) times too large (6x for 1H + 14N). The ENDOR step sums the nuclear
   transitions of all levels, so a spectator electron spin doubles them.
+- **Single crystals (B170).** `Exp.CrystalSymmetry`, `MolFrame` and `SampleFrame` give the average over the
+  symmetry-related sites on the scale of the powder. `Exp.Ordering`, `Exp.Orientations`, and
+  `Options.ZeroField` with a crystal, raise `NotImplementedError`.
 - **Absolute scale vs EasySpin.** The fixed-field spectrum is the per-bin,
   orientation-averaged amplitude: EasySpin's `salt` output times Δx/(8π²) (Δx = rf bin width
   in MHz; EasySpin integrates over χ with 2π and returns a density), for every path.
