@@ -20,8 +20,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `evolve`: all six incrementation schemes.
 - `pepper` with `Method='matrix'`: equal electrons that are uncoupled, or coupled by less than about 1e-4 MHz.
 
+### Added
+
+- **`mossbauer`: 57Fe Mossbauer powder spectra from the same `SpinSystem` as `pepper`**, for slow and fast
+  relaxation and any rate in between (`Relaxation=rate` in 1/s, or `PhononRate` for rates that follow from the electron levels), gamma rays perpendicular or parallel to the field, several iron sites and coupled electron spins.
+  `Method='auto'` (default) treats only the electron levels that the hyperfine coupling mixes together with the
+  nucleus and the rest in second order; `'full'` and `'decoupled'` are there for comparison. A list of
+  experiments (fields, temperatures) is simulated together, `doppler_shift` gives the second-order Doppler shift.
+  `jacobian` takes the derivatives orientation batch by batch, so memory stays bounded. Gradients reach every parameter, and `esfit` uses exact derivatives, also in a
+  joint fit with EPR. New `SpinSystem` fields `IsomerShift`, `QuadSplit`, `EFGeta`, `EFGFrame`, `lwMoss` and
+  `MossWeight` (EPR simulators ignore them); `kg2mhz` converts hyperfine couplings from kG. Coupled spins in strong fields and finite relaxation rates are experimental; KNOWN_LIMITATIONS.md lists what has been compared.
+
 ### Fixed
 
+- **`Experiment.ModAmp` no longer rings where the field range ends inside a spectrum.** `fieldmod` padded the
+  spectrum with zeros (as EasySpin does), a step that made the last points wrong by up to 100 % of the maximum and
+  the rest by up to 1 %. High-spin Fe(III) at 9.62 GHz with a range ending at 260 mT: 74 % before, 0.1 % now.
+  Affects `pepper`, `garlic`, `chili` and `fieldmod` with `harmonic >= 1`. Spectra that are zero at both ends do
+  not change. Points closer to an end than half of `ModAmp` still depend on the spectrum beyond it and stay
+  approximate (`Harmonic=2` most). `pepper` also leaves out lines beyond the range, with or without modulation, so
+  the last line width of a range that ends inside a spectrum is not reliable: simulate a wider range and crop it.
+  To compare with EasySpin, use a range that contains the whole spectrum.
 - **`evolve` returned a wrong signal for most detectors and densities.** Two independent errors, both present since
   0.3.0. (1) The detector was transposed: the signal was Tr(D^T rho) instead of Tr(D rho). Only a detector
   that equals its transpose was unaffected; for the others the sign, the phase or the whole signal

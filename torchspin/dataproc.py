@@ -181,6 +181,11 @@ def fieldmod(B: np.ndarray, spc: np.ndarray, mod_amp: float, harmonic: int = 1) 
         ``spc_mod = IFFT( FFT(spc) · J_h(2π·Ampl·S) ) · i^h``
 
     where ``Ampl = mod_amp / (2 · dx)`` and ``S = k / NN`` for k = 0, …, NN-1.
+
+    For ``harmonic >= 1`` the spectrum may end inside the axis: the straight line through its
+    end points is treated analytically and the rest continued as an odd function, so that no
+    step appears at the ends.  EasySpin's ``fieldmod`` pads with zeros, which rings there;
+    results agree where the spectrum is zero at both ends.
     """
     B = np.asarray(B, dtype=float)
     spc = np.asarray(spc, dtype=float)
@@ -198,8 +203,16 @@ def fieldmod(B: np.ndarray, spc: np.ndarray, mod_amp: float, harmonic: int = 1) 
     dx = float(B[1] - B[0])
     ampl = mod_amp / 2.0 / dx  # base-to-peak amplitude in data-point units
 
-    # FFT with zero-padding to avoid wrap-around
-    NN = 2 * n + 1
+    line = 0.0
+    if harmonic >= 1 and n > 2:
+        slope = (spc[-1] - spc[0]) / (n - 1)
+        rest = spc - spc[0] - slope * np.arange(n)
+        spc = np.concatenate([rest, -rest[-2:0:-1]])           # period 2(n-1), continuous slope
+        NN = len(spc)
+        if harmonic == 1:
+            line = ampl / 4.0 * slope                          # J_1(z) = z/2 for a straight line
+    else:
+        NN = 2 * n + 1                                         # zeros against wrap-around
     ffty = np.fft.fft(spc, n=NN)
     # Zero out negative frequencies (analytic signal)
     ffty[math.ceil(NN / 2) + 1:] = 0.0
@@ -211,7 +224,7 @@ def fieldmod(B: np.ndarray, spc: np.ndarray, mod_amp: float, harmonic: int = 1) 
 
     # Phase adjustment: multiply by i^h
     y_mod *= (1j) ** harmonic
-    return np.real(y_mod)
+    return np.real(y_mod) + line
 
 
 def _bessel_j01(x):
@@ -321,8 +334,7 @@ def _besselj_t(n: int, x):
 
 def fieldmod_t(B, spc, mod_amp, harmonic: int = 1):
     """:func:`fieldmod` in torch (differentiable in ``spc`` and ``mod_amp`` on
-    every torch version): the same Jacobi–Anger Bessel kernel applied by FFT on
-    the 2N+1 grid.  ``harmonic`` <= 30 (:func:`_besselj_t`)."""
+    every torch version): the same Jacobi–Anger Bessel kernel applied by FFT.  ``harmonic`` <= 30 (:func:`_besselj_t`)."""
     import torch
     B = torch.as_tensor(B, dtype=torch.float64)
     spc = torch.as_tensor(spc)
@@ -335,7 +347,16 @@ def fieldmod_t(B, spc, mod_amp, harmonic: int = 1):
     n = B.numel()
     dx = float(B[1] - B[0])
     ampl = torch.as_tensor(mod_amp, dtype=torch.float64, device=spc.device) / 2.0 / dx
-    NN = 2 * n + 1
+    line = 0.0
+    if harmonic >= 1 and n > 2:                                # see fieldmod
+        slope = (spc[-1] - spc[0]) / (n - 1)
+        rest = spc - spc[0] - slope * torch.arange(n, dtype=torch.float64, device=spc.device)
+        spc = torch.cat([rest, -rest[1:-1].flip(0)])
+        NN = spc.numel()
+        if harmonic == 1:
+            line = ampl / 4.0 * slope
+    else:
+        NN = 2 * n + 1
     ffty = torch.fft.fft(spc.to(torch.complex128), n=NN)
     mask = torch.ones(NN, dtype=torch.float64, device=spc.device)
     mask[math.ceil(NN / 2) + 1:] = 0.0
@@ -344,7 +365,7 @@ def fieldmod_t(B, spc, mod_amp, harmonic: int = 1):
     kernel = _besselj_t(int(harmonic), 2 * math.pi * ampl * S)
     y_mod = torch.fft.ifft(ffty * kernel.to(torch.complex128))[:n]
     y_mod = y_mod * (1j) ** int(harmonic)
-    return y_mod.real
+    return y_mod.real + (line.real if torch.is_tensor(line) else line)
 
 
 # ---------------------------------------------------------------------------

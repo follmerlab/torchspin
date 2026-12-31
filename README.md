@@ -116,6 +116,18 @@ exp = Experiment(mwFreq=9.5, Range=[330, 350], nPoints=1024, Harmonic=1)
 B, spec = pepper(sys, exp, Options(GridSize=50))
 ```
 
+### Mössbauer (`mossbauer`), alone or together with EPR
+
+```python
+from torchspin import SpinSystem, MossbauerExperiment, kg2mhz, mossbauer
+
+sys = SpinSystem(S=2.5, g=2.0, D=[30e3, 3e3], Nucs='57Fe', A=kg2mhz(-210.0),
+                 IsomerShift=0.45, QuadSplit=0.6, lwMoss=[0, 0.3])          # mm/s
+v, absorption = mossbauer(sys, MossbauerExperiment(Range=[-10, 10], Field=50.0, Temperature=4.2))
+```
+
+See the [Mössbauer guide](docs/guide/mossbauer.md) for joint fits.
+
 ### Solution EPR (`garlic`)
 
 ```python
@@ -227,6 +239,7 @@ These match EasySpin, so parameters transfer directly:
 | Category | Modules |
 |----------|---------|
 | CW EPR | `pepper` (powder; `matrix`, `perturb` and `hybrid` resonance solvers, `grid_convergence` to check `GridSize`), `garlic` (solution), `chili` (slow-motion), `salt` (ENDOR) |
+| Mössbauer | `mossbauer` (<sup>57</sup>Fe powder spectra from the same spin system; coupled spins in strong fields and finite relaxation rates are experimental) |
 | Pulse EPR | `saffron` (ESEEM/HYSCORE), `spidyan` (arbitrary sequences), `saffron_thyme` (real pulses) |
 | Trajectory | `cardamom` (MD/diffusion/jump), `mdload`, `mdhmm` |
 | Magnetometry | `curry` (susceptibility, magnetization) |

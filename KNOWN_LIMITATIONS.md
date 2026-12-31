@@ -33,6 +33,32 @@ If you find behavior that contradicts this document, please open an issue.
 
 ---
 
+## Mossbauer — what has been checked, and what is missing (2026-12-30)
+
+`mossbauer` agrees with closed-form results (magnetic sextet, quadrupole doublet, isotropic hyperfine coupling in
+zero field), with its own `'full'` diagonalization, and with measured spectra of a reduced [2Fe-2S] protein in
+60 mT (example data from wmoss.org) within the noise. A joint fit of measured S = 5/2 iron(III) porphyrin spectra (0.1 to 7 T at 4.2 K, and X-band
+EPR; doi 10.34894/DLT0V2) leaves residuals of 1.3 to 1.8 times the noise.
+
+**Experimental**: coupled electron spins in strong fields and relaxation at a finite rate (`Relaxation=rate`,
+`PhononRate`). They were compared with other calculations only, not with measured spectra. S = 1 and S = 2 in strong fields have not been
+compared with measured spectra either.
+
+- **Relaxation** at a finite rate (`Relaxation=rate`) uses one rate for all electron levels (strong collisions to
+  thermal equilibrium). It agrees with a full Liouville-space calculation within 2 % in the
+  cases tested (1e6 to 1e12 1/s). `PhononRate` has a rate for
+  every pair of levels (one-phonon processes, isotropic coupling) and agrees with a separate master-equation
+  calculation for S = 5/2 within about 2 %, as long as the rates (as widths, rate/2 pi) stay well below the distances between the levels.
+  Where they do not, the result is not reliable (D = 0.1 cm-1, 60 K, `PhononRate=1e9`: 17 % from the calculation, and two standard forms
+  of the equation differ by 11 %). It leaves out other magnetic nuclei and has not been tested on measured warm spectra.
+- **Thin absorber**: no saturation of strong lines.
+- **Not included**: distributions of parameters (use `lwMoss` or a list of systems), texture, single crystals,
+  `gnscale` and `sigma` of 57Fe, recoil-free fractions (put them in `MossWeight`).
+- **`Method='decoupled'` fails for Kramers doublets in weak fields** (one example, iron(III) with D = 1.2 cm-1 at 4.2 K: 12 % of
+  the maximum in 10 mT, 3 % in 50 mT, 0.1 % in 7 T). The default `'auto'` does not have this problem.
+
+---
+
 ## Pepper — choosing a method, and what each costs (2026-10-07)
 
 Added after a Cu(II) phthalocyanine fit (CuPc diluted in ZnPc: S=1/2, g =
