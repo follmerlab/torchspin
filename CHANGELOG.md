@@ -17,6 +17,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `salt`: S > 1/2 with a zero-field splitting, large hyperfine couplings (B169) and single crystals (B170).
 - `esfit`: error bars of parameters of very different size, which were far too small (B157).
 - Batch functions: summed output with `Sys.weight` (B167).
+- `evolve`: all six incrementation schemes.
+- `pepper` with `Method='matrix'`: equal electrons that are uncoupled, or coupled by less than about 1e-4 MHz.
 
 ### Added
 
@@ -39,11 +41,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   approximate (`Harmonic=2` most). `pepper` also leaves out lines beyond the range, with or without modulation, so
   the last line width of a range that ends inside a spectrum is not reliable: simulate a wider range and crop it.
   To compare with EasySpin, use a range that contains the whole spectrum.
-- `evolve`: all six incrementation schemes.
-- `pepper` with `Method='matrix'`: equal electrons that are uncoupled, or coupled by less than about 1e-4 MHz.
-
-### Fixed
-
 - **`evolve` returned a wrong signal for most detectors and densities.** Two independent errors, both present since
   0.3.0. (1) The detector was transposed: the signal was Tr(D^T rho) instead of Tr(D rho). Only a detector
   that equals its transpose was unaffected; for the others the sign, the phase or the whole signal
