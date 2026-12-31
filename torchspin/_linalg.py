@@ -210,6 +210,9 @@ def _pooled(fn, H: torch.Tensor):
     return res
 
 
+_SAME_LEVEL = 1e-9         # levels closer than this times the largest |level| are one level
+
+
 class _EighDegenerateSafe(torch.autograd.Function):
     """``torch.linalg.eigh`` with a degeneracy-safe backward.
 
@@ -220,9 +223,13 @@ class _EighDegenerateSafe(torch.autograd.Function):
     the degeneracy (checked: 9 % error in d spec/dA_x for an axial Cu(II) system
     at A_x = A_y, 1e-8 once A_x ≠ A_y).  Spectra are invariant under unitary
     rotations inside a degenerate subspace (the transitions share a position and
-    only the summed intensity enters), so the within-subspace terms carry no
-    information: they are set to zero, which is the correct gradient of any
-    gauge-invariant function of (λ, V).
+    only the summed intensity enters), and the within-subspace terms are set to
+    zero.  That is the whole gradient for what depends on V only through the
+    projectors on the levels.  A sum of f(λ_i) weighted with something that
+    differs between the states of one level (lines of different intensity,
+    populations times moments) also needs the elements <i|dH|j> between those
+    states, which (λ, V) do not carry: use :func:`line_levels`,
+    :func:`level_block` or :func:`propagators` for it.
     """
 
     @staticmethod
@@ -237,7 +244,7 @@ class _EighDegenerateSafe(torch.autograd.Function):
         Vh = V.conj().transpose(-2, -1)
         scale = L.abs().amax(dim=-1, keepdim=True).unsqueeze(-1)
         E = L.unsqueeze(-2) - L.unsqueeze(-1)                     # E_ij = λ_j − λ_i
-        F = torch.where(E.abs() > 1e-9 * (scale + 1e-300), 1.0 / torch.where(E == 0, torch.ones_like(E), E),
+        F = torch.where(E.abs() > _SAME_LEVEL * (scale + 1e-300), 1.0 / torch.where(E == 0, torch.ones_like(E), E),
                         torch.zeros_like(E))
         inner = torch.zeros_like(V)
         if gL is not None:
@@ -246,6 +253,109 @@ class _EighDegenerateSafe(torch.autograd.Function):
             inner = inner + F.to(V.dtype) * (Vh @ gV)
         gH = V @ inner @ Vh
         return 0.5 * (gH + gH.conj().transpose(-2, -1))
+
+
+def level_block(H: torch.Tensor, E: torch.Tensor, V: torch.Tensor):
+    """What the derivatives of :func:`eigh`'s output lack inside degenerate levels.
+
+    ``E``, ``V`` are the output of :func:`eigh` for ``H`` (..., n, n).  Returns ``(X, same)``:
+    ``X = V^+ dH V`` between different states of one level and 0 elsewhere (its value is 0,
+    its derivative is what counts; the diagonal is the derivative of ``E``), and the
+    (..., n, n) mask of the states of one level, diagonal included.  ``None`` off the graph
+    or if no level is degenerate.
+    """
+    if not (torch.is_grad_enabled() and H.requires_grad):
+        return None
+    Ed, Vd = E.detach(), V.detach()
+    same = _same_level(Ed)
+    if int(same.sum()) == Ed.numel():                              # the diagonal only
+        return None
+    same = same.to(Ed.dtype)
+    X = (same - torch.eye(Ed.shape[-1], dtype=Ed.dtype, device=Ed.device)) * (
+        Vd.conj().transpose(-2, -1) @ (H - H.detach()) @ Vd)
+    return X, same
+
+
+def _same_level(E: torch.Tensor) -> torch.Tensor:
+    """(..., n, n) mask of the pairs of states of one degenerate level."""
+    return ((E.unsqueeze(-1) - E.unsqueeze(-2)).abs()
+            <= _SAME_LEVEL * (E.abs().amax(dim=-1).unsqueeze(-1).unsqueeze(-1) + 1e-300))
+
+
+def line_shifts(X: torch.Tensor, same: torch.Tensor, terms: list) -> tuple:
+    """Shifts ``(ci, cj)`` (..., n, n) of the lower and upper level of every line (i, j) that
+    the derivatives of the single states lack, from :func:`level_block`'s ``(X, same)``.
+
+    ``terms`` are ``(coefficient, m)``: the line has the intensity
+    ``sum_k coefficient_k |m_k[i, j]|^2``, ``m_k = V^+ O_k V``.  The lines of one pair of
+    degenerate levels coincide and only their sum is defined.  All of them get the same
+    shift, the one that makes the first moment of their sum right (0 without intensity).
+    With it the derivative of any sum ``sum_ij |m[i, j]|^2 f(E_i, E_j)`` is exact, whatever
+    basis the solver returned.
+    """
+    terms = [(c, m.detach().to(X.dtype)) for c, m in terms]
+    weight = same @ sum(c * m.abs() ** 2 for c, m in terms) @ same
+    seen = weight.abs() > 1e-20 * weight.abs().amax(dim=(-2, -1), keepdim=True)
+    scale = torch.where(seen, 1.0 / torch.where(seen, weight, torch.ones_like(weight)), torch.zeros_like(weight))
+    ci = same @ sum(c * (m.conj() * (X @ m)).real for c, m in terms) @ same
+    cj = same @ sum(c * (m.conj() * (m @ X)).real for c, m in terms) @ same
+    return ci * scale, cj * scale
+
+
+def line_levels(H: torch.Tensor, E: torch.Tensor, V: torch.Tensor, terms: list) -> tuple:
+    """Energies ``(Ei, Ej)`` (..., n, n) of the two levels of every line (i, j), with the
+    derivatives completed by :func:`line_shifts`.  Values are those of ``E``."""
+    n = E.shape[-1]
+    Ei, Ej = E.unsqueeze(-1).expand(*E.shape, n), E.unsqueeze(-2).expand(*E.shape, n)
+    block = level_block(H, E, V)
+    if block is None:
+        return Ei, Ej
+    ci, cj = line_shifts(*block, terms)
+    return Ei + ci, Ej + cj
+
+
+def line_positions(H: torch.Tensor, E: torch.Tensor, V: torch.Tensor, amplitudes: list) -> torch.Tensor:
+    """``E_j - E_i`` (..., n, n) for lines of intensity ``sum_k |m_k[i, j]|^2``, see
+    :func:`line_levels`."""
+    Ei, Ej = line_levels(H, E, V, [(1.0, m) for m in amplitudes])
+    return Ej - Ei
+
+
+def level_sums(E: torch.Tensor, rate: torch.Tensor) -> torch.Tensor:
+    """``rate`` (..., n, n) with every entry (i, j) summed over the states of the levels of i
+    and j.  The single entries depend on the basis of a degenerate level, the sums do not."""
+    if E.shape[-1] < 2 or not bool(((E[..., 1:] - E[..., :-1])
+                                    <= _SAME_LEVEL * E.abs().amax(dim=-1, keepdim=True)).any()):
+        return rate
+    same = _same_level(E).to(rate.dtype)
+    return same @ rate @ same
+
+
+def fixed_level_bases(E: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
+    """``V`` with a basis of every degenerate level that depends on the level only.
+
+    A solver returns an arbitrary basis of a degenerate level, another one for the next
+    matrix.  Results for single states that are combined later (the lines from one level to
+    others, each computed at its own field) need the same basis every time: here the
+    eigenvectors of a fixed matrix restricted to the level.
+    """
+    n = E.shape[-1]
+    if n < 2:
+        return V
+    gap = (E[..., 1:] - E[..., :-1]) > _SAME_LEVEL * (E.abs().amax(dim=-1, keepdim=True) + 1e-300)
+    rows = ~gap.all(dim=-1)
+    if not bool(rows.any()):
+        return V
+    level = torch.cat([torch.zeros_like(gap[rows][..., :1]), gap[rows]], dim=-1).cumsum(dim=-1)
+    Vd = V[rows]
+    k = torch.arange(n, dtype=torch.float64, device=E.device)
+    ref = torch.cos(1.0 + k.unsqueeze(1) * k + k.unsqueeze(1) + k) + torch.diag(torch.sqrt(k + 1.0))
+    R = Vd.conj().transpose(-2, -1) @ (ref.to(Vd.dtype) @ Vd)
+    R = torch.where(level.unsqueeze(-1) == level.unsqueeze(-2), R, torch.zeros_like(R))
+    shift = (2.0 * torch.linalg.matrix_norm(ref) * level).to(R.dtype)    # keeps the order of the levels
+    out = V.clone()
+    out[rows] = Vd @ torch.linalg.eigh(R + torch.diag_embed(shift))[1]
+    return out
 
 
 class _Propagators(torch.autograd.Function):

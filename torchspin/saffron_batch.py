@@ -76,8 +76,7 @@ def manifold_hamiltonians(sub, field: float, zLab: torch.Tensor, quant: torch.Te
 def manifolds(Ha: torch.Tensor, Hb: torch.Tensor):
     """``(Ea, Eb, M)`` of the Hamiltonians of the upper and lower manifold: energies
     ``(K, N)`` and overlap ``M = Va' Vb``, ``(K, N, N)``."""
-    solve = eigh if Ha.requires_grad or Hb.requires_grad else torch.linalg.eigh
-    (Ea, Va), (Eb, Vb) = solve(Ha), solve(Hb)
+    (Ea, Va), (Eb, Vb) = eigh(Ha), eigh(Hb)
     return Ea.real, Eb.real, Va.conj().transpose(-1, -2) @ Vb
 
 

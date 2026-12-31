@@ -1263,7 +1263,7 @@ def saffron(
                         S_exp[1] * sub.Hhfy +
                         S_exp[2] * sub.Hhfz)
                     Hnuc = (Hnuc + Hnuc.conj().T) / 2  # Hermitianize
-                    E_vals, V_mat = (_eigh if on_graph else torch.linalg.eigh)(Hnuc)
+                    E_vals, V_mat = _eigh(Hnuc)
                     manifold_H[i_m] = Hnuc
                     manifold_E[i_m] = E_vals.real
                     manifold_V[i_m] = V_mat

@@ -34,7 +34,8 @@ from typing import Optional
 
 import numpy as np
 import torch
-from torchspin._linalg import eigh as _eigh
+from torchspin._coupling import absent
+from torchspin._linalg import eigh as _eigh, line_positions
 
 
 from torchspin.endorfrq import endorfrq
@@ -228,10 +229,10 @@ def _fixed_field_transitions(
             opy = ny[:, 0].view(-1, 1, 1) * ox + ny[:, 1].view(-1, 1, 1) * oy
             H_B = H0.unsqueeze(0) - field_mT * muzL
             E_b, V_b = _eigh(H_B)
-            P_rows[s:e] = (E_b[:, pj_all] - E_b[:, pi_all]).abs()
             Vh = V_b.conj().transpose(1, 2)
             mx = torch.bmm(Vh, torch.bmm(opx, V_b))
             my = torch.bmm(Vh, torch.bmm(opy, V_b))
+            P_rows[s:e] = line_positions(H_B, E_b, V_b, [mx, my])[:, pi_all, pj_all].abs()
             I_rows[s:e] = ((mx.abs() ** 2 + my.abs() ** 2) / 2.0)[:, pi_all, pj_all].real.to(dt64)
         Pdat = P_rows.T.contiguous()
         Idat = I_rows.T.contiguous() * orisel_w.to(dt64).unsqueeze(0)
@@ -564,7 +565,7 @@ def salt(
                              'orientations (increase Options.GridSize).')
         if grid_sym != 'O3' and n_orient > 2:
             _perturb_ok = (sys.nElectrons == 1
-                           and (sys.Q is None or not torch.any(sys.Q.abs() > 0))
+                           and absent(sys.Q)
                            and not enhancement and not ham_present and not use_user_pairs)
             if zero_field:
                 if enhancement:
@@ -635,7 +636,7 @@ def salt(
         # not differentiable, and a stick spectrum convolved afterwards.
         if grid_sym == 'O3':
             _perturb_ok = (sys.nElectrons == 1
-                           and (sys.Q is None or not torch.any(sys.Q.abs() > 0))
+                           and absent(sys.Q)
                            and not enhancement and not ham_present and not use_user_pairs)
             Pdat, Idat = _fixed_field_transitions(
                 sys, (H0, mux, muy, muz, snmux, snmuy, snmuz),

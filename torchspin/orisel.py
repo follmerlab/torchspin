@@ -23,7 +23,7 @@ from typing import Optional
 
 import torch
 
-from torchspin._linalg import eigh as _eigh
+from torchspin._linalg import eigh as _eigh, line_positions
 
 __all__ = ['orisel', 'OriselOptions']
 
@@ -144,7 +144,6 @@ def _orisel_weights(H0, mux, muy, muz, phi, theta, Field, mwFreq_MHz, ExciteWidt
     dim = H0.shape[0]
     iu = torch.triu_indices(dim, dim, offset=1, device=device)
     u_idx, v_idx = iu[0], iu[1]
-    freqs = (E_b[:, v_idx] - E_b[:, u_idx]).abs()   # (M, P) MHz
 
     Vh = V_b.conj().transpose(1, 2)
     mxe = torch.bmm(Vh, torch.bmm(muxL, V_b))
@@ -152,8 +151,11 @@ def _orisel_weights(H0, mux, muy, muz, phi, theta, Field, mwFreq_MHz, ExciteWidt
         muyL = yx.view(-1, 1, 1) * mux + yy.view(-1, 1, 1) * muy
         mye = torch.bmm(Vh, torch.bmm(muyL, V_b))
         rate = (mxe.abs() ** 2 + mye.abs() ** 2) / 2.0
+        freqs = line_positions(H_B, E_b, V_b, [mxe, mye])
     else:
         rate = mxe.abs() ** 2
+        freqs = line_positions(H_B, E_b, V_b, [mxe])
+    freqs = freqs[:, u_idx, v_idx].abs()             # (M, P) MHz
     rate_uv = rate[:, u_idx, v_idx]                  # (M, P)
 
     if torch.is_tensor(ExciteWidth):

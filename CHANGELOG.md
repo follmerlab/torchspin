@@ -6,6 +6,35 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+**Results that change:** `evolve` (all six incrementation schemes), and `pepper` with `Method='matrix'` for
+equal electrons that are uncoupled or coupled by less than about 1e-4 MHz. Every other change below concerns gradients only.
+
+### Fixed
+
+- **`evolve` returned a wrong signal for most detectors and densities.** Two independent errors, both present since
+  0.3.0. (1) The detector was transposed: the signal was Tr(D^T rho) instead of Tr(D rho). Only a detector
+  that equals its transpose was unaffected; for the others the sign, the phase or the whole signal
+  was wrong. (2) In the schemes `[1,1]`, `[1,-1]`, `[1,1,2]` and `[1,-1,2]` the phases of the second evolution
+  were applied to the wrong side, also with a symmetric detector: a DEER-like `[1,-1]` experiment gave a constant without modulation. In
+  addition, the caller's list of mixing propagators was overwritten. All schemes now agree with
+  direct propagation of the density matrix to 1e-14 (1D, 2D, mixing propagators, complex operators, two Hamiltonians).
+  **Recompute what you calculated with `evolve`.** No other torchspin function uses it; `saffron`, `spidyan` and
+  `saffron_thyme` passed the same signed comparison and are unchanged.
+- **`pepper` lost or gained intensity for equal electrons without coupling.** The lines of a degenerate level were computed with a
+  different basis of that level for each line, and transitions were chosen by the rates of single
+  states. On a coarse grid the error was about 10 % of the maximum for two and 15 % for three equal electrons with `ee = 0`. The integral is now
+  n 2^(n-1) times that of one electron. Spectra with equivalent nuclei change by less than 1e-5 of the maximum in the cases tested.
+- **A coupling that is a parameter with the value zero keeps its derivative.** `A`, `Q`, `D`, `ee`, `nn`, `Ham*`, crystal-field and
+  spin-orbit terms were left out of the Hamiltonian if their value was zero, so a fit or a training that
+  started at zero had no gradient and never moved. Missing couplings and constant zeros are still left out. `salt`
+  no longer takes the first-order path for a parameter `Q = 0` (its gradient was exactly 0).
+- **`saffron` gradients where nuclear levels coincide.** Equivalent nuclei gave NaN without the product rule. Such orientations now use
+  propagators, whose derivative is exact there; values do not change. For S > 1/2 the derivative of the
+  transition weights (with respect to g and D) was missing; it is included now. With the product rule, gradients always use the time domain.
+- **Gradients at degenerate levels no longer depend on the basis the solver returns** in `curry` (axial D, no field), `orisel`,
+  `pepper` and `differentiable_spectrum(method='broadband')`. The gradient of `torchspin._linalg.eigh` is by
+  itself not sufficient there, contrary to what its documentation said. `endorfrq` no longer gives NaN.
+
 ## [1.1.0] — 2026-12-27
 
 **Default results that change:** powder spectra of systems with several nuclei (`pepper`, B135), the
