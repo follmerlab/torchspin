@@ -31,6 +31,7 @@ other routines instead of letting one bad matrix abort a whole orientation batch
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -245,6 +246,54 @@ class _EighDegenerateSafe(torch.autograd.Function):
             inner = inner + F.to(V.dtype) * (Vh @ gV)
         gH = V @ inner @ Vh
         return 0.5 * (gH + gH.conj().transpose(-2, -1))
+
+
+class _Propagators(torch.autograd.Function):
+    """``exp(-2 pi i H t)``, see :func:`propagators`."""
+
+    @staticmethod
+    def forward(ctx, H, t):
+        L, V = eigh(H.detach())
+        ctx.save_for_backward(H, t, L, V)
+        p = torch.exp((-2j * math.pi) * (t.unsqueeze(-1) * L.unsqueeze(-2)))            # (..., T, n)
+        V = V.unsqueeze(-3)
+        return (V * p.unsqueeze(-2)) @ V.conj().transpose(-2, -1)
+
+    @staticmethod
+    def backward(ctx, gU):
+        H, t, L, V = ctx.saved_tensors
+        if torch.is_grad_enabled() and H.requires_grad:            # second derivatives
+            L, V = eigh(H)
+        V = V.unsqueeze(-3)
+        Vh = V.conj().transpose(-2, -1)
+        # divided differences (f(a) - f(b))/(a - b) of f(x) = exp(-2 pi i t x); the product
+        # with sinc has no small denominator, a = b included
+        a, b = L.unsqueeze(-1).unsqueeze(-3), L.unsqueeze(-2).unsqueeze(-3)
+        t = t.reshape(-1, 1, 1)
+        dd = (-2j * math.pi * t) * torch.exp((-1j * math.pi) * (t * (a + b))) * torch.sinc(t * (a - b))
+        gH = (V @ (dd.conj() * (Vh @ gU @ V)) @ Vh).sum(dim=-3)
+        return 0.5 * (gH + gH.conj().transpose(-2, -1)), None
+
+
+def propagators(H: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """``exp(-2 pi i H t_k)`` for Hermitian ``H`` (..., n, n) and real times ``t`` (T,):
+    (..., T, n, n).
+
+    The gradient with respect to ``H`` is exact for coinciding levels too, unlike the one of
+    a propagator written with the output of :func:`eigh`: that one lacks the terms that
+    connect the states of a degenerate level (1/(a - b) is undefined for them).
+    """
+    return _Propagators.apply(H, t)
+
+
+def close_levels(E: torch.Tensor, rtol: float = 1e-6) -> torch.Tensor:
+    """True for every row of ascending levels ``E`` (..., n) in which two levels are closer
+    than ``rtol`` times the largest |level|: derivatives through :func:`eigh` are inexact
+    there (at equal levels terms are missing, next to it round-off is amplified)."""
+    E = E.detach()
+    if E.shape[-1] < 2:
+        return torch.zeros(E.shape[:-1], dtype=torch.bool, device=E.device)
+    return (E[..., 1:] - E[..., :-1]).amin(dim=-1) <= rtol * E.abs().amax(dim=-1)
 
 
 def _cuda_chunk(nb: int, device) -> int:

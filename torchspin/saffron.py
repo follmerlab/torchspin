@@ -17,6 +17,7 @@ from typing import Optional, Union
 import numpy as np
 import torch
 
+from torchspin._linalg import close_levels, eigh as _eigh
 from torchspin.constants import BMAGN, NMAGN, PLANCK, GFREE
 from torchspin.ham import ham as _ham_full
 from torchspin.hamsymm import grid_symmetry, grid_angles_to_molecular
@@ -728,7 +729,7 @@ def saffron(
                    for t in (sys.g, sys.A, sys.Q, sys.D, getattr(sys, 'ee', None), getattr(sys, 'nn', None),
                              *(getattr(sys, f, None) for f in ('gFrame', 'AFrame', 'QFrame', 'DFrame',
                                                                'eeFrame', 'nnFrame', 'sigmaFrame'))))
-    if on_graph and not opt.TimeDomain and not opt.ProductRule:
+    if on_graph and not opt.TimeDomain:
         # The default frequency-domain accumulation bins every peak into a
         # frequency bin before the inverse FFT (EasySpin sf_peaks), which is not
         # differentiable in the peak frequencies; the time-domain evolution
@@ -1119,7 +1120,7 @@ def saffron(
     # which then has nothing left to do.
     batched = (two_manifolds and not is_endor and exp_id in (1, 2, 3, 4)
                and not opt.ProductRule)
-    from torchspin import saffron_batch
+    from torchspin import _saffron_grad, saffron_batch
     batched = batched and saffron_batch.ENABLED
     if batched:
         phi_d = phi_arr.to(device=device, dtype=torch.float64)
@@ -1196,7 +1197,7 @@ def saffron(
             muzL_e = zLab_M[0]*mux_e + zLab_M[1]*muy_e + zLab_M[2]*muz_e
             H_e = H0_e - exp.Field * muzL_e
             H_e = (H_e + H_e.conj().T) / 2
-            E_eig, V_eig = torch.linalg.eigh(H_e)
+            E_eig, V_eig = _eigh(H_e)
             manifold_S = []
             for iM in range(n_el_dim):
                 vec = V_eig[:, iM]
@@ -1228,7 +1229,7 @@ def saffron(
                 continue
             transitions_list = list(zip(
                 a_idx_t.tolist(), b_idx_t.tolist(),
-                lower_tri[a_idx_t, b_idx_t].tolist(),
+                lower_tri[a_idx_t, b_idx_t].unbind() if on_graph else lower_tri[a_idx_t, b_idx_t].tolist(),
             ))
 
         # --- Loop over EPR transitions (one for S=1/2, multiple for S>1/2) ---
@@ -1250,6 +1251,7 @@ def saffron(
                 sub = nuc_subspaces[i_space]
                 manifold_E = [None, None]
                 manifold_V = [None, None]
+                manifold_H = [None, None]
 
                 for i_m in range(2):  # 0=alpha-like, 1=beta-like
                     S_exp = manifold_S_pair[i_m]
@@ -1261,9 +1263,33 @@ def saffron(
                         S_exp[1] * sub.Hhfy +
                         S_exp[2] * sub.Hhfz)
                     Hnuc = (Hnuc + Hnuc.conj().T) / 2  # Hermitianize
-                    E_vals, V_mat = torch.linalg.eigh(Hnuc)
+                    E_vals, V_mat = (_eigh if on_graph else torch.linalg.eigh)(Hnuc)
+                    manifold_H[i_m] = Hnuc
                     manifold_E[i_m] = E_vals.real
                     manifold_V[i_m] = V_mat
+
+                # Derivatives at close levels need the propagators; custom sequences use
+                # them for every gradient.
+                if on_graph and (exp_id == -1 or any(bool(close_levels(E_)) for E_ in manifold_E)):
+                    Hab = [H_.unsqueeze(0) for H_ in manifold_H]
+                    if exp_id == -1:
+                        steps = _saffron_grad.Steps(Hab, exp.nPoints, exp.dt)
+                        tds = []
+                        for ip in range(n_pathways):
+                            G, D, mixing = _saffron_grad.custom_pathway(
+                                exp, custom_pathways['free_l'][ip], custom_pathways['free_r'][ip], Hab)
+                            tds.append(pf[ip] * prefactor * _saffron_grad.signal(
+                                inc_scheme_id, steps, custom_pathways['idx_inc_l'][ip],
+                                custom_pathways['idx_inc_r'][ip], G, D, mixing))
+                    else:
+                        amp = torch.as_tensor(pf[0] * prefactor, dtype=torch.float64, device=device).reshape(1)
+                        tds = _saffron_grad.predefined(exp_id, inc_scheme_id, exp, amp, *Hab)
+                    for ip, td_ in enumerate(tds):
+                        if opt.ProductRule:
+                            pw_td[(ip, i_space)] = td_
+                        else:
+                            total_td = total_td + td_
+                    continue
 
                 # Overlap matrix: M = Va^H @ Vb
                 Va = manifold_V[0]  # alpha

@@ -21,7 +21,8 @@ sum over orientations of low-rank terms, ``signal[k1, k2] = sum_c L[k1, c]
 R[c, k2]`` with a few columns ``c`` per orientation.  The columns of a chunk
 of orientations are stacked and multiplied once, instead of one small product
 and one full-size addition per orientation; nothing is modified in place, so
-the result stays on the autograd graph.
+the result stays on the autograd graph.  Orientations at which nuclear levels coincide
+take the propagator route of ``_saffron_grad`` when a gradient is wanted.
 """
 from __future__ import annotations
 
@@ -29,9 +30,11 @@ import math
 
 import torch
 
+from torchspin import _saffron_grad
+from torchspin._linalg import close_levels, eigh
 from torchspin.saffron_peaks import _dft_bin
 
-__all__ = ['manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks',
+__all__ = ['manifold_hamiltonians', 'manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks',
            'sf_evolve_batch', 'accumulate_td']
 
 # False restores saffron's per-orientation loop for every simulation (the two
@@ -42,8 +45,8 @@ ENABLED = True
 _CHUNK_ELEMENTS = 1 << 21
 
 
-def manifolds(sub, field: float, zLab: torch.Tensor, quant: torch.Tensor):
-    """Nuclear levels of both electron manifolds for a batch of orientations.
+def manifold_hamiltonians(sub, field: float, zLab: torch.Tensor, quant: torch.Tensor) -> tuple:
+    """Nuclear Hamiltonians of both electron manifolds for a batch of orientations.
 
     Parameters
     ----------
@@ -56,22 +59,26 @@ def manifolds(sub, field: float, zLab: torch.Tensor, quant: torch.Tensor):
 
     Returns
     -------
-    ``(Ea, Eb, M)``: ``(K, N)`` energies of the upper (<S> = +quant/2) and lower
-    manifold and the overlap ``M = Va' Vb``, ``(K, N, N)``.
+    ``(Ha, Hb)``, ``(K, N, N)`` in MHz: the upper (<S> = +quant/2) and lower manifold.
     """
     z = [zLab[:, c].reshape(-1, 1, 1) for c in range(3)]
     Hc = field * (z[0] * sub.Hnzx + z[1] * sub.Hnzy + z[2] * sub.Hnzz) + sub.Hnq
-    levels = []
+    out = []
     for sign in (+0.5, -0.5):
         S = sign * quant
         H = (Hc + S[:, 0].reshape(-1, 1, 1) * sub.Hhfx
              + S[:, 1].reshape(-1, 1, 1) * sub.Hhfy
              + S[:, 2].reshape(-1, 1, 1) * sub.Hhfz)
-        H = (H + H.conj().transpose(-1, -2)) / 2
-        E, V = torch.linalg.eigh(H)
-        levels.append((E.real, V))
-    (Ea, Va), (Eb, Vb) = levels
-    return Ea, Eb, Va.conj().transpose(-1, -2) @ Vb
+        out.append((H + H.conj().transpose(-1, -2)) / 2)
+    return tuple(out)
+
+
+def manifolds(Ha: torch.Tensor, Hb: torch.Tensor):
+    """``(Ea, Eb, M)`` of the Hamiltonians of the upper and lower manifold: energies
+    ``(K, N)`` and overlap ``M = Va' Vb``, ``(K, N, N)``."""
+    solve = eigh if Ha.requires_grad or Hb.requires_grad else torch.linalg.eigh
+    (Ea, Va), (Eb, Vb) = solve(Ha), solve(Hb)
+    return Ea.real, Eb.real, Va.conj().transpose(-1, -2) @ Vb
 
 
 def _sandwich(E: torch.Tensor, t: float, X: torch.Tensor, sign: float) -> torch.Tensor:
@@ -185,7 +192,7 @@ def accumulate_peaks(exp_id: int, inc_scheme_id: int, exp, pf0: float,
     for sub in subspaces:
         N = sub.Hnq.shape[0]
         for sl in _chunks(zLab.shape[0], N ** 4):
-            Ea, Eb, M = manifolds(sub, exp.Field, zLab[sl], quant[sl])
+            Ea, Eb, M = manifolds(*manifold_hamiltonians(sub, exp.Field, zLab[sl], quant[sl]))
             for G, D, mix, fl, fr in pathways(exp_id, exp, pf0 * weight[sl], Ea, Eb, M):
                 sf_peaks_batch(inc_scheme_id, buff_re, buff_im, exp.dt, fl, fr, Ea, Eb, G, D, *mix)
 
@@ -278,9 +285,21 @@ def accumulate_td(exp_id: int, inc_scheme_id: int, exp, pf0: float,
     for sub in subspaces:
         N = sub.Hnq.shape[0]
         for sl in _chunks(zLab.shape[0], n_max * N * N):
-            Ea, Eb, M = manifolds(sub, exp.Field, zLab[sl], quant[sl])
+            Ha, Hb = manifold_hamiltonians(sub, exp.Field, zLab[sl], quant[sl])
+            Ea, Eb, M = manifolds(Ha, Hb)
+            amp = pf0 * weight[sl]
+            if Ha.requires_grad or Hb.requires_grad:
+                # derivatives at close levels need the propagators
+                close = close_levels(Ea) | close_levels(Eb)
+                if bool(close.any()):
+                    for sc in _chunks(int(close.sum()), n_max * N ** 3):
+                        k = torch.nonzero(close).squeeze(1)[sc]
+                        parts += _saffron_grad.predefined(exp_id, inc_scheme_id, exp, amp[k], Ha[k], Hb[k])
+                    Ea, Eb, M, amp = Ea[~close], Eb[~close], M[~close], amp[~close]
+                    if amp.numel() == 0:
+                        continue
             cache: dict = {}
-            for G, D, mix, fl, fr in pathways(exp_id, exp, pf0 * weight[sl], Ea, Eb, M):
+            for G, D, mix, fl, fr in pathways(exp_id, exp, amp, Ea, Eb, M):
                 parts.append(sf_evolve_batch(inc_scheme_id, exp.nPoints, exp.dt, fl, fr,
                                              Ea, Eb, G, D, *mix, cache=cache))
     if not parts:
