@@ -18,6 +18,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.rotations import erot
 from torchspin.spinops import sop
 from torchspin.spinsystem import SpinSystem
@@ -75,7 +76,7 @@ def ham_nq(
         else:
             Q = torch.diag(sys.Q[i0, :]).double().to(device=device)  # (3,3) diagonal
 
-        if not Q.any():
+        if absent(Q):
             continue
 
         # Rotate Q into molecular frame

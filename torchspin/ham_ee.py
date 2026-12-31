@@ -21,6 +21,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.rotations import erot
 from torchspin.spinops import sop
 from torchspin.spinsystem import SpinSystem
@@ -95,8 +96,8 @@ def ham_ee(
 
     if n_electrons < 2:
         return H
-    has_ee2 = getattr(sys, 'ee2', None) is not None and bool(sys.ee2.any())
-    if (sys.ee is None or not sys.ee.any()) and not has_ee2:
+    has_ee2 = not absent(sys.ee2)
+    if absent(sys.ee) and not has_ee2:
         return H
 
     if eSpins is None:
@@ -123,10 +124,6 @@ def ham_ee(
         else:
             J = torch.diag(sys.ee[iPair, :]).double().to(device=device)  # (3,3) diagonal
 
-        if not J.any():
-            # Check for biquadratic term below even if J is zero
-            pass
-
         # Rotate J into molecular frame
         # angles stay a tensor (differentiable erot); the detached list only
         # decides whether to rotate
@@ -137,7 +134,7 @@ def ham_ee(
             R_ee2M = R_M2ee.T
             J = R_ee2M.double() @ J @ R_ee2M.T.double()
 
-        if J.any():
+        if not absent(J):
             # Bilinear term: S_a · J · S_b
             for c1 in range(3):
                 Sc1 = sop(all_spins, [[eSp1, c1 + 1]], dtype=dtype, device=device)
@@ -145,12 +142,12 @@ def ham_ee(
                     Sc2 = sop(all_spins, [[eSp2, c2 + 1]], dtype=dtype, device=device)
                     H = H + J[c1, c2].to(dtype) * (Sc1 @ Sc2)
         # Isotropic biquadratic exchange +ee2·(S1·S2)² (EasySpin ham_ee.m)
-        if has_ee2 and float(sys.ee2[iPair]) != 0.0:
+        if has_ee2 and not absent(sys.ee2[iPair]):
             S1S2 = torch.zeros(n_states, n_states, dtype=dtype, device=device)
             for c in range(3):
                 S1S2 = S1S2 + sop(all_spins, [[eSp1, c + 1]], dtype=dtype, device=device) @ \
                     sop(all_spins, [[eSp2, c + 1]], dtype=dtype, device=device)
-            H = H + float(sys.ee2[iPair]) * (S1S2 @ S1S2)
+            H = H + sys.ee2[iPair].to(dtype=dtype, device=device) * (S1S2 @ S1S2)
 
     H = (H + H.conj().T) / 2
     return H

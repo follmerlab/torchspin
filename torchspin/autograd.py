@@ -36,7 +36,7 @@ from typing import Optional
 
 import torch
 
-from torchspin._linalg import eigh
+from torchspin._linalg import eigh, line_levels
 
 __all__ = ['differentiable_spectrum', 'inputs_require_grad']
 
@@ -275,9 +275,6 @@ def _broadband_spectrum(
         if nTrans == 0:
             continue
 
-        # Transition frequencies: ΔE[b, t] = E[b, j] - E[b, i]  (MHz)
-        dE = E[:, idx_j] - E[:, idx_i]  # (nB, nTrans)
-
         # Transition intensities: perpendicular-mode transition rate
         # TR = (|μ_L|² − |n·μ_L|²) / 2 where μ_L = (<i|μ|j>) vector
         # Compute matrix elements of mux, muy, muz in eigenbasis at each B
@@ -295,15 +292,21 @@ def _broadband_spectrum(
         muzL_sq = muzL_me.abs().pow(2).real
         TR = (mu_sq - muzL_sq) / 2.0  # (nB, nTrans)
 
+        # Levels and frequencies of the transitions, ΔE[b, t] = E[b, j] - E[b, i]  (MHz)
+        Vh = V.conj().transpose(-2, -1)
+        amplitudes = [(0.5, Vh @ op @ V) for op in (mux, muy, muz)] + [(-0.5, Vh @ muzL @ V)]
+        Ei, Ej = line_levels(H_batch, E, V, amplitudes)
+        Ei, Ej = Ei[:, idx_i, idx_j], Ej[:, idx_i, idx_j]              # (nB, nTrans)
+        dE = Ej - Ei
+
         # Boltzmann population factor
         if Temperature is not None and Temperature > 0:
             kT_MHz = BOLTZMANN * Temperature / (PLANCK * 1e6)  # kT in MHz
             # populations: exp(-E/kT), normalized per B-point
             E_shifted = E - E[:, 0:1]  # shift so lowest = 0
-            pops = torch.exp(-E_shifted / kT_MHz)  # (nB, n)
-            pops = pops / pops.sum(dim=1, keepdim=True)
-            # polarisation = pop_i - pop_j for each transition
-            pol = pops[:, idx_i] - pops[:, idx_j]  # (nB, nTrans)
+            Z = torch.exp(-E_shifted / kT_MHz).sum(dim=1, keepdim=True)
+            # polarization = pop_i - pop_j for each transition
+            pol = (torch.exp(-(Ei - E[:, 0:1]) / kT_MHz) - torch.exp(-(Ej - E[:, 0:1]) / kT_MHz)) / Z
         else:
             pol = torch.ones(1, 1, dtype=dtype, device=_dev)
 

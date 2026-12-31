@@ -2197,10 +2197,19 @@ differentiable through the same approach (`test_salt_autograd.py`,
 `test_garlic_autograd.py`); `garlic` switches its nearest-bin stick spectrum to
 the two-bin linear split for grad tensors (sub-bin quantisation difference).
 `saffron` is differentiable for ESEEM/HYSCORE with grad tensors (returns tensors
-and uses `TimeDomain=True` accumulation; Mims-ENDOR raises). `chili` has
+and uses `TimeDomain=True` accumulation; Mims-ENDOR raises), also where nuclear levels
+coincide. Custom sequences and those orientations take a route that is 2-8 times slower. `chili` has
 first derivatives with respect to the spin system since 1.1.0 (`chili_grad.py`), not for
 `Potential` coefficients, with `PostConvNucs` or with a solver other than the default;
 `curry` is pure torch and differentiable.
+
+Degenerate levels (equivalent nuclei, uncoupled electrons, axial D, no field): gradients are exact for
+sums over the coinciding lines at one orientation. `pepper` and `salt` interpolate lines between
+orientations, where the gradient of a degenerate pair is right to the interpolation error only (two uncoupled
+electrons: 5e-3 at `GridSize=[10, 2]`, 5e-5 at `[30, 2]`, relative). In `salt` the selection of
+transitions is not differentiable and can jump where levels cross: two equal 14N (A = 20/24/30, Q = -1/-1.4/2.4 MHz, 338 mT) lose 4 % of the integral with
+the default `Threshold`, a change of A by 1e-4 MHz brings it back, and finite differences across that jump
+disagree with the gradient by up to 30 %. `Threshold = 0` removes both. `resfreqs_matrix` and `endorfrq_perturb` are not differentiable.
 
 ## Platform and dependency support
 

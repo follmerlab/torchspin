@@ -17,6 +17,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.ham_ee import _validate_pair_spins
 from torchspin.rotations import erot
 from torchspin.spinops import sop
@@ -40,8 +41,8 @@ def ham_nn(
         1-based indices of nuclear spins to include: at least 2, each in
         ``1..nNuclei``, no duplicates; otherwise ``ValueError`` is raised (as
         in EasySpin).  Ignored (zero matrix returned) when the system has
-        fewer than 2 nuclei or ``nn`` is absent or all zero, as in
-        EasySpin.  Defaults to all nuclei.
+        fewer than 2 nuclei or ``nn`` is absent or a constant zero,
+        as in EasySpin.  Defaults to all nuclei.
     dtype:
         Output dtype.  Default ``torch.complex128``.
     device:
@@ -61,7 +62,7 @@ def ham_nn(
 
     # EasySpin ham_nn.m returns before checking nSpins when there are fewer
     # than 2 nuclei or nn is absent or all zero
-    if n_nuclei < 2 or sys.nn is None or not bool(sys.nn.any()):
+    if n_nuclei < 2 or absent(sys.nn):
         return H
 
     if nSpins is None:
@@ -84,7 +85,7 @@ def ham_nn(
         else:
             J = torch.diag(sys.nn[iPair, :]).double().to(device=device)  # (3,3) diagonal
 
-        if not J.any():
+        if absent(J):
             continue
 
         # Rotate J into molecular frame

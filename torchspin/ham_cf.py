@@ -23,6 +23,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.spinsystem import SpinSystem
 from torchspin.stev import stev
 
@@ -95,20 +96,20 @@ def ham_cf(
                 )
 
             row = CFk[iL_0based]
-            if torch.all(row == 0):
+            if absent(row):
                 continue
 
             # iSpin for stev is 1-based index into Spins list
             iSpin = offset + iL_1based  # 1-based
 
             for iq in range(2 * k + 1):
-                coeff = row[iq].item()
-                if coeff == 0:
+                coeff = row[iq]
+                if absent(coeff):
                     continue
                 # q goes from k down to -k
                 q = k - iq
                 Op = stev(all_spins, k, q, iSpin=iSpin, dtype=dtype)
-                H = H + coeff * Op.to(device=device)
+                H = H + coeff.to(dtype=dtype, device=device) * Op.to(device=device)
 
     # Hermitianize
     H = (H + H.conj().T) / 2

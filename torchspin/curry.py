@@ -39,7 +39,7 @@ import math
 from typing import Union
 
 import torch
-from torchspin._linalg import eigh as _eigh
+from torchspin._linalg import eigh as _eigh, level_block
 
 from torchspin.constants import BMAGN, BOLTZMANN, PLANCK
 from torchspin.ham import ham
@@ -194,8 +194,15 @@ def curry(
         pop_Bd = pop_Bd_raw / Z_Bd
 
         # ⟨μ_z⟩ = Σ_k pop_k * diag_k: (nB, nT)
-        mu_z  = (pop_B  * muzL_diag_B.unsqueeze(1)).sum(dim=2)   # (nB, nT)
-        mu_z2 = (pop_Bd * muzL_diag_Bd.unsqueeze(1)).sum(dim=2)  # (nB, nT)
+        # (the derivative of a trace over a degenerate level needs its off-diagonal elements)
+        thermal = _level_term(H_batch, E_batch, V_batch, muzL)
+        if thermal is not None:
+            muzL_B = muzL_diag_B.unsqueeze(1) - beta_arr[None, :, None] * thermal[:nB].unsqueeze(1)
+            muzL_Bd = muzL_diag_Bd.unsqueeze(1) - beta_arr[None, :, None] * thermal[nB:].unsqueeze(1)
+        else:
+            muzL_B, muzL_Bd = muzL_diag_B.unsqueeze(1), muzL_diag_Bd.unsqueeze(1)
+        mu_z  = (pop_B  * muzL_B).sum(dim=2)                     # (nB, nT)
+        mu_z2 = (pop_Bd * muzL_Bd).sum(dim=2)                    # (nB, nT)
 
         # Accumulate moment (MHz/mT → J/T → Bohr magnetons)
         mu_BM_out  += w * (mu_z  * _MHZ_PER_MT_TO_J_PER_T / BMAGN)
@@ -216,6 +223,16 @@ def _to_1d_float64(x) -> torch.Tensor:
     if not isinstance(x, torch.Tensor):
         x = torch.tensor(x, dtype=torch.float64)
     return x.to(dtype=torch.float64).reshape(-1)
+
+
+def _level_term(H, E, V, muzL):
+    """``sum_{l != k} Re(<k|dH|l> <l|muzL|k>)`` within the degenerate levels, (nB, n): its value
+    is 0; times -beta it completes the derivative of the thermal average.  None if not needed."""
+    block = level_block(H, E, V)
+    if block is None:
+        return None
+    Vd = V.detach()
+    return (block[0] * (Vd.conj().transpose(-2, -1) @ muzL @ Vd).transpose(-2, -1)).sum(dim=-1).real
 
 
 def _muzL_diag_batch(muzL: torch.Tensor, V_batch: torch.Tensor) -> torch.Tensor:

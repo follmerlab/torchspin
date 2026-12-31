@@ -1396,8 +1396,11 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     degenerate level clusters before the maximum and the threshold, and the
     pairs returned are the cluster labels of :func:`resfreqs_batch`
     (first level of each cluster); the levels do not depend on the orientation
-    there, so the small grid is enough."""
-    from torchspin._linalg import eigh
+    there, so the small grid is enough.
+
+    In a field, a pair of degenerate levels is judged by the sum over their states (the
+    single rates depend on the basis the solver returned) against the largest single rate."""
+    from torchspin._linalg import eigh, level_sums
     from torchspin.excitation import excitation_geometry, exp_mw_mode
     thr = float(opt.Threshold)
     n = H0.shape[0]
@@ -1415,6 +1418,7 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
     dev = H0.device
     H0, E = H0.detach(), -torch.stack([mux, muy, muz]).detach()
     max_rate = torch.zeros(n, n, dtype=torch.float64, device=dev)
+    level_rate = max_rate.clone()
     chunk = max(8, 2_000_000 // (n * n))
     for B, ph, th in ((b, p, t) for b, ps, ts in todo for p, t in zip(ps.split(chunk), ts.split(chunk))):
         st, ct, sp, cp = torch.sin(th), torch.cos(th), torch.sin(ph), torch.cos(ph)
@@ -1430,7 +1434,7 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
             for power, Q in ((2, Q2), (3, Q3)):
                 if Q is not None:
                     H_c = H_c + B ** power * Q.detach().to(device=dev, dtype=H_c.dtype)
-        V = eigh(H_c)[1]
+        E_c, V = eigh(H_c)
         Vh = V.mH
         if geom.parallel:
             rate = (Vh @ EzL @ V).abs() ** 2
@@ -1439,6 +1443,7 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
             yL = torch.stack([-sp, cp, torch.zeros_like(sp)], dim=1)
             rate = ((Vh @ along(xL) @ V).abs() ** 2 + (Vh @ along(yL) @ V).abs() ** 2) / 2
         max_rate = torch.maximum(max_rate, rate.amax(dim=0).to(torch.float64))
+        level_rate = torch.maximum(level_rate, level_sums(E_c, rate).amax(dim=0).to(torch.float64))
     keep = torch.triu(torch.ones(n, n, dtype=torch.bool, device=dev), diagonal=1)
     if sys.nNuclei > 0 and not freq_sweep:   # frequency sweeps may reach fields where A mixes the levels (B163)
         nu = float(exp.mwFreq) * 1e3   # MHz
@@ -1452,7 +1457,7 @@ def _preselect_pairs(H0, mux, muy, muz, sys, exp, opt, B_center, freq_sweep=Fals
             keep &= el_idx.unsqueeze(1) != el_idx.unsqueeze(0)   # drop pure nuclear transitions
     rates = max_rate[keep]
     cutoff = thr * float(rates.detach().max()) if rates.numel() else 0.0
-    sel = keep & (max_rate > cutoff)
+    sel = keep & (level_rate > cutoff)
     ii, jj = torch.nonzero(sel, as_tuple=True)
     return [(int(a), int(b)) for a, b in zip(ii.tolist(), jj.tolist())]
 

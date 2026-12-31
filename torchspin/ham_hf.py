@@ -16,6 +16,7 @@ from typing import Optional
 
 import torch
 
+from torchspin._coupling import absent
 from torchspin.rotations import erot
 from torchspin.spinops import sop
 from torchspin.spinsystem import SpinSystem
@@ -96,7 +97,7 @@ def ham_hf(
             else:
                 A = torch.diag(A_tensor[n0, eidx]).double().to(device=device)  # (3,3) diagonal
 
-            if not A.any():
+            if absent(A):
                 continue
 
             # Rotate A into molecular frame
