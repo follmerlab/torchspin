@@ -43,6 +43,20 @@ ENDOR
 
    salt
 
+Mossbauer
+---------
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   mossbauer
+   MossbauerExperiment
+   MossbauerOptions
+   mms2mhz
+   kg2mhz
+   doppler_shift
+
 Magnetometry
 ------------
 

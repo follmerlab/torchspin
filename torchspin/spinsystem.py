@@ -355,6 +355,16 @@ class SpinSystem:
         with the Gaussian strains.  Not an EasySpin field.  See
         KNOWN_LIMITATIONS.md, "Simulator — Lorentzian strain,
         ``SpinSystem.HStrainL`` (0.7.7)".  Default ``None``.
+    IsomerShift, QuadSplit, EFGeta : float or array_like, shape (nNuclei,), optional
+        57Fe isomer shift and quadrupole splitting (mm/s) and asymmetry parameter of the
+        electric field gradient, read by :func:`torchspin.mossbauer` only.  ``QuadSplit`` is
+        the full splitting, with the sign of ``Vzz``.  Not EasySpin fields.
+    EFGFrame : array_like, shape (nNuclei, 3), optional
+        Euler angles (rad) of the electric field gradient, as ``AFrame``.
+    lwMoss : array_like, shape (nNuclei, 2), optional
+        Mossbauer line widths FWHM (mm/s), ``[Gaussian, Lorentzian]``.
+    MossWeight : float or array_like, shape (nNuclei,), optional
+        Relative area of each 57Fe (enrichment, recoil-free fraction).  Default 1.
 
     Attributes
     ----------
@@ -505,6 +515,13 @@ class SpinSystem:
     # Lorentzian frequency-domain strain width, [3] MHz FWHM, molecular frame
     # (pepper only; not with the Gaussian strains). Default None.
     HStrainL: Optional[list | torch.Tensor] = None
+    # 57Fe Mossbauer parameters, one row per nucleus (torchspin.mossbauer only)
+    IsomerShift: Optional[list | torch.Tensor] = None  # mm/s
+    QuadSplit: Optional[list | torch.Tensor] = None    # mm/s, full splitting with the sign of Vzz
+    EFGeta: Optional[list | torch.Tensor] = None       # asymmetry of the electric field gradient, 0 to 1
+    EFGFrame: Optional[list | torch.Tensor] = None     # Euler angles, shape (nNuclei, 3)
+    lwMoss: Optional[list | torch.Tensor] = None       # mm/s FWHM, [Gaussian, Lorentzian] per nucleus
+    MossWeight: Optional[list | torch.Tensor] = None   # relative area per nucleus
     # Internal: nuclear spin quantum numbers that replace those of the isotopes in
     # Nucs (None entries keep the isotope's spin).  Set by
     # torchspin.equivnuclei for the total-spin blocks of a set of equivalent
@@ -879,6 +896,12 @@ class SpinSystem:
                 raise ValueError(
                     f'Spin system field eeFrame has wrong size {tuple(self.eeFrame.shape)} for the given '
                     f'spins: expected ({n_pairs}, 3) Euler angles, one row per electron pair.')
+
+        # --- 57Fe Mossbauer parameters ---
+        for name, width in _MOSSBAUER_FIELDS.items():
+            x = getattr(self, name)
+            if x is not None:
+                setattr(self, name, _mossbauer_rows(x, n_n, width, name))
 
         # --- gnscale ---
         if self.gnscale is None:
@@ -1790,6 +1813,13 @@ def nucspinadd(sys: 'SpinSystem', nuc: str, A=None, Q=None,
         kw['sigma'] = torch.cat([sys.sigma, sig_new], dim=0)
         kw['sigmaFrame'] = torch.cat([sys.sigmaFrame, torch.zeros(1, 3, dtype=f64)], dim=0)
 
+    # the new nucleus has no Mossbauer parameters: zeros (weight 1; the width of the last nucleus)
+    for name in _MOSSBAUER_FIELDS:
+        x = getattr(sys, name)
+        if x is not None:
+            new = {'MossWeight': torch.ones_like(x[-1:]), 'lwMoss': x[-1:]}.get(name, torch.zeros_like(x[-1:]))
+            kw[name] = torch.cat([x, new])
+
     kw['nn'] = kw['nnFrame'] = None
     if sys.Abund is not None:
         kw['Abund'] = _abund_per_nucleus(sys.Abund, n_n) + [None]
@@ -2010,7 +2040,7 @@ def _filter_nuclei(sys: 'SpinSystem', keep: list[int], where: str = 'nucspinrmv'
                          f"nucleus-nucleus couplings), as in EasySpin.")
     kw = _init_kwargs(sys)
     kw['Nucs'] = [sys.Nucs[i] for i in keep]
-    per_nucleus = ('AFrame', 'gnscale', 'sigma', 'sigmaFrame', 'Q', 'QFrame')
+    per_nucleus = ('AFrame', 'gnscale', 'sigma', 'sigmaFrame', 'Q', 'QFrame') + tuple(_MOSSBAUER_FIELDS)
     if keep:
         kw['n'] = [sys.n[i] for i in keep]
         if sys.A_ is not None:
@@ -2340,6 +2370,23 @@ def _three_widths(x, name: str) -> Optional[torch.Tensor]:
         return t
     raise ValueError(
         f'{name} must have 3 elements (or 1, [x] -> [x x x], or 2, [x y] -> [x x y]); got {t.numel()}.')
+
+
+#: Mossbauer fields of SpinSystem and their number of values per nucleus
+_MOSSBAUER_FIELDS = {'IsomerShift': 1, 'QuadSplit': 1, 'EFGeta': 1, 'EFGFrame': 3, 'lwMoss': 2, 'MossWeight': 1}
+
+
+def _mossbauer_rows(x, n_n: int, width: int, name: str) -> torch.Tensor:
+    """Normalize a Mossbauer field to ``(nNuclei,)`` or ``(nNuclei, width)``; one row given
+    for several nuclei applies to each of them."""
+    t = _to_tensor(x, torch.float64)
+    shape = (n_n,) if width == 1 else (n_n, width)
+    if tuple(t.shape) == shape:
+        return t
+    if n_n > 0 and t.numel() == width:
+        return t.reshape(shape[1:]).expand(shape).clone()
+    raise ValueError(f'Spin system field {name} has wrong size {tuple(t.shape)} for {n_n} nucleus/nuclei: '
+                     f'expected {shape}, or {width} value(s) for all of them.')
 
 
 def _euler_rows(x, n_rows: int, name: str) -> torch.Tensor:

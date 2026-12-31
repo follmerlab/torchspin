@@ -69,6 +69,7 @@ from torchspin.fitstats import (profile_likelihood, residual_bootstrap,
 from torchspin.experiment import Experiment, Options
 from torchspin.curry import curry
 from torchspin.fastmotion import fastmotion
+from torchspin.mossbauer import mossbauer, MossbauerExperiment, MossbauerOptions, mms2mhz, kg2mhz, doppler_shift
 from torchspin.garlic import garlic
 from torchspin.ham import ham
 from torchspin.levels import levels
@@ -190,6 +191,13 @@ __all__ = [
     'sphrand',
     'makespec',
     'convspec',
+    # Mossbauer
+    'mossbauer',
+    'MossbauerExperiment',
+    'MossbauerOptions',
+    'mms2mhz',
+    'kg2mhz',
+    'doppler_shift',
     # Magnetometry
     'curry',
     # Data I/O (save)

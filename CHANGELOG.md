@@ -18,8 +18,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `esfit`: error bars of parameters of very different size, which were far too small (B157).
 - Batch functions: summed output with `Sys.weight` (B167).
 
+### Added
+
+- **`mossbauer`: 57Fe Mossbauer powder spectra from the same `SpinSystem` as `pepper`**, for slow and fast
+  relaxation and any rate in between (`Relaxation=rate` in 1/s, or `PhononRate` for rates that follow from the electron levels), gamma rays perpendicular or parallel to the field, several iron sites and coupled electron spins.
+  `Method='auto'` (default) treats only the electron levels that the hyperfine coupling mixes together with the
+  nucleus and the rest in second order; `'full'` and `'decoupled'` are there for comparison. A list of
+  experiments (fields, temperatures) is simulated together, `doppler_shift` gives the second-order Doppler shift.
+  `jacobian` takes the derivatives orientation batch by batch, so memory stays bounded. Gradients reach every parameter, and `esfit` uses exact derivatives, also in a
+  joint fit with EPR. New `SpinSystem` fields `IsomerShift`, `QuadSplit`, `EFGeta`, `EFGFrame`, `lwMoss` and
+  `MossWeight` (EPR simulators ignore them); `kg2mhz` converts hyperfine couplings from kG. Coupled spins in strong fields and finite relaxation rates are experimental; KNOWN_LIMITATIONS.md lists what has been compared.
+
 ### Fixed
 
+- **`Experiment.ModAmp` no longer rings where the field range ends inside a spectrum.** `fieldmod` padded the
+  spectrum with zeros (as EasySpin does), a step that made the last points wrong by up to 100 % of the maximum and
+  the rest by up to 1 %. High-spin Fe(III) at 9.62 GHz with a range ending at 260 mT: 74 % before, 0.1 % now.
+  Affects `pepper`, `garlic`, `chili` and `fieldmod` with `harmonic >= 1`. Spectra that are zero at both ends do
+  not change. Points closer to an end than half of `ModAmp` still depend on the spectrum beyond it and stay
+  approximate (`Harmonic=2` most). `pepper` also leaves out lines beyond the range, with or without modulation, so
+  the last line width of a range that ends inside a spectrum is not reliable: simulate a wider range and crop it.
+  To compare with EasySpin, use a range that contains the whole spectrum.
 - **`garlic` fast-motion line widths are assigned to the right lines for negative A** (B156). The lines of a nucleus with
   A < 0 (15N, or 14N given with its sign) carried each other's widths, so the high-field and low-field lines were
   exchanged. Spectra with positive A do not change. Correlation times fitted with a negative A should be refitted.
