@@ -6,6 +6,7 @@ Ports of EasySpin's ``larmorfrq``, ``equivsplit``, ``equivcouple``,
 """
 from __future__ import annotations
 
+import math
 from typing import Union
 
 import numpy as np
@@ -285,6 +286,11 @@ def datasmooth(
         Polynomial order for Savitzky-Golay (default 2).
     deriv:
         Derivative order for Savitzky-Golay (default 0 = smoothing only).
+        The result is the ``deriv``-th derivative of the smoothed signal with
+        respect to the point index; divide by ``dx**deriv`` for a derivative
+        with respect to an axis of spacing ``dx``.  (EasySpin's ``datasmooth``
+        returns the polynomial coefficient instead, which is smaller by
+        ``deriv!`` from the second derivative on.)
 
     Returns
     -------
@@ -324,7 +330,8 @@ def datasmooth(
         t = np.arange(-m, m + 1, dtype=float)
         X = t[:, np.newaxis] ** np.arange(poly_order + 1)  # (n_win, p+1)
         F_mat = np.linalg.pinv(X)   # (p+1, n_win)
-        weights = ((-1) ** deriv) * F_mat[deriv, :]
+        # row `deriv` is the polynomial coefficient a_d; the derivative is d! a_d (B190)
+        weights = ((-1) ** deriv) * math.factorial(deriv) * F_mat[deriv, :]
     else:
         raise ValueError(f"datasmooth: unknown method '{method}'. Use 'flat', 'binom', or 'savgol'.")
 

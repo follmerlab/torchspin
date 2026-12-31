@@ -34,6 +34,13 @@ except ImportError:
 from torchspin import SpinSystem
 from torchspin.saffron import saffron, PulseExperiment, SaffronOptions
 
+# EasySpin's saffron weights orientations with exp(-(dnu/W)^2), W = Exp.ExciteWidth
+# (and HStrain added in quadrature).  torchspin's ExciteWidth and HStrain are full
+# widths at half maximum (B188): the same profile needs 2 sqrt(ln 2) = 1.665 times
+# the EasySpin number.  The MATLAB references below were generated with the plain
+# numbers, so the torchspin inputs carry this factor.
+ES_WIDTH = 2.0 * np.sqrt(np.log(2.0))
+
 
 DATA = Path(__file__).parent.parent.parent / "tests" / "data" / "saffron_phase_refs.mat"
 
@@ -173,9 +180,10 @@ def test_hyscore_direct_matches_binned(refs):
 
 def test_hyscore_orientation_selection(refs):
     """HStrain + ExciteWidth orientation selection (13C, no quadrupole)."""
-    sys_kw = dict(SYS_13C, HStrain=[35, 35, 100])
+    # EasySpin: HStrain = [35 35 100], ExciteWidth = 80 (see ES_WIDTH)
+    sys_kw = dict(SYS_13C, HStrain=[35 * ES_WIDTH, 35 * ES_WIDTH, 100 * ES_WIDTH])
     exp_kw = dict(mwFreq=34.7286, Sequence='HYSCORE', tau=0.112, dt=0.008,
-                  nPoints=64, ExciteWidth=80, Field=1238)
+                  nPoints=64, ExciteWidth=80 * ES_WIDTH, Field=1238)
     y = _run(sys_kw, exp_kw, dict(GridSize=15, TimeDomain=True, Expand=2))
     _check(y, refs["y_orisel"], "HYSCORE orientation-selective")
 
@@ -188,14 +196,16 @@ def test_s32_hyscore_narrow_excitation(refs):
     excitation weighting keeps transitions EasySpin discards.
     """
     exp_kw = dict(Sequence='HYSCORE', Field=330, dt=0.012, nPoints=[48, 48],
-                  tau=0.096, t1=0.02, t2=0.03, mwFreq=9.5, ExciteWidth=100)
+                  tau=0.096, t1=0.02, t2=0.03, mwFreq=9.5,
+                  ExciteWidth=100 * ES_WIDTH)             # EasySpin: 100
     y = _run(SYS_S32, exp_kw, dict(GridSize=11, TimeDomain=True))
     _check(y, refs["y_s32_hys"], "S=3/2 HYSCORE (narrow excitation)")
 
 
 def test_s32_3peseem_narrow_excitation(refs):
     exp_kw = dict(Sequence='3pESEEM', Field=330, dt=0.012, nPoints=150,
-                  tau=0.096, T=0.05, mwFreq=9.5, ExciteWidth=100)
+                  tau=0.096, T=0.05, mwFreq=9.5,
+                  ExciteWidth=100 * ES_WIDTH)             # EasySpin: 100
     y = _run(SYS_S32, exp_kw, dict(GridSize=11, TimeDomain=True))
     _check(y, refs["y_s32_3p"], "S=3/2 3pESEEM (narrow excitation)")
 
@@ -250,8 +260,16 @@ def test_mims_endor_single_nucleus(refs):
 
 
 def test_mims_endor_two_nuclei(refs):
-    """Two SHF nuclei: the default switches to EndorMethod 1."""
-    y = _run(SYS_ENDOR_2, E_ENDOR, dict(GridSize=13))
+    """Two SHF nuclei: the default switches to EndorMethod 1.
+
+    EasySpin's method 1 line is exp(-((rf-f)/Gam)^2) with the prefactor of
+    exp(-2((rf-f)/Gam)^2): sqrt(2) broader than Sys.lwEndor and sqrt(2) too
+    large in area (saffron.m:1413).  torchspin's line has the FWHM lwEndor and
+    unit area (B178), so EasySpin's spectrum is sqrt(2) times torchspin's at
+    lwEndor * sqrt(2).
+    """
+    sys_kw = dict(SYS_ENDOR_2, lwEndor=SYS_ENDOR_2['lwEndor'] * np.sqrt(2.0))
+    y = np.sqrt(2.0) * np.asarray(_run(sys_kw, E_ENDOR, dict(GridSize=13)))
     _check(y, refs["y_endor_2nuc"], "MimsENDOR, 2 nuclei")
 
 

@@ -19,6 +19,14 @@ g and D of the *effective Hamiltonian*, which belong to the true spin; the g mat
 Kramers doublets belong to an effective spin 1/2 and are listed in ``OrcaData.kramers_g``.
 ``OrcaData.g_source`` and ``D_source`` say what was used.
 
+Isotopes, multiplicity and jobs
+-------------------------------
+A and Q are the tensors of the isotope the ORCA calculation used, and the nucleus is labeled with
+that isotope (``2H``, ``15N``, ...) in all text formats.  Binary ``.prop`` files do not record it;
+there the most abundant magnetic isotope is assumed.  The spin comes from the multiplicity in the
+file; where a file does not state it, pass ``multiplicity=``.  From a main output with several
+``$new_job`` jobs one job is read (``job=``, default the last).
+
 Usage
 -----
 ::
@@ -384,9 +392,61 @@ def _known_isotope(mass, element: str) -> Optional[str]:
     """``'63Cu'`` for (63, 'Cu') if it is a magnetic isotope in the database, else None."""
     label = f"{int(round(float(mass)))}{element}"
     try:
-        return label if float(nucspin(label)) > 0 else None
+        if float(nucspin(label)) > 0:
+            return label
     except (ValueError, KeyError):
+        pass
+    warnings.warn(
+        f"The ORCA file gives isotope {label}, which is not a magnetic isotope in torchspin's table. "
+        f"The nucleus is labeled {_reference_isotope(element) or element} instead, but its A and Q values "
+        f"are the ones ORCA calculated for {label}: check them before use.", stacklevel=2)
+    return None
+
+
+def _isotope_proptxt(lines: list, i: int, element: str) -> Optional[str]:
+    """Isotope of the nucleus block that starts at line ``i`` of an ORCA 5 property file
+    (``Nucleus: 1 H`` / ``Isotope: 2`` / ``Nuclear Spin:  1.0``), or None if it is not given."""
+    m = re.match(r'\s*Isotope:\s*(\d+)', lines[i + 1]) if i + 1 < len(lines) else None
+    if not m:
         return None
+    isotope = _known_isotope(m.group(1), element)
+    m = re.match(r'\s*Nuclear Spin:\s*([\d.]+)', lines[i + 2]) if i + 2 < len(lines) else None
+    if isotope is not None and m and abs(float(m.group(1)) - float(nucspin(isotope))) > 1e-6:
+        warnings.warn(
+            f"The ORCA file gives nuclear spin {m.group(1)} for {isotope}; torchspin uses "
+            f"{float(nucspin(isotope)):g}. Check the isotope settings of the calculation.", stacklevel=2)
+    return isotope
+
+
+def _set_multiplicity(d: dict, given: Optional[int], kind: str) -> None:
+    """Set ``d['multiplicity']`` and ``d['S']`` from what the file states (``d['multiplicity']``,
+    None if nothing) and what the caller passed (``given``).  A file that does not state the
+    multiplicity is never read as a singlet or doublet without saying so."""
+    found = d.get('multiplicity')
+    if found is not None and given is not None and int(given) != int(found):
+        raise ValueError(f"multiplicity={given} was passed, but the ORCA file states multiplicity {found}. "
+                         "Leave multiplicity out to use the file's value.")
+    if found is None and given is not None:
+        found = int(given)
+    if found is None and kind == 'propbin':
+        has_D = d.get('D_vals') is not None
+        warnings.warn(
+            "This .prop file does not record the spin multiplicity, so S = 1/2 is assumed"
+            + (", although the file holds a D tensor, which only exists for S >= 1" if has_D else "")
+            + ". Pass multiplicity=2S+1 (for example multiplicity=3 for a triplet), or read the main output file.",
+            stacklevel=4)
+        found = 2
+    if found is None:
+        raise ValueError(
+            "The ORCA file does not state the spin multiplicity. Pass it, for example "
+            "orca2torchspin(filename, multiplicity=2) for a doublet, or read the main output file.")
+    d['multiplicity'] = int(found)
+    d['S'] = (int(found) - 1) / 2.0
+
+
+def _jobs_in(lines: list) -> list:
+    """Line indices of the ``$$$$  JOB NUMBER  n $$$$`` banners of a ``$new_job`` output."""
+    return [i for i, l in enumerate(lines) if re.match(r'\s*\$\$+\s*JOB NUMBER\s+\d+\s*\$\$+\s*$', l)]
 
 
 def _get_orca_version(filepath: Path) -> str:
@@ -487,10 +547,11 @@ def _scan_g_and_D(lines: list, krange: range) -> tuple:
     return g_list, D_list, notes
 
 
-def _parse_mainoutput(filepath: Path) -> list:
+def _parse_mainoutput(filepath: Path, job: Optional[int] = None, multiplicity: Optional[int] = None) -> list:
     """Parse main ORCA text output file (.out).
 
-    Returns list of dicts (one per structure), each containing parsed tensors.
+    Returns list of dicts (one per structure), each containing parsed tensors.  Of a file with
+    several ``$new_job`` jobs, only job ``job`` (1-based; default: the last) is read.
     """
     # Try UTF-8 first, then UTF-16 (some .oof files are UTF-16-LE)
     raw = filepath.read_bytes()
@@ -502,12 +563,35 @@ def _parse_mainoutput(filepath: Path) -> list:
 
     # Remove empty / single-char lines (match MATLAB behavior)
     lines = [l for l in all_lines if len(l.strip()) > 1]
-    nLines = len(lines)
 
     # Assert ORCA output
     is_orca = any('O   R   C   A' in l for l in lines[:500])
     if not is_orca:
         raise ValueError("This is not an ORCA output file.")
+
+    # Several ORCA runs appended to one file (for example a restarted batch job): one run only
+    runs = [i for i, l in enumerate(lines) if re.match(r'\s*\*\s*O   R   C   A\s*\*\s*$', l)]
+    if len(runs) > 1:
+        warnings.warn(
+            f"{filepath.name} holds the output of {len(runs)} ORCA runs. Only the last run is read. "
+            "To read an earlier one, cut it out into its own file.", stacklevel=3)
+        lines = lines[runs[-1]:]
+
+    # Several jobs in one run ($new_job): one job only, never a mix of them
+    banners = _jobs_in(lines)
+    nJobs = max(len(banners), 1)
+    if job is not None and not (isinstance(job, (int, np.integer)) and 1 <= job <= nJobs):
+        raise ValueError(f"job={job!r}: {filepath.name} has {nJobs} job{'s' if nJobs > 1 else ''}; "
+                         f"job must be an integer from 1 to {nJobs}.")
+    if nJobs > 1:
+        if job is None:
+            job = nJobs
+            warnings.warn(
+                f"{filepath.name} holds {nJobs} ORCA jobs ($new_job). Only the last one (job {nJobs}) is read. "
+                f"Pass job=1..{nJobs} to choose the job (this also silences this warning).", stacklevel=3)
+        stop = banners[job] if job < nJobs else len(lines)
+        lines = lines[:banners[0]] + lines[banners[job - 1]:stop]
+    nLines = len(lines)
 
     # ORCA version
     orca_version = _version_in(lines[:500])
@@ -598,15 +682,15 @@ def _parse_mainoutput(filepath: Path) -> list:
                     d['charge'] = int(m.group(1))
                 break
 
-        # --- Multiplicity ---
-        d['multiplicity'] = 1
+        # --- Multiplicity (None if the file does not give it; see _set_multiplicity) ---
+        d['multiplicity'] = None
         for ki in krange:
             if re.match(r'^\s*Multiplicity', lines[ki]):
                 m = re.search(r'(\d+)\s*$', lines[ki])
                 if m:
                     d['multiplicity'] = int(m.group(1))
                 break
-        d['S'] = (d['multiplicity'] - 1) / 2.0
+        _set_multiplicity(d, multiplicity, 'mainout')
 
         # --- Mulliken charges and spin populations ---
         mulliken_titles = [
@@ -740,7 +824,7 @@ def _parse_mainoutput(filepath: Path) -> list:
 # ---------------------------------------------------------------------------
 # Binary property parser
 # ---------------------------------------------------------------------------
-def _parse_propbin(filepath: Path) -> list:
+def _parse_propbin(filepath: Path, multiplicity: Optional[int] = None) -> list:
     """Parse ORCA binary .prop file (ORCA < v5).
 
     Returns list with single dict of parsed data.
@@ -856,8 +940,7 @@ def _parse_propbin(filepath: Path) -> list:
     d = {
         'orca_version': '',
         'input_file': '',
-        'S': S if S is not None else 0.5,
-        'multiplicity': int(2 * S + 1) if S is not None else 2,
+        'multiplicity': int(round(2 * S + 1)) if S is not None else None,
         'charge': charge if charge is not None else 0,
         'xyz': xyz if xyz is not None else np.empty((0, 3)),
         'elements': [_number_to_element(int(a)) for a in atoms] if atoms is not None else [],
@@ -931,6 +1014,7 @@ def _parse_propbin(filepath: Path) -> list:
     d['efg'] = efg_list
     d['Q'] = Q_list
     d['QFrame'] = QFrame_list
+    _set_multiplicity(d, multiplicity, 'propbin')
 
     return [d]
 
@@ -938,7 +1022,7 @@ def _parse_propbin(filepath: Path) -> list:
 # ---------------------------------------------------------------------------
 # Text property parser
 # ---------------------------------------------------------------------------
-def _parse_proptxt(filepath: Path) -> list:
+def _parse_proptxt(filepath: Path, multiplicity: Optional[int] = None) -> list:
     """Parse ORCA text property file (_property.txt, ORCA >= v5).
 
     Returns list of dicts (one per structure).
@@ -948,7 +1032,7 @@ def _parse_proptxt(filepath: Path) -> list:
     lines = [l.rstrip('\n').rstrip('\r') for l in all_lines]
 
     if len(lines) >= 3 and re.search(r'\*\s*ORCA\s+\d', lines[1]):
-        return _parse_proptxt6(lines)
+        return _parse_proptxt6(lines, multiplicity)
     if len(lines) < 3 or '!PROPERTIES!' not in lines[1]:
         raise ValueError("This is not a valid ORCA text property file.")
 
@@ -971,8 +1055,9 @@ def _parse_proptxt(filepath: Path) -> list:
             'elements': [],
             'atom_numbers': [],
             'charge': 0,
-            'multiplicity': 1,
-            'S': 0.0,
+            'multiplicity': None,
+            'tensor_mult': [],      # "Spin multiplicity" lines of this structure's tensor sections
+            'isotopes': [None] * nAtoms,
             'mulliken_charge': np.zeros(0),
             'mulliken_spin': np.zeros(0),
             'g_raw': None, 'g_sym': None, 'g_vals': None, 'g_frame': None,
@@ -1021,12 +1106,19 @@ def _parse_proptxt(filepath: Path) -> list:
         d = data_list[iStruct]
         nAtoms = d['nAtoms']
 
+        if title.startswith('$ EPRNMR_'):
+            # scan files have no $ Calculation_Info; every tensor section states the multiplicity
+            for line in lines[si + 3: si + 9]:
+                m = re.match(r'\s*Spin multiplicity:\s*(\d+)', line)
+                if m:
+                    d['tensor_mult'].append(int(m.group(1)))
+                    break
+
         if title == '$ Calculation_Info':
             if si + 4 < len(lines):
                 mult_line = lines[si + 4]
                 mult_val = mult_line.split(':')[-1].strip() if ':' in mult_line else mult_line.strip()
                 d['multiplicity'] = int(float(mult_val))
-                d['S'] = (d['multiplicity'] - 1) / 2.0
             if si + 5 < len(lines):
                 charge_line = lines[si + 5]
                 charge_val = charge_line.split(':')[-1].strip() if ':' in charge_line else charge_line.strip()
@@ -1052,6 +1144,8 @@ def _parse_proptxt(filepath: Path) -> list:
                 if not m:
                     break
                 atom_idx = int(m.group(1))  # 0-based
+                # the tensor in the file is the one of this isotope (2H, 15N, 57Fe, ...)
+                d['isotopes'][atom_idx] = _isotope_proptxt(lines, i, d['elements'][atom_idx])
 
                 A_raw = _readmatrix_proptxt(lines[i + 6: i + 9])
                 A_vecs = _readmatrix_proptxt(lines[i + 11: i + 14])
@@ -1085,10 +1179,12 @@ def _parse_proptxt(filepath: Path) -> list:
                 if not m:
                     break
                 atom_idx = int(m.group(1))
+                if d['isotopes'][atom_idx] is None:
+                    d['isotopes'][atom_idx] = _isotope_proptxt(lines, i, d['elements'][atom_idx])
 
                 efg = _readmatrix_proptxt(lines[i + 6: i + 9])
                 d['efg'][atom_idx] = efg
-                q = _efg_to_qtensor(efg, d['elements'][atom_idx])
+                q = _efg_to_qtensor(efg, d['elements'][atom_idx], d['isotopes'][atom_idx])
                 if q is not None:
                     d['Q'][atom_idx], d['QFrame'][atom_idx] = q
 
@@ -1100,6 +1196,26 @@ def _parse_proptxt(filepath: Path) -> list:
                 "Use the main output file instead.",
                 stacklevel=2
             )
+
+    # Multiplicity: $ Calculation_Info, else the tensor sections of the structure, else (a scan is one
+    # calculation) the single value that the rest of the file agrees on
+    known = set()
+    for d in data_list:
+        stated = set(d.pop('tensor_mult'))
+        if d['multiplicity'] is None and len(stated) == 1:
+            d['multiplicity'] = stated.pop()
+        elif d['multiplicity'] is not None and stated - {d['multiplicity']}:
+            warnings.warn(
+                f"The property file gives multiplicity {d['multiplicity']} for the calculation but "
+                f"{sorted(stated)} in its tensor sections. {d['multiplicity']} is used.", stacklevel=3)
+        if d['multiplicity'] is not None:
+            known.add(d['multiplicity'])
+    if len(known) == 1:
+        for d in data_list:
+            if d['multiplicity'] is None:
+                d['multiplicity'] = next(iter(known))
+    for d in data_list:
+        _set_multiplicity(d, multiplicity, 'proptxt')
 
     return data_list
 
@@ -1150,7 +1266,7 @@ def _read_property_blocks(lines: list) -> list:
     return blocks
 
 
-def _parse_proptxt6(lines: list) -> list:
+def _parse_proptxt6(lines: list, multiplicity: Optional[int] = None) -> list:
     """Parse an ORCA 6 property file (``name.property.txt``): one dict per geometry."""
     blocks = _read_property_blocks(lines)
     version = ''
@@ -1160,7 +1276,10 @@ def _parse_proptxt6(lines: list) -> list:
             version = c['version'][0]
     version = version or (m.group(1) if m else '')
     general = next((c for name, c in blocks if name == 'Calculation_Info'), {})
-    mult, charge = general.get('Mult', [1])[0], general.get('Charge', [0])[0]
+    mult, charge = general.get('Mult', [None])[0], general.get('Charge', [0])[0]
+    if mult is None:      # no $Calculation_Info: the multiplicity that the tensor blocks agree on
+        stated = {c['Mult'][0] for name, c in blocks if name.endswith('_Tensor') and 'Mult' in c}
+        mult = stated.pop() if len(stated) == 1 else None
 
     results = []
     for index in [c['GeometryIndex'][0] for name, c in blocks if name == 'Geometry']:
@@ -1170,10 +1289,11 @@ def _parse_proptxt6(lines: list) -> list:
         scale = _BOHR_TO_ANGSTROM if geom['CartesianCoordinatesUnits'][0].lower() == 'bohr' else 1.0
         nAtoms = len(rows)
         d = {'orca_version': version, 'input_file': '', 'nAtoms': nAtoms, 'charge': charge, 'multiplicity': mult,
-             'S': (mult - 1) / 2.0, 'elements': [r[0] for r in rows],
+             'elements': [r[0] for r in rows],
              'xyz': np.array([[float(v) for v in r[1:4]] for r in rows]).reshape(-1, 3) * scale,
              'mulliken_charge': np.zeros(0), 'mulliken_spin': np.zeros(0)}
         d['atom_numbers'] = [_element_to_number(e) for e in d['elements']]
+        _set_multiplicity(d, multiplicity, 'proptxt')
         for key in ('g_raw', 'g_sym', 'g_vals', 'g_frame', 'D_raw', 'D_vals', 'D_frame'):
             d[key] = None
         for key in ('A', 'AFrame', 'Araw', 'efg', 'Q', 'QFrame', 'isotopes'):
@@ -1189,7 +1309,7 @@ def _parse_proptxt6(lines: list) -> list:
                     n_multiref[method] = n_multiref.get(method, 0) + 1
                     kind, source = 'multireference', method.replace('CASPT2', 'NEVPT2')
                 g_list.append(dict(kind=kind, matrix=c['g_matrix'][0], mult=None, pair=None, field_first=True,
-                                   source=source, method=method, mult_=c.get('Mult', [mult])[0]))
+                                   source=source, method=method, mult_=c.get('Mult', [d['multiplicity']])[0]))
             elif name.startswith('D_Tensor_') and 'd_raw' in c:
                 _, _, level, kind = name.split('_', 3)
                 heff = kind.lower() == 'heff'
@@ -1345,6 +1465,9 @@ def _build_spinsystem(d: dict, hf_cutoff: float = 0.0) -> tuple:
 def orca2torchspin(
     filename: Union[str, Path],
     hf_cutoff: float = 0.0,
+    *,
+    multiplicity: Optional[int] = None,
+    job: Optional[int] = None,
 ) -> tuple["SpinSystem", "OrcaData"] | list[tuple["SpinSystem", "OrcaData"]]:
     """Load ORCA calculation output → torchspin SpinSystem.
 
@@ -1356,6 +1479,14 @@ def orca2torchspin(
     hf_cutoff : float, optional
         Hyperfine coupling cutoff in MHz. Nuclei with ``max(|A|) <= cutoff``
         are excluded.  Default: 0 (include all nuclei with non-zero HFC).
+    multiplicity : int, optional
+        Spin multiplicity 2S+1, for files that do not state it (binary ``.prop`` files of
+        old ORCA versions; property files cut down to the tensors).  Such a ``.prop`` file
+        is read as S = 1/2 with a warning when this is not given; a text file raises.  A
+        value that contradicts the file raises.
+    job : int, optional
+        Which job (1-based) to read from a main output file that holds several jobs
+        (``$new_job``).  Default: the last job, with a warning.  The jobs are never mixed.
 
     Returns
     -------
@@ -1365,6 +1496,8 @@ def orca2torchspin(
     filepath = Path(filename)
     if not filepath.exists():
         raise FileNotFoundError(f"Cannot find ORCA output file: {filepath}")
+    if multiplicity is not None and not (isinstance(multiplicity, (int, np.integer)) and multiplicity >= 1):
+        raise ValueError(f"multiplicity={multiplicity!r}: must be a positive integer, 2S+1.")
 
     # Detect file type
     name = filepath.name
@@ -1394,12 +1527,15 @@ def orca2torchspin(
                 break
 
     # Parse
+    if job is not None and readmode != 'mainout':
+        raise ValueError("job= applies to main output files only: ORCA writes one property file per job "
+                         "(name_job2_property.txt, ...), so read the file of the job you want.")
     if readmode == 'mainout':
-        parsed_list = _parse_mainoutput(filepath)
+        parsed_list = _parse_mainoutput(filepath, job, multiplicity)
     elif readmode == 'propbin':
-        parsed_list = _parse_propbin(filepath)
+        parsed_list = _parse_propbin(filepath, multiplicity)
     elif readmode == 'proptxt':
-        parsed_list = _parse_proptxt(filepath)
+        parsed_list = _parse_proptxt(filepath, multiplicity)
     else:
         raise ValueError(f"Unknown read mode: {readmode}")
 

@@ -24,7 +24,8 @@ HAM_LIN = {'110': [[-48.58946418805701]],
 MSG = r"saffron does not support Sys\.Ham\* parameters for S = 1/2"
 
 ESEEM3P = dict(Sequence='3pESEEM', Field=330, dt=0.012, nPoints=150,
-               tau=0.096, T=0.05, mwFreq=9.5, ExciteWidth=100)
+               tau=0.096, T=0.05, mwFreq=9.5,
+               ExciteWidth=100 * 2 * np.sqrt(np.log(2)))   # 100 in EasySpin's convention (B188)
 
 
 def _fast(sys):

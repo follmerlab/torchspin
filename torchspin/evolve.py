@@ -191,7 +191,7 @@ def _scheme_1(Density, Det_vec, diagU, n, N):
 def _scheme_1_1(Density, Det_vec, diagU, Mix1, n, N):
     """Scheme [1, 1]: 2p-ESEEM, CP, RIDME."""
     Signal = np.zeros(n, dtype=np.complex128)
-    UU_ = diagU[:, None] * diagU[None, :]  # U*Mix*U pattern
+    UU_ = diagU[:, None] * diagU[None, :]  # U*Mix*U: outer product u_i u_j (diagU*diagU.')
     M = Mix1.copy()
     for ix in range(n):
         FD = M @ Density @ M.conj().T
@@ -205,7 +205,7 @@ def _scheme_1_m1(Density, Det_vec, diagU, Mix1, n, N):
     Signal = np.zeros(n, dtype=np.complex128)
     # Pre-propagate to end of second period
     MixX = np.diag(diagU ** n) @ Mix1
-    UtU_ = diagU.conj()[:, None] * diagU[None, :]
+    UtU_ = diagU.conj()[:, None] * diagU[None, :]  # U^-1*Mix*U: conj(u_i) u_j
     for ix in range(n):
         FD = MixX @ Density @ MixX.conj().T
         Signal[ix] = Det_vec @ FD.ravel(order='F')

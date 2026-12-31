@@ -175,10 +175,11 @@ def resfreqs_matrix(
 
             transition_rate = (mu_sq - muzL_sq) / 2.0
 
-            # Boltzmann polarization. Matches MATLAB's resfreqs_matrix.m:
-            # Polarization = Polarization / prod(2*Sys.I+1), which gives the
-            # per-transition intensity scaling consistent with pepper/garlic.
-            # For purely electronic systems (no nuclei) the nuc_factor is 1.
+            # Polarization.  Without a temperature every transition gets
+            # 1/prod(2I+1), the high-temperature share of its nuclear sublevel
+            # (EasySpin resfreqs_matrix.m).  Boltzmann populations are normalized
+            # over all states, nuclear sublevels included, so they are not
+            # divided again (B190; as in resfreqs_batch).
             if init_state is not None:
                 # non-equilibrium populations (EasySpin Sys.initState); nuclear
                 # sublevels already included in rho -> no 1/prod(2I+1)
@@ -195,7 +196,7 @@ def resfreqs_matrix(
             else:
                 polarization = 1.0
             # Divide by prod(2I+1) over nuclei in the spin system
-            if sys.nNuclei > 0 and init_state is None:
+            if sys.nNuclei > 0 and init_state is None and pops is None:
                 nuc_factor = 1.0
                 for I_nuc in sys.Spins[sys.nElectrons:]:
                     nuc_factor *= (2.0 * I_nuc + 1.0)

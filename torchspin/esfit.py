@@ -74,7 +74,14 @@ class FitOptions:
         formed. ``'lsq'``: least-squares scale (constrained to be
         non-negative, as in EasySpin), solved jointly with the baseline.
         ``'maxabs'``: ``max|data| / max|model|``. ``'none'``: scale 1. Other
-        values raise ``ValueError``. With ``'lsq'`` the model must
+        values raise ``ValueError``. ``'maxabs'`` is for noise-free or
+        nearly noise-free data only: the largest of many noisy points lies
+        above the true peak, so the scale comes out too large (28 % at a
+        peak-to-noise ratio of 6, 4 % at 30, 201 points) and the fitted
+        line widths too small by one to 2.5 times their scatter. ``pstd`` and
+        ``ci95`` do not contain this bias (a nominal 95 % interval of a width
+        covered 22 to 83 % in tests), so esfit warns when uncertainties are
+        computed with it. Use ``'lsq'`` on noisy data. With ``'lsq'`` the model must
         carry the sign of the signal: fit an inversion-recovery curve with
         ``-exp(-t/T)``, not ``exp(-t/T)``.
     lsq_negative_scale : {'clip', 'abs'}, default 'clip'
@@ -583,7 +590,8 @@ class FitResult:
         returning ``False``); ``pfit`` is then the best point found so far.
     n_failed_evals : int, default 0
         Objective evaluations at which the model raised ``ValueError``,
-        ``RuntimeError`` or ``LinAlgError``. Each such evaluation is
+        ``RuntimeError`` or ``LinAlgError``, or returned NaN or Inf. Each such
+        evaluation is
         penalized with RMSD = 1e10 so the optimizer moves away; the first
         failure of a fit is reported with a warning. A nonzero count means
         part of the parameter space could not be simulated (a bug in the
@@ -1902,6 +1910,26 @@ class _DataBlocks:
         return [vec[sl].reshape(shape) for sl, shape in zip(self.slices, self.shapes)]
 
 
+def _check_finite_data(data: np.ndarray, blocks: Optional['_DataBlocks'] = None) -> None:
+    """Raise ``ValueError`` when the data hold NaN or Inf (B182).
+
+    One such point makes every RMSD NaN, so no parameter set can be ranked:
+    the fit used to return the start point, for some methods with
+    ``success=True``.
+    """
+    bad = ~np.isfinite(np.asarray(data))
+    if not bad.any():
+        return
+    first = int(np.argmax(bad))
+    where = f"first at index {first}"
+    if blocks is not None:
+        b = next(i for i, sl in enumerate(blocks.slices) if sl.start <= first < sl.stop)
+        where = f"first in block {b} at flat index {first - blocks.slices[b].start}"
+    raise ValueError(
+        f"esfit: data contains {int(bad.sum())} non-finite value(s) (NaN or Inf; {where}) "
+        f"out of {bad.size}. Remove or replace these points before fitting.")
+
+
 def _is_block_list(data) -> bool:
     """Whether ``data`` is a list/tuple of array or tensor blocks (a global fit).
 
@@ -2085,6 +2113,11 @@ def _objective_function(
         _, rmsd, _ = compute_residuals(
             pvec_active_clipped, data, model_wrapper, param_handler, options
         )
+        if not np.isfinite(rmsd):
+            # B182: NaN compares false with everything, so np.argmin and the
+            # optimizers' "is it lower" tests took a NaN for the best point.
+            # A model that returns NaN or Inf has failed, like one that raises.
+            return _FailedEval(_FAILED_RMSD, "the model output is not finite (NaN or Inf)")
         return rmsd
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
         # Recoverable errors (out-of-range parameters, convergence failures):
@@ -2115,6 +2148,9 @@ def _optimize_simplex(
       * Termination: scipy's NM requires BOTH ``xatol`` and ``fatol`` to
         be satisfied (matches EasySpin's dual-criterion stop), so we map
         ``xatol = TolEdgeLength = 1e-4`` and ``fatol = options.tol_fun``.
+
+    Unlike EasySpin, a run that ends on a bound is restarted from that point
+    (B183, see the comment below); ``max_iter`` is the total over all runs.
     """
     lb, ub = bounds
     n_params = len(p0)
@@ -2136,33 +2172,63 @@ def _optimize_simplex(
     # in original space, since transformed (ub-lb)=2). MATLAB:
     #   v(nParams+1:nParams+1:end) = ... + delta.*(ub-lb).'
     delta_t = 0.2
-    initial_simplex = np.zeros((n_params + 1, n_params))
-    initial_simplex[0] = p0_scaled
-    for i in range(n_params):
-        vertex = p0_scaled.copy()
-        # Step toward the interior of [-1, 1] so we don't immediately
-        # land on the bound when p0 is near ub
-        step = delta_t if vertex[i] + delta_t <= 1.0 else -delta_t
-        vertex[i] += step
-        initial_simplex[i + 1] = vertex
+    xatol = 1e-4
+    fatol = options.tol_fun * options._tol_unit
 
     # iteration counter only — stopping always comes from _StopFit raised inside the
     # objective, so scipy's per-version callback-halting semantics do not matter
     tracker = _tracker_of(objective_fn)
-    result = minimize(
-        obj_scaled,
-        p0_scaled,
-        method='Nelder-Mead',
-        callback=lambda *a, **k: tracker.iteration(tracker.iter, None),
-        options={
-            'maxiter': options.max_iter,
-            'xatol': 1e-4,
-            'fatol': options.tol_fun * options._tol_unit,
-            'disp': options.verbosity > 0,
-            'adaptive': True,
-            'initial_simplex': initial_simplex,
-        }
-    )
+
+    def run(start_scaled, max_iter):
+        initial_simplex = np.zeros((n_params + 1, n_params))
+        initial_simplex[0] = start_scaled
+        for i in range(n_params):
+            vertex = start_scaled.copy()
+            # Step toward the interior of [-1, 1] so we don't immediately
+            # land on the bound when p0 is near ub
+            step = delta_t if vertex[i] + delta_t <= 1.0 else -delta_t
+            vertex[i] += step
+            initial_simplex[i + 1] = vertex
+        return minimize(
+            obj_scaled,
+            start_scaled,
+            method='Nelder-Mead',
+            callback=lambda *a, **k: tracker.iteration(tracker.iter, None),
+            options={
+                'maxiter': max_iter,
+                'xatol': xatol,
+                'fatol': fatol,
+                'disp': options.verbosity > 0,
+                'adaptive': True,
+                'initial_simplex': initial_simplex,
+            }
+        )
+
+    result = run(p0_scaled, options.max_iter)
+
+    # B183: the objective clips the parameters to the bounds, so beyond a bound it
+    # does not change along that parameter. A simplex whose vertices have all crossed
+    # the bound cannot feel the slope back into the box: it contracts onto a point
+    # of the bound that need not be a minimum, and reports convergence. When the end
+    # point lies on a bound, a fresh simplex is started there (its vertices step
+    # into the box) and its result is kept if it is lower; this repeats while that
+    # one ends on a bound too. A fit that ends inside the box is not touched.
+    n_restarts = 0
+    nfev, nit = int(result.nfev), int(result.nit)
+    while result.success and n_restarts < 10 and nit < options.max_iter:
+        x_end = np.clip(result.x, -1.0, 1.0)
+        if not np.any(np.abs(x_end) >= 1.0 - xatol):
+            break
+        trial = run(x_end, int(options.max_iter) - nit)
+        n_restarts += 1
+        nfev += int(trial.nfev)
+        nit += int(trial.nit)
+        if not trial.fun < result.fun - fatol:
+            break                              # nothing lower nearby: keep the bound point
+        result = trial
+    if n_restarts:
+        result.nfev, result.nit = nfev, nit
+        result.message = f"{result.message} ({n_restarts} restart(s) from an end point on a bound)"
 
     result.x = untransform(result.x)
     result.x = np.clip(result.x, lb, ub)
@@ -2365,8 +2431,8 @@ class _FitProgress:
             if isinstance(f, _FailedEval):
                 self.n_failed_evals += 1
                 self.warn_once(
-                    'model', "esfit: the model raised at some parameter values "
-                    f"(first error: {f.error}); those evaluations are penalized "
+                    'model', "esfit: the model raised or returned non-finite values at some "
+                    f"parameter values (first error: {f.error}); those evaluations are penalized "
                     f"with rmsd {_FAILED_RMSD:g}. FitResult.n_failed_evals counts them.")
 
     # -- timing --------------------------------------------------------------
@@ -4322,7 +4388,9 @@ def esfit(
         ones; if ``FitOptions.method``, ``autoscale``, ``lsq_negative_scale``,
         ``target``, ``workers``, ``n_workers`` or ``baseline`` is invalid
         (checked before any model evaluation); for ``'grid'``, if the grid has
-        more than ``max_iter`` points. A model output with the wrong number of
+        more than ``max_iter`` points; if ``data`` contains NaN or Inf; if the
+        model output is not finite at the best point found (for example at
+        every point tried). A model output with the wrong number of
         values raises ``ValueError`` only at the final evaluation, after the
         optimizer has run (see Notes).
         ``FitOptions.transforms`` raises ``ValueError`` for an unknown
@@ -4338,7 +4406,8 @@ def esfit(
     -----
     UserWarning
         If ``autoscale='lsq'`` finds a negative scale at the fitted
-        parameters; if a parameter has no effect on the residuals at the
+        parameters; if ``autoscale='maxabs'`` is used with uncertainties (its
+        scale is biased on noisy data, see ``FitOptions.autoscale``); if a parameter has no effect on the residuals at the
         finite-difference step (its ``pstd`` is then ``nan``); if parallel
         ``'trf'``/``'lbfgsb'`` probes are requested with SciPy < 1.16.
 
@@ -4352,9 +4421,21 @@ def esfit(
     Before each evaluation the parameters are clipped to their bounds. During
     the optimization a model that raises ``ValueError``, ``RuntimeError`` or
     ``numpy.linalg.LinAlgError`` scores an RMSD of 1e10 instead of stopping
-    the fit. The first such failure of a fit is reported with a warning, and
+    the fit, and so does a model output with NaN or Inf (which would otherwise
+    compare as neither better nor worse than any other point). The first such
+    failure of a fit is reported with a warning, and
     ``FitResult.n_failed_evals`` counts them all, so a configuration error
-    does not go unnoticed even though the fit runs on.
+    does not go unnoticed even though the fit runs on. ``'levmar'`` and
+    ``'trf'`` work on the residual vector and stop with ``ValueError`` at the
+    first non-finite one.
+
+    ``'simplex'`` (also the ``'auto'`` choice for a model without an exact
+    Jacobian): a run that ends on a bound is restarted from that point, and
+    the lower result is kept, because the clipped objective is flat beyond a
+    bound and the simplex can contract onto a bound point that is not a
+    minimum. A fit that ends inside the bounds is unaffected; one that ends
+    on a bound costs about one more simplex run, and its ``message`` reports
+    the restarts. ``max_iter`` is the total over the runs.
 
     The local optimizers (``'levmar'``, ``'trf'``, ``'lbfgsb'``) and the
     uncertainty estimate use finite differences, so the model must be smooth
@@ -4459,6 +4540,14 @@ def esfit(
     if isinstance(p0, dict) and getattr(p0.get('Opt'), 'GridSize', None) == 'adaptive':
         return _fit_adaptive_grid(data, model_fn, p0, vary, lb, ub, options, resume)
     _validate_fit_options(options)
+    if options.autoscale == 'maxabs' and options.compute_uncertainties:
+        # R4-15: the estimator is biased on noisy data; no error bar repairs that
+        warnings.warn(
+            "esfit: autoscale='maxabs' takes the scale from the single largest data point, "
+            "which noise pushes above the true peak; the scale is then too large and line "
+            "widths come out too small, by more than their reported uncertainty at ordinary "
+            "noise levels (pstd and ci95 do not include this bias). Use autoscale='lsq' "
+            "(the default) on noisy data.", UserWarning, stacklevel=2)
     blocks = None
     if _is_block_list(data):
         blocks = _DataBlocks(data, options.weights)
@@ -4469,6 +4558,7 @@ def esfit(
             raise ValueError(
                 f"esfit: FitOptions.weights has {np.size(options.weights)} entries but data is a "
                 "single array (give data as a list of blocks for a global fit)")
+    _check_finite_data(data, blocks)
     n_starts = int(options.n_starts)
     if n_starts < 1:
         raise ValueError(f"esfit: FitOptions.n_starts must be >= 1, got {options.n_starts!r}")
@@ -4616,6 +4706,13 @@ def esfit(
         residuals, rmsd, info = compute_residuals(
             pfit_vec, data, model_wrapper, param_handler, options
         )
+        if not np.isfinite(rmsd):
+            # B182: every evaluation failed, or the model is not finite at the best point
+            raise ValueError(
+                "esfit: the model output is not finite (NaN or Inf) at the best point found "
+                f"({dict(zip(pnames, np.asarray(pfit_vec, dtype=float).tolist()))}); "
+                f"{tracker.n_failed_evals} of {tracker.n_evaluations} evaluations failed. "
+                "Check the model and the bounds.")
         if info.get('negative_scale'):
             warnings.warn(
                 "esfit: lsq autoscale found a negative scale at the fitted parameters "

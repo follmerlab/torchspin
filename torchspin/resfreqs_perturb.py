@@ -90,6 +90,19 @@ def resfreqs_perturb(
 
     from torchspin.experiment import require_positive_field
     require_positive_field(exp)          # perturbation theory needs a field
+
+    # The intensities below are the perpendicular-mode transition rates without
+    # populations.  Refuse what they do not describe instead of ignoring it (B190).
+    from torchspin.excitation import excitation_geometry, exp_mw_mode
+    if not excitation_geometry(exp_mw_mode(exp)).is_default_perpendicular:
+        raise ValueError(
+            "resfreqs_perturb supports only perpendicular-mode excitation "
+            "(Exp.Mode/mwMode = 'perpendicular'). Use resfreqs_matrix.")
+    if exp.Temperature is not None and exp.Temperature > 0:
+        raise ValueError(
+            "resfreqs_perturb does not apply Boltzmann populations: its intensities "
+            "are the same with and without Exp.Temperature. Leave Temperature unset, "
+            "or use resfreqs_matrix.")
     B0_T = float(exp.Field) * 1e-3  # mT → T
 
     # --- g tensor (3×3) in molecular frame --------------------------------
@@ -136,7 +149,9 @@ def resfreqs_perturb(
         I_list = [float(sys.I[n]) for n in nuclei]
         for iNuc in nuclei:
             if sys.fullA:
-                A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt)
+                # The formulas below are written for I·A·S (K = A u); the package's full A
+                # is S·A·I (ham.py), so a non-symmetric A enters transposed (B190).
+                A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt).T
             else:
                 A_diag = torch.diag(sys.A[iNuc, :].to(dt))
                 R_A2M = erot(sys.AFrame[iNuc, :]).T
@@ -274,7 +289,7 @@ def resfreqs_perturb(
                     # ZFS-hyperfine cross-term (high-spin only)
                     if high_spin and Du is not None:
                         DA = float(Du @ Ak) - u_Du * k_Au
-                        dE2DA = dE2DA + DA * (3 - 6 * mS) * mI_vals / E0
+                        dE2DA = dE2DA - DA * (3 - 6 * mS) * mI_vals / E0
             else:
                 dE2A = torch.tensor([0.0], dtype=dt, device=device)
                 dE2DA = torch.tensor([0.0], dtype=dt, device=device)

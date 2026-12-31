@@ -47,7 +47,8 @@ def propagate_fast(
     Parameters
     ----------
     g:
-        g-tensor principal values, shape ``(3,)``.
+        g-tensor principal values, shape ``(3,)``, or the full matrix in the
+        molecular frame, shape ``(3, 3)``.
     RTraj:
         Rotation matrix trajectory, shape ``(3, 3, nSteps_spatial, nTraj)``.
         The spatial trajectory (may be longer than nSteps).
@@ -60,7 +61,8 @@ def propagate_fast(
     nTraj:
         Number of trajectories.
     A:
-        Optional hyperfine tensor principal values (MHz), shape ``(3,)``.
+        Optional hyperfine tensor principal values (MHz), shape ``(3,)``, or the
+        full matrix in the molecular frame, shape ``(3, 3)``.
         If provided, includes nuclear spin dynamics (spin ``nuc_spin``).
     RLab:
         Optional lab-frame rotation matrices, shape ``(3, 3, nSteps, nTraj)``.
@@ -102,7 +104,8 @@ def propagate_fast(
             ATensor = _rotate_tensor_lab(ATensor, RLab[:, :, :nSteps, :])
 
     # --- Compute propagators ---
-    gIso = np.sum(g) / 3.0
+    g = np.asarray(g, dtype=np.float64)
+    gIso = (np.trace(g) if g.ndim == 2 else np.sum(g)) / 3.0
     GpTensor = (gTensor - gIso) / GFREE
     Gp_zz = torch.from_numpy(np.ascontiguousarray(GpTensor[2, 2, :, :]))     # (nSteps, nTraj)
     phase = torch.exp(-1j * dtSpin * 0.5 * omega * Gp_zz)                   # (nSteps, nTraj)

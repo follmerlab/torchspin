@@ -1187,8 +1187,17 @@ def _facets(symmetry: str, N: int, theta_sym: torch.Tensor, ordering=None):
         from torchspin.ordering import orifun_M2L
         fun, R_L2S = ordering
         phi_g, theta_g, _, _ = sphgrid(symmetry, N)
-        c_phi = phi_g.detach().cpu().numpy()[tri].mean(axis=1)
-        c_theta = theta_g.detach().cpu().numpy()[tri].mean(axis=1)
+        t_phi = phi_g.detach().cpu().numpy()[tri]                  # (nTri, 3)
+        t_theta = theta_g.detach().cpu().numpy()[tri]
+        # Facet center = mean of the knot angles, with two repairs for phi (B190):
+        # a facet across the phi = 2 pi -> 0 border of the Ci grid has its phi = 0
+        # knots moved to 2 pi, and the pole knot (phi undefined) is left out.
+        # theta, and so every ordering function of beta alone, is unchanged.
+        t_phi = np.where(t_phi.max(axis=1, keepdims=True) - t_phi > math.pi,
+                         t_phi + 2.0 * math.pi, t_phi)
+        off_pole = (t_theta > 1e-12).astype(float)
+        c_phi = (t_phi * off_pole).sum(axis=1) / np.maximum(off_pole.sum(axis=1), 1.0)
+        c_theta = t_theta.mean(axis=1)
         ow = orifun_M2L(fun, R_L2S, c_phi, c_theta)
         if np.any(ow < 0):
             raise ValueError('User-supplied orientation distribution gives negative values.')
