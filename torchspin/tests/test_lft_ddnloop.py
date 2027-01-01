@@ -70,7 +70,8 @@ def test_units_mhz_vs_cm1():
     b = ddnloop.scan(3, V=V * CM_TO_MHZ, units="MHz", **{k: v * CM_TO_MHZ for k, v in kw.items()}, **common)
     assert b.units == "MHz" and a.units == "cm^-1"
     torch.testing.assert_close(b.energies, a.energies * CM_TO_MHZ, rtol=1e-12, atol=1e-4)
-    torch.testing.assert_close(b.transition_energies, a.transition_energies * CM_TO_MHZ, rtol=1e-8, atol=1e-6)
+    # differences of levels near 1e9 MHz, so as exact as those; (0, 1) at B = 0 is a Kramers pair, whose difference is rounding only
+    torch.testing.assert_close(b.transition_energies, a.transition_energies * CM_TO_MHZ, rtol=1e-8, atol=1e-4)
     for f in ("populations", "level_probabilities", "population_factors", "g_obs"):
         torch.testing.assert_close(getattr(b, f), getattr(a, f), rtol=1e-7, atol=1e-10, equal_nan=True)
     # per-pair quantities only off the B = 0 Kramers degeneracies (basis dependent there)
