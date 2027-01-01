@@ -6,7 +6,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [1.2.0] — 2026-12-31
+## [1.2.0] — 2027-01-01
 
 New: 57Fe Mössbauer spectra from the same spin system as EPR (`mossbauer`), and joint fits of both. Most other entries
 are corrections from a review of the whole code (B153 to B191). Many change results, so compare before you mix numbers
