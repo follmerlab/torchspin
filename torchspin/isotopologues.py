@@ -247,7 +247,10 @@ def isotopologues(sys, n=None, abund=None, rel_threshold: float = DEFAULT_ISO_CU
 
     # --- assemble isotopologue spin systems --------------------------------
     result = []
-    base_weight = float(getattr(sys, 'weight', 1.0))
+    # kept as given: a tensor weight stays on the autograd graph (B180)
+    base_weight = getattr(sys, 'weight', 1.0)
+    if not torch.is_tensor(base_weight):
+        base_weight = float(base_weight)
     for idx, ab_tot in zip(idx_list, ab_list):
         nucs_, n_, A_, AF_, Q_, QF_, gs_ = [], [], [], [], [], [], []
         for g, im in zip(groups, idx):

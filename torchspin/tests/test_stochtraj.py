@@ -224,10 +224,15 @@ class TestDiffusionWithPotential:
         assert np.allclose(norms, 1.0, atol=1e-8)
 
     @pytest.mark.slow
-    @pytest.mark.xfail(reason="Stochastic: Wigner potential biasing requires longer equilibration to converge reliably")
     def test_potential_biases_distribution(self):
-        """With lambda>0 for L=2,M=0,K=0, orientations should cluster near poles."""
-        potential = np.array([[2, 0, 0, 8.0]])  # stronger potential for clearer bias
+        """With lambda>0 for L=2,M=0,K=0, orientations should cluster near poles.
+
+        Was xfail ("requires longer equilibration") until 1.1.1; the cause was the
+        wrong potential torque (B171), not the run length.
+        """
+        from scipy.integrate import quad
+        lam = 8.0
+        potential = np.array([[2, 0, 0, lam]])  # stronger potential for clearer bias
         par = DiffusionPar(dt=1e-11, nSteps=50000, nTraj=100, seed=123)
         _, R, _ = stochtraj_diffusion(1e9, par, Potential=potential)
         # Check z-component of molecular z-axis at last 10% of trajectory
@@ -235,6 +240,10 @@ class TestDiffusionWithPotential:
         # With strong potential, should be concentrated near ±1
         # For uniform: <|cos(theta)|> = 0.5; with potential: should be > 0.5
         assert np.mean(np.abs(cos_theta)) > 0.5
+        # Boltzmann average of |cos(theta)| for U = -lam P2(cos theta): 0.954
+        w = lambda u: np.exp(lam * (1.5 * u * u - 0.5))
+        exact = quad(lambda u: abs(u) * w(u), -1, 1)[0] / quad(w, -1, 1)[0]
+        assert abs(np.mean(np.abs(cos_theta)) - exact) < 0.02
 
 
 # ---------------------------------------------------------------------------

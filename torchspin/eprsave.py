@@ -48,7 +48,9 @@ def eprsave(
         of the name, so ``'cu_4.2K'`` gives ``cu_4.2K.DTA``.
     x:
         Abscissa axis (field in mT, or time/frequency in other units).
-        Must be uniformly spaced.
+        Must be uniformly spaced: the file stores only the first value, the
+        width and the number of points.  A non-uniform axis raises
+        ``ValueError`` (interpolate onto a uniform axis first).
     y:
         Spectrum intensity, same length as *x*.  Complex data is written
         as interleaved real/imaginary pairs (IKKF=CPLX).
@@ -56,7 +58,11 @@ def eprsave(
         Optional dict of additional parameters to write into the ``.DSC``
         file.  Keys and values are written as ``KEY  value`` lines.
         Values already computed from *x* and *y* (XMIN, XWID, XPTS, …)
-        take precedence over anything in *params*.
+        take precedence over anything in *params*.  The file written is
+        always one-dimensional, so the second- and third-axis entries
+        (``YPTS``, ``YMIN``, ``YWID``, ``YNAM``, ``YUNI``, ``YFMT`` and the
+        ``Z`` equivalents) of a *params* dict that came from a 2D file are
+        not written.
     title:
         Optional experiment title (written as TITL).
     xunit:
@@ -89,6 +95,23 @@ def eprsave(
     xmin = float(x[0])
     xwid = float(x[-1]) - xmin   # sweep width
 
+    # The descriptor stores a linear axis (XMIN, XWID, XPTS).  Writing any other
+    # axis would silently move the points (B190), so refuse it.
+    if not np.all(np.isfinite(x)):
+        raise ValueError("eprsave: x contains NaN or infinite values.")
+    x_linear = np.linspace(xmin, xmin + xwid, npts)
+    step = abs(xwid) / (npts - 1)
+    tol = 1e-3 * step + 8 * np.finfo(np.float32).eps * float(np.max(np.abs(x)))
+    worst = int(np.argmax(np.abs(x - x_linear)))
+    if abs(x[worst] - x_linear[worst]) > tol:
+        raise ValueError(
+            "eprsave: x is not uniformly spaced, and the BES3T file written here "
+            "stores a linear axis only (XMIN, XWID, XPTS): "
+            f"x[{worst}] = {x[worst]:.10g} would be read back as {x_linear[worst]:.10g}. "
+            "Interpolate the data onto a uniform axis first, e.g. "
+            "xu = np.linspace(x[0], x[-1], len(x)); yu = np.interp(xu, x, y)."
+        )
+
     dta_path, dsc_path = _bes3t_paths(filename)
     dta_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -109,6 +132,12 @@ def eprsave(
     # Merge user-supplied params first (our computed values will overwrite conflicts)
     if params is not None:
         dsc.update(params)
+        # A one-dimensional file is written.  Second/third-axis entries carried
+        # over from a 2D file's parameters (YPTS, ...) would make eprload expect
+        # YPTS x XPTS values and fail (B190).
+        for axis in "YZ":
+            for name in ("PTS", "MIN", "WID", "NAM", "UNI", "FMT", "TYP"):
+                dsc.pop(axis + name, None)
 
     # Mandatory / computed entries (always written, override user params)
     dsc.update({

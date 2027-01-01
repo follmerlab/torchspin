@@ -31,8 +31,14 @@ import math
 import torch
 
 from torchspin import _saffron_grad
-from torchspin._linalg import close_levels, eigh
+from torchspin._linalg import close_levels
 from torchspin.saffron_peaks import _dft_bin
+
+
+def _eigh(H):
+    from torchspin.saffron import _eigh as _saffron_eigh
+    return _saffron_eigh(H)
+
 
 __all__ = ['manifold_hamiltonians', 'manifolds', 'pathways', 'sf_peaks_batch', 'accumulate_peaks',
            'sf_evolve_batch', 'accumulate_td']
@@ -76,7 +82,7 @@ def manifold_hamiltonians(sub, field: float, zLab: torch.Tensor, quant: torch.Te
 def manifolds(Ha: torch.Tensor, Hb: torch.Tensor):
     """``(Ea, Eb, M)`` of the Hamiltonians of the upper and lower manifold: energies
     ``(K, N)`` and overlap ``M = Va' Vb``, ``(K, N, N)``."""
-    (Ea, Va), (Eb, Vb) = eigh(Ha), eigh(Hb)
+    (Ea, Va), (Eb, Vb) = _eigh(Ha), _eigh(Hb)      # degeneracy-safe backward on the graph (B179)
     return Ea.real, Eb.real, Va.conj().transpose(-1, -2) @ Vb
 
 

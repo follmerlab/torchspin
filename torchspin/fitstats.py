@@ -82,14 +82,15 @@ def _applied_inflation(result) -> float:
     return 1.0 if not n_eff else max(float(result.n_data) / float(n_eff), 1.0)
 
 
-def _resolve_target(data: np.ndarray, options):
+def _resolve_target(data: np.ndarray, options, blocks=None):
     """``FitOptions`` with ``target='auto'`` resolved exactly as esfit does,
-    so bootstrap data sets (and pinned re-fits) keep the original choice."""
+    so bootstrap data sets (and pinned re-fits) keep the original choice
+    (global fit: ``'int'`` only when every block is derivative-like)."""
     if options.target != 'auto':
         return options
-    data_mean = float(np.abs(np.mean(data)))
-    data_std = float(np.std(data))
-    is_derivative_like = data_std > 0 and data_mean < 0.1 * data_std
+    parts = [data] if blocks is None else blocks.split(data)
+    is_derivative_like = all(
+        float(np.std(b)) > 0 and float(np.abs(np.mean(b))) < 0.1 * float(np.std(b)) for b in parts)
     return replace(options, target='int' if is_derivative_like else 'fcn')
 
 
@@ -99,16 +100,34 @@ class _FitProblem:
     Holds the base (physical) parameter handler, the possibly transformed
     handler the optimizer used, and helpers to evaluate the target-transformed
     sum of squares and to re-run esfit with some parameters pinned.
+
+    ``data`` given as a list of blocks is a global fit, as in esfit: the
+    blocks keep their own scale, baseline, target transformation and weight
+    (``blocks`` is then the :class:`~torchspin.esfit._DataBlocks` layout and
+    ``data`` the concatenated vector).
     """
 
     def __init__(self, result, data, model_fn, p0, vary, lb, ub, options):
-        from torchspin.esfit import FitOptions, ModelWrapper, ParameterHandler
+        from torchspin.esfit import (FitOptions, ModelWrapper, ParameterHandler, _BlockModel,
+                                     _check_finite_data, _DataBlocks, _is_block_list)
         from torchspin import _fit_transforms as ft
 
-        self.data = np.asarray(data, dtype=float).ravel()
         options = FitOptions() if options is None else options
+        self.blocks = None
+        if _is_block_list(data):
+            # B184: flattening the list gave equal-length blocks one common scale and
+            # no weights, and unequal-length blocks a NumPy shape error
+            self.blocks = _DataBlocks(data, options.weights)
+            self.data = self.blocks.data
+        else:
+            self.data = np.asarray(data, dtype=float).ravel()
+        _check_finite_data(self.data, self.blocks)
+        if (getattr(result, 'rmsd_blocks', None) is not None) != (self.blocks is not None):
+            raise ValueError(
+                "the fit result and data do not match: one is a global fit (a list of blocks), "
+                "the other a single data set; pass the data of the original esfit call")
         tf = options.transforms if options.transforms else (result.transforms or None)
-        options = _resolve_target(self.data, options)
+        options = _resolve_target(self.data, options, self.blocks)
         tie = options.tie if options.tie else (result.tie or None)
         self.options = replace(options, transforms=tf, tie=tie)
         # options for the internal re-fits: quiet, no uncertainty step
@@ -138,7 +157,13 @@ class _FitProblem:
         else:
             self.handler = self.base
         self.lb_u, self.ub_u = (np.asarray(b, dtype=float) for b in self.handler.get_bounds())
-        self.model_wrapper = ModelWrapper(model_fn, p0, self.n_data)
+        if self.blocks is None:
+            self.model_wrapper = ModelWrapper(model_fn, p0, self.n_data)
+        else:                                    # as esfit wraps the model of a global fit
+            self.model_wrapper = ModelWrapper(_BlockModel(model_fn, self.blocks), p0, self.n_data)
+            self.model_wrapper.is_torchspin = False
+            self.model_wrapper.blocks = self.blocks
+        self._noise = None
         self.p_fit = np.asarray(result.pfit, dtype=float).ravel().copy()
         self.u_fit = ft.forward(self.kinds, self.p_fit)
         # standard deviations in optimizer coordinates (nan when unavailable)
@@ -205,7 +230,119 @@ class _FitProblem:
         values_full = np.clip(values_full, lb_full, ub_full)
         p0, lb, ub = self._spec(values_full, lb_full, ub_full)
         d = self.data if data is None else data
+        if self.blocks is not None:
+            d = self.blocks.split(d)
         return esfit(d, self.model_fn, p0, lb=lb, ub=ub, options=opts)
+
+    # -- noise model ---------------------------------------------------------
+    @property
+    def plain(self) -> bool:
+        """``True`` for a single data set with ``target='fcn'``: the residuals
+        esfit minimizes are then the plain residuals ``fit - data``, and their
+        sum of squares is the chi-square of independent noise up to one
+        variance."""
+        return self.blocks is None and self.options.target == 'fcn'
+
+    def layout(self):
+        """``(slices, shapes, normalized weights)`` of the data blocks (one
+        block for a single data set)."""
+        if self.blocks is None:
+            return [slice(0, self.n_data)], [(self.n_data,)], np.ones(1)
+        return self.blocks.slices, self.blocks.shapes, self.blocks.norm_weights
+
+    def _linear_design(self, sim_b: np.ndarray):
+        """Columns that autoscale and the baseline fit to one block by least
+        squares on the plain residuals (``None`` without any)."""
+        from torchspin.esfit import _baseline_design
+        cols = []
+        if self.options.autoscale == 'lsq':
+            cols.append(np.asarray(sim_b, dtype=float)[:, None])
+        if self.options.baseline >= 0:
+            cols.append(_baseline_design(len(sim_b), self.options.baseline))
+        return np.column_stack(cols) if cols else None
+
+    def noise_model(self) -> dict:
+        """What the fit says about the noise, for fits whose minimized sum of
+        squares is not a chi-square (``target='int'``/``'diff'``, global fits).
+
+        The model is independent noise on the plain residuals ``fit - data``
+        with one variance per data block, the model behind esfit's own
+        uncertainties. Returns
+
+        - ``'sigma2'``: variance of each block, from its plain residuals after
+          removing, block by block, what the parameters can still explain
+          (the integral and the derivative target, and a block with a small
+          weight, do not minimize the plain residuals);
+        - ``'noise'``: those residuals (``fit - data`` convention);
+        - ``'lam'``: per active parameter, the variance ``V_jj`` of the fitted
+          value divided by ``[(J'J)^-1]_jj``, with ``J`` the Jacobian of the
+          residuals ``w T r`` esfit minimizes (optimizer coordinates) and ``V
+          = (J'J)^-1 J' Sigma J (J'J)^-1`` the covariance for the noise
+          covariance ``Sigma = w T (I - P) sigma^2 (I - P)' T' w`` of those
+          residuals (``P`` projects on the scale and baseline columns). An
+          increase of the profile sum of squares by ``q * lam_j`` is what
+          moving parameter ``j`` by ``sqrt(q)`` standard deviations costs.
+          ``nan`` for a parameter on a bound or without effect;
+        - ``'sd'``: ``sqrt(V_jj)``, in optimizer coordinates.
+        """
+        if self._noise is not None:
+            return self._noise
+        import functools
+        import importlib
+        ef = importlib.import_module('torchspin.esfit')    # torchspin.esfit is the function
+        fn = functools.partial(ef._plain_residuals, data=self.data, model_wrapper=self.model_wrapper,
+                               param_handler=self.handler, options=self.fit_options)
+        J = ef._jacobian_finite_diff(fn, self.u_fit, lb=self.lb_u, ub=self.ub_u)
+        _, info = self.evaluate(self.u_fit)
+        r = np.asarray(info['residuals_raw'], dtype=float)
+        sim = np.asarray(info['sim'], dtype=float)
+        target = self.options.target
+        slices, shapes, weights = self.layout()
+        sizes = ef._parameter_sizes(self.u_fit, self.lb_u, self.ub_u)
+        live = ~(ef._dead_jacobian_columns(J, size=sizes) | ef._at_bounds(self.u_fit, self.lb_u, self.ub_u))
+        lam = np.full(self.n_active, np.nan)
+        sd = np.full(self.n_active, np.nan)
+        noise = r.copy()
+        sigma2 = np.full(len(slices), np.nan)
+        n_lin = (1 if self.options.autoscale == 'lsq' else 0) + max(self.options.baseline + 1, 0)
+        if live.any():
+            Jl = J[:, live]
+            J_plain = np.zeros_like(Jl)       # Jacobian of the plain residuals
+            M = np.zeros_like(Jl)             # (I - P) T' w J: maps plain noise to J' (w T r)
+            for sl, shape, w in zip(slices, shapes, weights):
+                if not w > 0:
+                    continue
+                J_plain[sl] = ef._undo_target_transform_rows(Jl[sl] / w, target, shape)
+                M[sl] = w * ef._target_transform_adjoint_rows(Jl[sl], target, shape)
+                S = self._linear_design(sim[sl])
+                if S is not None:
+                    M[sl] -= S @ np.linalg.lstsq(S, M[sl], rcond=None)[0]
+            if not self.plain:
+                # block by block: a block with little weight in the fit keeps a misfit
+                # much larger than its noise, which a joint projection would leave in
+                for sl in slices:
+                    noise[sl] = r[sl] - J_plain[sl] @ np.linalg.lstsq(J_plain[sl], r[sl], rcond=None)[0]
+        n_live = int(live.sum())
+        for b, sl in enumerate(slices):
+            dof_b = (sl.stop - sl.start) - n_lin - n_live
+            sigma2[b] = float(np.sum(noise[sl] ** 2)) / max(dof_b, 1.0)
+        if live.any():
+            col = np.linalg.norm(Jl, axis=0)
+            Jn, Mn = Jl / col, M / col
+            try:
+                A_inv = np.linalg.inv(Jn.T @ Jn)
+                B = sum(s2 * (Mn[sl].T @ Mn[sl]) for s2, sl in zip(sigma2, slices))
+                V = A_inv @ B @ A_inv
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    lam[live] = np.diag(V) / np.diag(A_inv)
+                    sd[live] = np.sqrt(np.diag(V)) / col
+            except np.linalg.LinAlgError:
+                pass
+        bad = ~(np.isfinite(lam) & (lam > 0))
+        lam[bad] = np.nan
+        sd[bad] = np.nan
+        self._noise = {'sigma2': sigma2, 'noise': noise, 'lam': lam, 'sd': sd}
+        return self._noise
 
     def active_from(self, res) -> np.ndarray:
         """Physical active parameters (this problem's order) of a re-fit result."""
@@ -306,10 +443,16 @@ class ProfileLikelihoodResult:
     s2 : float
         Residual variance ``chi2_min / (n_data - n_active)``.
     delta_chi2 : float
-        Threshold increment ``chi2.ppf(level, 1) * s2 * inflation``.
+        Threshold increment ``chi2.ppf(level, 1) * s2 * inflation`` (before
+        ``calibration``).
     inflation : float
         Correlation inflation ``n_data / n_eff`` (1 without ``n_eff``).
     n_data, n_active : int
+    calibration : numpy.ndarray, shape (n_selected,), optional
+        Factor on ``delta_chi2`` for each selected parameter: its threshold
+        is ``chi2_min + delta_chi2 * calibration``. All 1 for a single data
+        set with ``target='fcn'``; see the Notes of
+        :func:`profile_likelihood` for ``'int'``, ``'diff'`` and global fits.
     """
     profiles: dict
     pnames: list
@@ -321,6 +464,7 @@ class ProfileLikelihoodResult:
     inflation: float
     n_data: int
     n_active: int
+    calibration: Optional[np.ndarray] = None
 
 
 def _crossing(us, cs, threshold):
@@ -437,6 +581,31 @@ def profile_likelihood(
     (homoscedastic) standard error exactly. It assumes independent residuals:
     for correlated residuals pass ``n_eff``.
 
+    With ``target='int'`` or ``'diff'``, and in a global fit (``data`` a list
+    of blocks, given here exactly as to esfit, with the same
+    ``FitOptions.weights``), the minimized residuals are not independent
+    with one variance: integration turns white noise into a random walk,
+    differentiation anti-correlates neighbors, and blocks differ in their
+    noise. The profile is still that of the sum of squares esfit minimized
+    (so its minimum is the fit), but the threshold of each parameter is
+    calibrated: the profile of parameter ``j`` rises by ``(t - pfit_j)^2 /
+    [(J'J)^-1]_jj`` near the fit, and the fitted value has the variance
+    ``V_jj`` of the sandwich covariance ``V = (J'J)^-1 J' Sigma J (J'J)^-1``,
+    so the increment that corresponds to the confidence level is
+
+    ``delta_chi2_j = chi2_{1, level} * V_jj / [(J'J)^-1]_jj``,
+
+    reported as ``calibration[j] = delta_chi2_j / delta_chi2``. ``Sigma`` is
+    the covariance that independent noise in the plain residuals ``fit -
+    data`` (one variance per block, estimated from the fit) has after the
+    scale and baseline solve, the target transformation and the weights.
+    For a model linear in its parameters this reproduces ``pfit +/- z *
+    sqrt(V_jj)`` exactly; for a single data set with ``target='fcn'`` the
+    factor is 1 and nothing changes. A parameter that sits on a bound, or
+    has no effect on the residuals, has no ``V_jj``: its threshold stays
+    uncalibrated and a warning says so. The grid of a calibrated parameter is
+    laid out in units of ``sqrt(V_jj)`` instead of ``pstd``.
+
     Each direction is walked outward from ``pfit``; every re-fit starts from
     the solution at the previous grid point (warm start). The crossing is
     refined by quadratic interpolation through the last three points (linear
@@ -484,14 +653,30 @@ def profile_likelihood(
     chi2_fit = prob.ssr(prob.u_fit)
     half = (n_points - 1) // 2
     max_steps = int(np.ceil(half * max(extend, 1.0)))
+    # B184: the sum of squares of integrated, differentiated or block-weighted
+    # residuals is not sigma^2 chi-square; calibrate the increment per parameter
+    lam = None if prob.plain else prob.noise_model()['lam']
+    sd_cal = None if prob.plain else prob.noise_model()['sd']
+    if lam is not None and not np.all(np.isfinite(lam[sel])):
+        warnings.warn(
+            "profile_likelihood: no calibrated threshold for "
+            f"{[prob.names[j] for j in sel if not np.isfinite(lam[j])]} (on a bound, or without "
+            "effect on the residuals); the uncalibrated threshold chi2_min * (1 + q / dof) is "
+            "used for them, which is not a confidence level for "
+            + ("a global fit" if prob.blocks is not None else f"target={prob.options.target!r}") + ".",
+            RuntimeWarning, stacklevel=2)
 
-    def threshold(cmin):
+    def threshold(cmin, j=None):
+        if lam is not None and j is not None and np.isfinite(lam[j]):
+            return cmin + q * lam[j] * inflation
         return cmin + q * (cmin / dof) * inflation
 
     walks = {}
     chi2_ref = chi2_fit
     for j in sel:
         sig = prob.sigma_u[j]
+        if sd_cal is not None and np.isfinite(sd_cal[j]):
+            sig = sd_cal[j]                    # the step that belongs to the calibrated threshold
         lo_b, hi_b = prob.lb_u[j], prob.ub_u[j]
         if np.isfinite(sig) and sig > 0:
             h = span * sig / half
@@ -527,7 +712,7 @@ def profile_likelihood(
                 cs.append(c)
                 if np.isfinite(c):
                     chi2_ref = min(chi2_ref, c)
-                crossed = np.isfinite(c) and c >= threshold(chi2_ref)
+                crossed = np.isfinite(c) and c >= threshold(chi2_ref, j)
                 if hit_bound:
                     break
                 if crossed and (not full_grid or k >= half):
@@ -539,12 +724,16 @@ def profile_likelihood(
     # pinned re-fit found a better point); threshold from it.
     chi2_min = chi2_ref
     s2 = chi2_min / dof
-    thr = threshold(chi2_min)
-    tol = 1e-2 * (thr - chi2_min)
+    thr0 = threshold(chi2_min)
     profiles = {}
     ci = np.empty((len(sel), 2))
+    calibration = np.ones(len(sel))
     for row, j in enumerate(sel):
         name = prob.names[j]
+        thr = threshold(chi2_min, j)
+        tol = 1e-2 * (thr - chi2_min)
+        if thr0 > chi2_min:
+            calibration[row] = (thr - chi2_min) / (thr0 - chi2_min)
         ends_u, ends_p, status = [], [], []
         better = False
         n_failed = 0
@@ -586,8 +775,8 @@ def profile_likelihood(
         ci[row] = ends_p
     return ProfileLikelihoodResult(
         profiles=profiles, pnames=[prob.names[j] for j in sel], ci=ci, level=level,
-        chi2_min=chi2_min, s2=s2, delta_chi2=thr - chi2_min, inflation=inflation,
-        n_data=prob.n_data, n_active=prob.n_active)
+        chi2_min=chi2_min, s2=s2, delta_chi2=thr0 - chi2_min, inflation=inflation,
+        n_data=prob.n_data, n_active=prob.n_active, calibration=calibration)
 
 
 def _set(u, j, value):
@@ -812,7 +1001,7 @@ class BootstrapResult:
         Replicates requested; replicates whose re-fit raised or returned
         non-finite parameters (excluded from ``samples``).
     block_length : int
-        Block length used.
+        Block length used (global fit: the longest of the data blocks').
     level : float
     """
     pnames: list
@@ -903,6 +1092,17 @@ def residual_bootstrap(
     taken along the flattened vector, i.e. along the last axis; a block can
     run across the end of one row into the next.
 
+    With ``target='int'`` or ``'diff'`` the plain residuals are not what the
+    fit minimized, so they still hold what a small change of the parameters
+    could explain; that part is projected out before resampling (linearized
+    at the fit), and the replicates are re-fitted with the same target.
+
+    Global fits (``data`` a list of blocks, given exactly as to esfit, with
+    the same ``FitOptions.weights``): the residuals of each data block are
+    centered and resampled within that block, with its own automatic block
+    length, so every replicate keeps each block's noise level, scale and
+    baseline; ``block_length`` in the result is the longest one.
+
     Percentile intervals are invariant under the parameter transforms. The
     re-fits run sequentially.
     """
@@ -911,26 +1111,40 @@ def residual_bootstrap(
     prob = _FitProblem(result, data, model_fn, p0, vary, lb, ub, options)
     _, info = prob.evaluate(prob.u_fit)
     fit = np.asarray(info['fit'], dtype=float)
-    e = -np.asarray(info['residuals_raw'], dtype=float)     # data - fit
-    n = e.size
-    e = (e - e.mean()) * np.sqrt(n / max(n - prob.n_active, 1))
-    if block_length is None or block_length == 'auto':
-        L = _politis_white_block_length(e)
-    elif block_length == 'efold':
-        L = _efold_block_length(e)
+    if prob.plain:
+        e = -np.asarray(info['residuals_raw'], dtype=float)     # data - fit
     else:
-        L = int(block_length)
-        if L < 1:
-            raise ValueError(f"block_length must be >= 1, got {block_length}")
-    L = min(L, n)
+        # B184: with 'int'/'diff' (and block weights) the plain residuals are not
+        # minimized and keep what the parameters could still explain; that is not noise
+        e = -prob.noise_model()['noise']
+    if not isinstance(block_length, (str, type(None))) and int(block_length) < 1:
+        raise ValueError(f"block_length must be >= 1, got {block_length}")
+    # one segment per data block (a single one without a global fit): residuals are
+    # centered and resampled within their own block, which keeps each block's noise level
+    segments = []
+    for sl in prob.layout()[0]:
+        e_b = e[sl]
+        n_b = e_b.size
+        e_b = (e_b - e_b.mean()) * np.sqrt(n_b / max(n_b - prob.n_active, 1))
+        if block_length is None or block_length == 'auto':
+            L_b = _politis_white_block_length(e_b)
+        elif block_length == 'efold':
+            L_b = _efold_block_length(e_b)
+        else:
+            L_b = int(block_length)
+        L_b = min(L_b, n_b)
+        segments.append((e_b, n_b, L_b, int(np.ceil(n_b / L_b))))
+    L = max(seg[2] for seg in segments)
     rng = np.random.default_rng(seed)
-    n_blocks = int(np.ceil(n / L))
     samples = []
     n_failed = 0
     for _ in range(n_boot):
-        starts = rng.integers(0, n - L + 1, size=n_blocks)
-        idx = (starts[:, None] + np.arange(L)[None, :]).ravel()[:n]
-        y = fit + e[idx]
+        parts = []
+        for e_b, n_b, L_b, n_blocks in segments:
+            starts = rng.integers(0, n_b - L_b + 1, size=n_blocks)
+            idx = (starts[:, None] + np.arange(L_b)[None, :]).ravel()[:n_b]
+            parts.append(e_b[idx])
+        y = fit + np.concatenate(parts)
         try:
             r = prob.refit(prob.p_fit, data=y)
             p = np.asarray(r.pfit, dtype=float)
@@ -982,8 +1196,9 @@ class MCMCResult:
     ci : numpy.ndarray, shape (n_active, 2)
         Equal-tailed percentile intervals at ``level``.
     median : numpy.ndarray, shape (n_active,)
-    sigma : float
-        Noise standard deviation of the likelihood.
+    sigma : float or numpy.ndarray
+        Noise standard deviation of the likelihood (global fit: one per data
+        block).
     burn, thin : int
     level : float
     """
@@ -1003,15 +1218,30 @@ class MCMCResult:
 
 
 class _LogProb:
-    def __init__(self, prob: _FitProblem, sigma2: float):
+    """Log-likelihood of independent Gaussian noise.
+
+    ``sigma2`` a float: ``-ssr(u) / (2 sigma2)`` with the sum of squares esfit
+    minimizes (single data set, ``target='fcn'``). ``sigma2`` an array (one
+    variance per data block): ``-sum_b |r_b|^2 / (2 sigma2_b)`` over the plain
+    residuals ``fit - data`` of the blocks with a positive weight (B184).
+    """
+
+    def __init__(self, prob: _FitProblem, sigma2):
         self.prob = prob
         self.sigma2 = sigma2
+        self.per_block = np.ndim(sigma2) > 0
 
     def __call__(self, u):
         p = self.prob
         if np.any(u < p.lb_u) or np.any(u > p.ub_u) or not np.all(np.isfinite(u)):
             return -np.inf
         try:
+            if self.per_block:
+                r = np.asarray(p.evaluate(u)[1]['residuals_raw'], dtype=float)
+                slices, _, weights = p.layout()
+                s = sum(float(np.sum(r[sl] ** 2)) / s2
+                        for sl, w, s2 in zip(slices, weights, self.sigma2) if w > 0)
+                return -0.5 * s if np.isfinite(s) else -np.inf
             s = p.ssr(u)
         except Exception:
             return -np.inf
@@ -1048,9 +1278,12 @@ def mcmc(
     result, data, model_fn, p0, vary, lb, ub, options
         The fit and the arguments of the :func:`~torchspin.esfit` call that
         produced it.
-    sigma : float, optional
-        Noise standard deviation of the (target-transformed) residuals.
-        Default: ``s = sqrt(ssr / (N - n_active))`` estimated from the fit.
+    sigma : float or sequence of float, optional
+        Noise standard deviation of the residuals ``fit - data`` (before any
+        ``target`` transformation); for a global fit one value per data block,
+        or one for all. Default: ``s = sqrt(ssr / (N - n_active))`` estimated
+        from the fit (with ``target='int'``/``'diff'`` and for a global fit:
+        from the plain residuals of each block, see Notes).
     n_walkers : int, optional
         Number of walkers; default ``max(16, 2 * n_active + 2)`` rounded up
         to even.
@@ -1091,6 +1324,21 @@ def mcmc(
     with the variance estimated from the fit; for correlated residuals the
     posterior is too narrow, by about ``sqrt(N / N_eff)``
     (:func:`effective_sample_size`); pass ``sigma`` scaled accordingly.
+
+    With ``target='int'`` or ``'diff'``, and for a global fit (``data`` a
+    list of blocks, given exactly as to esfit), the sum of squares esfit
+    minimizes is not a log-likelihood: integrated or differentiated noise is
+    correlated, and blocks differ in their noise. The likelihood is then
+    that of the noise model itself, independent noise on the plain residuals
+    with one variance per block: ``-sum_b |fit_b - data_b|^2 / (2
+    sigma_b^2)`` over the blocks with a positive weight (scale and baseline
+    per block, as in the fit). ``sigma_b`` is estimated from the plain
+    residuals of the fit after removing what the parameters can still
+    explain, and ``MCMCResult.sigma`` holds one value per block for a global
+    fit. The posterior does not depend on ``target`` or on the weights, which
+    only choose the point estimate: it is centered on the optimum of
+    ``target='fcn'`` with inverse-variance weights, close to ``pfit`` on the
+    scale of the uncertainties but not equal to it.
     """
     try:
         import emcee
@@ -1100,11 +1348,19 @@ def mcmc(
             "(pip install emcee)") from exc
     prob = _FitProblem(result, data, model_fn, p0, vary, lb, ub, options)
     ndim = prob.n_active
-    if sigma is None:
-        sigma2 = prob.ssr(prob.u_fit) / max(prob.n_data - ndim, 1)
+    n_seg = len(prob.layout()[0])
+    if sigma is not None and np.ndim(sigma) > 0 and np.size(sigma) != n_seg:
+        raise ValueError(f"sigma must be one number or one per data block ({n_seg}), got {np.size(sigma)}")
+    if prob.plain:
+        if sigma is None:
+            sigma2 = prob.ssr(prob.u_fit) / max(prob.n_data - ndim, 1)
+        else:
+            sigma2 = float(np.ravel(sigma)[0]) ** 2
+    elif sigma is None:
+        sigma2 = np.array(prob.noise_model()['sigma2'], dtype=float)
     else:
-        sigma2 = float(sigma) ** 2
-    if not sigma2 > 0:
+        sigma2 = np.broadcast_to(np.asarray(sigma, dtype=float).ravel() ** 2, (n_seg,)).copy()
+    if not np.all(np.asarray(sigma2) > 0):
         raise ValueError("noise variance is zero; pass sigma explicitly")
     if n_walkers is None:
         n_walkers = max(16, 2 * ndim + 2)
@@ -1141,4 +1397,5 @@ def mcmc(
         log_prob=sampler.get_log_prob(), samples=samples,
         acceptance_fraction=np.asarray(sampler.acceptance_fraction),
         autocorr_time=tau, ci=ci, median=np.median(samples, axis=0),
-        sigma=float(np.sqrt(sigma2)), burn=int(burn), thin=int(thin), level=level)
+        sigma=(np.sqrt(sigma2) if prob.blocks is not None else float(np.sqrt(np.ravel(sigma2)[0]))),
+        burn=int(burn), thin=int(thin), level=level)

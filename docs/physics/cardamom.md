@@ -32,6 +32,12 @@ of this test is unseeded, so each run is a new realization.
 **Consistency:** `test_cardamom_seeding.py::test_seeded_spectrum_independent_of_thread_count` and
 `test_cardamom_seed.py`.
 
+**Motional narrowing:** `test_cardamom.py::test_fast_motion` compares the fast-motion line with `chili`
+and `garlic` (peak-to-peak 0.255 mT at Q band, tcorr 1 ns). The FID must cover several T2 for this.
+
+**Against independent results** (`test_g2_motion.py`): Boltzmann averages for orienting potentials,
+`chili` for a potential and for a tilted g frame, two-site exchange theory for the jump model.
+
 ## Limitations
 
 **Approximations**
@@ -39,12 +45,22 @@ of this test is unseeded, so each run is a new realization.
 
 - finite ensemble and time step;
 - the ISTOs method does not apply `SzFilter`;
-- the potential torque in `stochtraj_diffusion` uses Euler-angle finite differences, which are exact
-  only for axial L = 2 potentials.
+- a potential given on a grid is as accurate as the grid.
+
+**Orienting potentials.** `Sys.Potential` rows `[L, M, K, λ]` mean the same as in `chili`. The torque
+is the analytical derivative of the potential for rotations about the molecular axes, for any L, M, K,
+and the trajectories start from the Boltzmann distribution. The equilibrium averages match Boltzmann
+statistics (`test_g2_motion.py`), and with λ = 2 cardamom agrees with chili at cosine 0.997. Versions
+up to 1.1.0 stated here that the torque was exact for axial L = 2 potentials; it was not, and potentials
+ordered the wrong way (B171, fixed in 1.1.1).
+
+**Jump models** start from the equilibrium populations of the rate matrix (EasySpin starts all states
+with equal probability). **Tilted frames:** `Method='fast'` uses `gFrame` and `AFrame`; `Method='ISTOs'`
+raises for them.
 
 **Weak or missing checks:**
 
 - `TestCardamomMATLABRef` in `test_cardamom.py` only loads Python-generated files.
-- `test_cardamom.py::test_fast_motion` (motional narrowing) is xfail.
 - `test_tier3e.py::test_istos_vs_fast_qualitative` compares nothing.
-- The MD-driven modes have smoke tests only.
+- The MD-driven modes have smoke tests only. `MDInput.FrameTraj` is used as given: `FrameTrajwrtProt`
+  (with `removeGlobal=True`) and `MDInput.DiffGlobal` raise instead of being ignored.

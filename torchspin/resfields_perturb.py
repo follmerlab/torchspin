@@ -146,7 +146,9 @@ def resfields_perturb_batch(
         n_nuclei = len(nuc_sets)
         for iNuc, _ in nuc_sets:
             if sys.fullA:
-                A_mat = sys.A[3 * iNuc: 3 * iNuc + 3, :].to(dtype=dtype, device=device)
+                # The formulas below are written for I·A·S (K = A u); the package's full A
+                # is S·A·I (ham.py), so a non-symmetric A enters transposed (B190).
+                A_mat = sys.A[3 * iNuc: 3 * iNuc + 3, :].to(dtype=dtype, device=device).T
             else:
                 A_diag = torch.diag(sys.A[iNuc, :].to(dtype=dtype, device=device))
                 R_A2M = erot(sys.AFrame[iNuc, :], device=device).T
@@ -201,6 +203,13 @@ def resfields_perturb_batch(
     # (1+ξk²)/2 ± 2ξk²·det(g)/|gᵀu| times (tr(ggᵀ) - |gu|²)
     from torchspin.excitation import excitation_geometry, exp_mw_mode
     geom = excitation_geometry(exp_mw_mode(exp))
+    if geom.kind == 'linear' and abs(geom.xi1) > 1.0 - 1e-12:
+        # (1 - xi1^2) = 0: every intensity would be exactly zero (B190)
+        raise ValueError(
+            "resfields_perturb: perturbation theory has no parallel-mode intensities "
+            "(B1 along B0). These transitions are allowed only through the mixing of "
+            "states that it leaves out, so every line would get zero intensity. Use "
+            "matrix diagonalization: resfields, or pepper with Options(Method='matrix').")
     aniso = (tr_gg - g_u_norm_sq_batch)                                   # (M,)
     if geom.kind == 'linear':
         mode_factor = (1.0 - geom.xi1 ** 2) / 2.0 * aniso
@@ -224,7 +233,7 @@ def resfields_perturb_batch(
         DDu_batch = Du_batch @ D                             # (M, 3)  D symmetric
         u_D_Du_batch = (u_batch * DDu_batch).sum(dim=1)     # (M,)
         tr_DD = (D @ D).trace()
-        D1_sq_batch = tr_DD - u_Du_batch ** 2               # (M,)
+        D1_sq_batch = u_D_Du_batch - u_Du_batch ** 2         # (M,)  |Du|^2 - (uDu)^2
         D2_sq_batch = 2 * tr_DD + u_Du_batch ** 2 - 4 * u_D_Du_batch  # (M,)
 
     # Hyperfine: precompute per-nucleus quantities, vectorized over orientations
@@ -243,7 +252,7 @@ def resfields_perturb_batch(
             k_batch_list.append(k_b)
             if order >= 2:
                 adjA_list_prep.append(_adjugate3(A_mat))         # once (tensor: on the graph)
-                tr_AA_list_prep.append((A_mat @ A_mat).trace())  # once (tensor: on the graph)
+                tr_AA_list_prep.append((A_mat.T @ A_mat).trace())  # once (tensor: on the graph)
 
         # nK_all: (M, n_nuclei)
         nK_all_batch = torch.stack(nK_batch_list, dim=1)

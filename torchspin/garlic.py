@@ -238,7 +238,9 @@ def garlic(
     rows, x_out = [], None
     for s_ in components:
         x_out, y_ = _garlic_single(s_, exp, opt_)
-        rows.append(y_ * float(getattr(s_, 'weight', 1.0)))
+        w_ = getattr(s_, 'weight', 1.0)
+        # a tensor weight stays on the autograd graph (B180)
+        rows.append(y_ * (w_.to(y_.dtype) if torch.is_tensor(w_) else float(w_)))
     if str(getattr(opt_, 'separate', '')) == 'components':
         return x_out, torch.stack(rows)
     return x_out, sum(rows)
@@ -495,21 +497,38 @@ def _garlic_single(
         lor = torch.as_tensor(lorentz_lw, dtype=dt).reshape(-1)
         if bool(torch.any(lor.detach() <= 0)):
             raise ValueError("Cannot use explicit accumulation with zero Lorentzian linewidth.")
-        dx_fine = min(dx, float(lor.detach().min()) / 5.0)
-        n_fine = int(round((sweep_range[1] - sweep_range[0]) / dx_fine + 1))
-        x_fine = torch.linspace(sweep_range[0], sweep_range[1], n_fine, dtype=dt)
-        dx_fine = float(x_fine[1] - x_fine[0])
         if lor.numel() == 1:
             lor = lor.expand(n_lines)
-        spec_fine = torch.zeros(n_fine, dtype=dt)
         nz = intensities.detach() != 0
-        if bool(nz.any()):
-            spec_fine = spec_fine + (intensities[nz].unsqueeze(1)
-                                     * _lorentzian_lines_t(x_fine, positions[nz], lor[nz], conv_harmonic, mw_phase)).sum(dim=0)
-        # Remaining Gaussian broadening is an absorption-shape convolution
-        if fg_f > 0 and fg_f > 2 * dx_fine:
-            spec_fine = convspec_t(spec_fine, dx_fine, fwhm_g, 0.0, deriv=0)
-        spec = _interp1_t(x_axis, x_fine, spec_fine) if n_fine != n_points else spec_fine
+
+        def lines_on(x):
+            if not bool(nz.any()):
+                return torch.zeros(x.numel(), dtype=dt)
+            return (intensities[nz].unsqueeze(1)
+                    * _lorentzian_lines_t(x, positions[nz], lor[nz], conv_harmonic, mw_phase)).sum(dim=0)
+
+        if fg_f <= 0:
+            # The lines are analytic: evaluate them at the points of the output axis.
+            # (B185: EasySpin's garlic.m, and torchspin before, evaluate them on a finer
+            # axis with 5 points per narrowest line width and interpolate linearly, which
+            # is 2-9 % off for narrow lines and jumps when the width changes.)
+            spec = lines_on(x_axis)
+        else:
+            # Gaussian broadening is a convolution, which needs an axis that resolves
+            # both shapes: the output axis subdivided an integer number of times, so
+            # that the result is read off at the output points without interpolation
+            need = min(float(lor.detach().min()), fg_f) / 5.0
+            sub = max(1, int(math.ceil(dx / need - 1e-9)))
+            n_fine = (n_points - 1) * sub + 1
+            if n_fine > 20_000_000:
+                raise ValueError(
+                    f"garlic: the narrowest line width ({5 * need:.3g} in units of the sweep axis) needs "
+                    f"{n_fine} points over the sweep range to be convolved with the Gaussian line width; "
+                    f"narrow the range, or drop the Gaussian part of Sys.lw.")
+            x_fine = torch.linspace(sweep_range[0], sweep_range[1], n_fine, dtype=dt)
+            dx_fine = float(x_fine[1] - x_fine[0])
+            spec_fine = convspec_t(lines_on(x_fine), dx_fine, fwhm_g, 0.0, deriv=0)
+            spec = spec_fine[::sub]
     elif accum_method in ('binning', 'linear'):
         if fast_motion:
             raise ValueError("Cannot use delta binning (Options.AccumMethod='binning') in the fast-motion regime.")

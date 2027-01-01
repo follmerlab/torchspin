@@ -166,7 +166,11 @@ def fieldmod(B: np.ndarray, spc: np.ndarray, mod_amp: float, harmonic: int = 1) 
     mod_amp : float
         Peak-to-peak modulation amplitude (mT).  Must be > 0.
     harmonic : int, optional
-        Detection harmonic (0, 1, 2, …).  Default 1.
+        Detection harmonic (0, 1, 2, …).  Default 1.  ``harmonic=0`` returns
+        the spectrum averaged over one modulation cycle,
+        ``mean(spc(B + mod_amp/2·cos θ))``: the modulation-broadened absorption,
+        equal to *spc* for small *mod_amp*.  (EasySpin's ``fieldmod`` returns
+        half of that plus a constant offset; see ``KNOWN_LIMITATIONS.md``.)
 
     Returns
     -------
@@ -214,8 +218,15 @@ def fieldmod(B: np.ndarray, spc: np.ndarray, mod_amp: float, harmonic: int = 1) 
     else:
         NN = 2 * n + 1                                         # zeros against wrap-around
     ffty = np.fft.fft(spc, n=NN)
-    # Zero out negative frequencies (analytic signal)
-    ffty[math.ceil(NN / 2) + 1:] = 0.0
+    # Zero out negative frequencies (analytic signal): bins n+1 .. 2n.  (MATLAB's
+    # 1-based ``ceil(NN/2)+1:end`` is ``ceil(NN/2):`` here.)
+    ffty[math.ceil(NN / 2):] = 0.0
+    if harmonic == 0:
+        # The real part of the analytic signal is half the signal, except for
+        # the mean (bin 0), which is kept whole.  Harmonic 0 has a nonzero
+        # kernel at bin 0 (J_0(0) = 1), so the halves must be made whole here;
+        # for harmonic >= 1 the common factor 1/2 is EasySpin's convention.
+        ffty[1:] *= 2.0
 
     S = np.arange(NN) / NN
     kernel = besselj(harmonic, 2 * math.pi * ampl * S)
@@ -359,7 +370,9 @@ def fieldmod_t(B, spc, mod_amp, harmonic: int = 1):
         NN = 2 * n + 1
     ffty = torch.fft.fft(spc.to(torch.complex128), n=NN)
     mask = torch.ones(NN, dtype=torch.float64, device=spc.device)
-    mask[math.ceil(NN / 2) + 1:] = 0.0
+    mask[math.ceil(NN / 2):] = 0.0       # negative frequencies, as in fieldmod
+    if int(harmonic) == 0:
+        mask[1:math.ceil(NN / 2)] = 2.0  # modulation-cycle average, as in fieldmod
     ffty = ffty * mask
     S = torch.arange(NN, dtype=torch.float64, device=spc.device) / NN
     kernel = _besselj_t(int(harmonic), 2 * math.pi * ampl * S)
@@ -386,7 +399,13 @@ def rescaledata(y: np.ndarray, yref=None, mode: str = 'maxabs', region=None):
         Scaling mode:
 
         * ``'maxabs'`` — scale so that ``max(abs(y)) = 1`` (or ``max(abs(yref))`` if given)
-        * ``'lsq'``    — least-squares scale: ``a·y ≈ yref``; requires *yref*
+        * ``'lsq'``    — least-squares scale; requires *yref*.  As in EasySpin,
+          the *reference* is fitted to the data, ``b·yref ≈ y`` with
+          ``b = (yref·y)/(yref·yref)``, and ``scale = 1/b``.  This is not
+          the ``a`` that minimizes ``|a·y − yref|²`` (that is
+          ``(y·yref)/(y·y)``): the two agree for noise-free proportional data,
+          but noise in *y* biases the latter toward zero and leaves the
+          former unbiased when *yref* is a noise-free model.
         * ``'int'``    — normalize sum to 1
         * ``'dint'``   — normalize double integral (cumsum sum) to 1
         * ``'none'``   — no scaling (returns copy)
@@ -444,7 +463,8 @@ def rescaledata(y: np.ndarray, yref=None, mode: str = 'maxabs', region=None):
             scale *= ref_max
     elif mode == 'lsq':
         ref_mask = mask & ~np.isnan(yref)
-        # Fit: yref ≈ a·y → a = (y'y)^{-1} y'yref; scale = 1/a
+        # Fit the reference to the data, y ≈ a·yref → a = (yref'yref)^{-1} yref'y,
+        # and return scale = 1/a (EasySpin: "rescale reference instead of signal").
         a, _, _, _ = np.linalg.lstsq(
             yref[ref_mask, np.newaxis], y[ref_mask, np.newaxis], rcond=None
         )

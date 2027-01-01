@@ -478,16 +478,21 @@ def rotmat2axi(R: np.ndarray):
     n = np.array([R[1, 2] - R[2, 1],
                   R[2, 0] - R[0, 2],
                   R[0, 1] - R[1, 0]], dtype=float)
-    n_norm = np.linalg.norm(n)
-    if n_norm < 1e-12:
-        # ρ = π case: find eigenvector for eigenvalue +1
-        # Fallback: axis from diagonal
-        n = np.array([R[0, 0] + 1, R[1, 0], R[2, 0]], dtype=float)
-        n_norm = np.linalg.norm(n)
-        if n_norm < 1e-12:
-            n = np.array([0.0, 0.0, 1.0])
-        else:
-            n = n / n_norm
+    n_norm = np.linalg.norm(n)              # = 2 sin(rho)
+    if n_norm < 1e-6:
+        # rho = pi (or within 5e-7 of it), where the antisymmetric part vanishes:
+        # the symmetric part is cos(rho) 1 + (1 - cos(rho)) n n^T, so every column of
+        # (R + R^T)/2 - cos(rho) 1 is parallel to n.  Take the largest one (the first
+        # column alone is zero for an axis in the yz plane, B190).
+        c = math.cos(rho)
+        M = (R + R.T) / 2 - c * np.eye(3)
+        axis = M[:, int(np.argmax(np.diag(M)))]
+        axis = axis / np.linalg.norm(axis)
+        # sign from the antisymmetric part where it is not rounding noise; at exactly
+        # pi both signs describe the same rotation
+        if n_norm > 1e-12 and float(axis @ n) < 0:
+            axis = -axis
+        n = axis
     else:
         n = n / n_norm
 

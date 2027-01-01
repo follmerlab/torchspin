@@ -98,7 +98,7 @@ def test_propagators_value_and_gradients():
 
 def _pulse(make, seq='2pESEEM', field=350.0, product=False, grid=5, S1=False, **custom):
     n = [12, 10] if seq == 'HYSCORE' else 24
-    sel = dict(mwFreq=9.8, ExciteWidth=100.0) if S1 else {}
+    sel = dict(mwFreq=9.8, ExciteWidth=166.5) if S1 else {}      # the FWHM of what 100 meant before B188
     exp = PulseExperiment(Field=field, Sequence=seq, dt=0.03, **{'nPoints': n, 'tau': 0.12, 'T': 0.05, **sel, **custom})
     opt = SaffronOptions(GridSize=grid, GridSymmetry='D2h', TimeDomain=True, ProductRule=product)
     return lambda x: saffron(make(x), exp, opt)[1]

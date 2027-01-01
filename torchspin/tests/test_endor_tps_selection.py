@@ -171,7 +171,8 @@ def test_salt_vs_easyspin(k):
         y, yref = _salt_ref_case(r, enh), np.asarray(yref, float)
         sc = (y @ yref) / (y @ y)
         scales[enh] = sc
-        assert np.abs(sc * y - yref).max() / np.abs(yref).max() < 1e-9, (k, enh)
+        resid = float(np.abs(sc * y - yref).max() / np.abs(yref).max())
+        assert resid < 1e-9, (k, enh, resid)
     assert abs(scales[True] / scales[False] - 1) < 1e-9
 
 

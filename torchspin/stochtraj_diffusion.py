@@ -47,7 +47,7 @@ class DiffusionPar:
     nSteps: Optional[int] = None      # number of steps
     nTraj: int = 1                     # number of trajectories
     tMax: Optional[float] = None      # total simulation time (s)
-    OriStart: Optional[np.ndarray] = None  # (3, nTraj) Euler angles
+    OriStart: Optional[np.ndarray] = None  # (3, nTraj) Euler angles; default: spiral grid, or Boltzmann-distributed with a potential
     Integrator: str = 'Euler-Maruyama'     # or 'Leimkuhler-Matthews'
     seed: object = None                    # int, SeedSequence, or a sequence of per-block seeds (None = non-deterministic)
 
@@ -73,10 +73,18 @@ def stochtraj_diffusion(
     par:
         Simulation parameters (time step, number of steps, trajectories).
     Potential:
-        Optional orienting potential.  If a 2D array with 4 columns,
-        interpreted as ``[L, M, K, lambda]`` rows (Wigner function
-        expansion).  If a 3D array, interpreted as a numerical potential
-        on an (alpha, beta, gamma) grid.
+        Optional orienting potential U/kT.  If a 2D array with 4 columns,
+        interpreted as ``[L, M, K, lambda]`` rows of the Wigner function
+        expansion ``U = -sum lambda D^L_MK(alpha, beta, gamma)`` used by
+        chili: K >= 0 (M >= 0 for K = 0), lambda real for M = K = 0, and a
+        term with M or K nonzero stands for itself plus its complex
+        conjugate.  If a 3D array, interpreted as U on an (alpha, beta,
+        gamma) grid, alpha and gamma from 0 to 2 pi (ends included), beta
+        between 0 and pi without the poles.  The Euler angles are those of
+        the returned rotation matrices, ``R = Rz(alpha) Ry(beta) Rz(gamma)``
+        (columns: molecular axes in the frame of the potential).  With a
+        potential and no ``par.OriStart``, the trajectories start from the
+        equilibrium (Boltzmann) distribution.
 
     Returns
     -------
@@ -125,10 +133,13 @@ def stochtraj_diffusion(
         Potential = np.asarray(Potential)
         if Potential.ndim == 2 and Potential.shape[1] == 4:
             # Wigner function expansion [L, M, K, lambda]
-            LMK = Potential[:, :3].astype(int)
-            lam = Potential[:, 3].astype(complex)
+            LMK, lam = _check_wigner_potential(Potential)
+            if LMK.shape[0] == 0:
+                LMK = lam = Potential = None
         elif Potential.ndim == 3:
             # Numerical potential on grid — compute gradient interpolant
+            if not np.all(np.isfinite(Potential)):
+                raise ValueError("The Potential grid contains NaN or Inf.")
             interpGrad = _build_numeric_gradient(Potential)
         else:
             raise ValueError(
@@ -151,13 +162,13 @@ def stochtraj_diffusion(
             gridPhi = np.sqrt(np.pi * nTraj) * np.arcsin(pts)
             gridPsi = np.sqrt(np.pi * nTraj) * np.arcsin(pts)
             OriStart = np.stack([gridPhi, gridTheta, gridPsi], axis=0)
+        elif LMK is not None:
+            # Equilibrium (Boltzmann) starting orientations, p ~ exp(-U) on the
+            # rotation group, so that the trajectories are stationary from step 0
+            Umin = _wigner_potential_min(LMK, lam)
+            OriStart = draw(_gens, lambda g, n: _boltzmann_starts_wigner(g, n, LMK, lam, Umin), axis=1)
         else:
-            # Random starting orientations for potential case
-            OriStart = draw(_gens, lambda g, n: np.stack([
-                g.uniform(0, 2 * np.pi, n),
-                np.arccos(g.uniform(-1, 1, n)),
-                g.uniform(0, 2 * np.pi, n),
-            ], axis=0), axis=1)
+            OriStart = draw(_gens, lambda g, n: _boltzmann_starts_grid(g, n, Potential), axis=1)
 
     # Convert starting Euler angles → quaternions
     q0 = np.zeros((4, nTraj), dtype=np.float64)
@@ -231,7 +242,7 @@ def _propagate(
             ang_step = torque * (Diff[:, np.newaxis] * dt) + curr_rand
         elif has_numeric_pot:
             alpha, beta, gamma = _quat2euler_active(qLast)
-            grad = interpGrad(alpha, beta, gamma)  # (3, nTraj)
+            grad = interpGrad(alpha, beta, gamma)  # (3, nTraj), body-frame x, y, z
             torque = -grad
             ang_step = torque * (Diff[:, np.newaxis] * dt) + curr_rand
         else:
@@ -286,20 +297,106 @@ def _propagate_free(q: np.ndarray, rand_steps: np.ndarray, nSteps: int) -> np.nd
 
 
 # ---------------------------------------------------------------------------
-# Wigner-function torque (port of stochtraj_calcanistorque)
+# Wigner-function potential: energy, torque, equilibrium starts
+# (port of stochtraj_calcanistorque.m and stochtraj_wignerdquat.m)
 # ---------------------------------------------------------------------------
+#
+# Conventions.  A trajectory quaternion q = euler2quat(alpha, beta, gamma)
+# ('active') gives R(q) = Rz(alpha) Ry(beta) Rz(gamma), whose columns are the
+# molecular axes in the frame of the potential (the director frame).  One
+# propagation step is q -> q (x) dq, i.e. R -> R Rot(dq): a rotation about
+# the *molecular* (body) axes.  The potential is, as in chili,
+#
+#     U(q)/kT = - sum_i w_i Re[ lambda_i D^{L_i}_{M_i K_i}(alpha, beta, gamma) ],
+#
+# with D^L_MK = exp(-i M alpha) d^L_MK(beta) exp(-i K gamma), w = 1 for
+# M = K = 0 and w = 2 otherwise (the term and its complex-conjugate partner
+# (L, -M, -K)).  The drift that makes exp(-U) the stationary distribution of
+# the body-frame steps is D_k dt times the body-frame torque
+#
+#     torque_k = - d/d(eps) U(q (x) dq_k(eps)) at eps = 0,   k = x, y, z,
+#
+# which acts on the K index of the Wigner functions (Sezer 2008, Eqs. 58-60).
+# Derivatives of U with respect to the Euler angles are *not* these
+# components (B171).
+
+def _check_wigner_potential(Potential: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate ``[L, M, K, lambda]`` rows; return ``(LMK, lam)`` without zero terms."""
+    P = np.asarray(Potential, dtype=complex)
+    LMKf = P[:, :3]
+    if np.any(LMKf.imag != 0) or np.any(LMKf.real != np.round(LMKf.real)):
+        raise ValueError("In Potential, L, M and K must be integers.")
+    LMK = LMKf.real.astype(int)
+    lam = P[:, 3]
+    if not np.all(np.isfinite(lam)):
+        raise ValueError("In Potential, the lambda coefficients must be finite.")
+    L, M, K = LMK[:, 0], LMK[:, 1], LMK[:, 2]
+    if np.any(L < 0) or np.any(np.abs(M) > L) or np.any(np.abs(K) > L):
+        raise ValueError("In Potential, each row [L, M, K, lambda] needs L >= 0, |M| <= L and |K| <= L.")
+    # same rule as chili: the partner term (L, -M, -K) is implied, so it must not be given
+    if np.any(K < 0) or np.any(M[K == 0] < 0):
+        raise ValueError("Potential terms must have K >= 0 (and M >= 0 for K = 0).")
+    m0k0 = (M == 0) & (K == 0)
+    if np.any(lam[m0k0].imag != 0):
+        raise ValueError("In Potential, lambda must be real for terms with M = K = 0.")
+    keep = (lam != 0) & (L > 0)     # L = 0 is a constant
+    return LMK[keep], lam[keep]
+
+
+def _quat_powers(q: np.ndarray, nmax: int) -> list:
+    """Powers 0..nmax of the four complex combinations of q that the Wigner
+    functions are polynomials of; ``[j][n]`` has the shape of ``q[0]``."""
+    Q = (q[0] - 1j * q[3], -1j * q[1] - q[2], -1j * q[1] + q[2], q[0] + 1j * q[3])
+    out = []
+    for Qj in Q:
+        pw = [np.ones_like(Qj)]
+        for _ in range(nmax):
+            pw.append(pw[-1] * Qj)
+        out.append(pw)
+    return out
+
+
+def _wignerd_quat(L: int, M: int, K: int, q: np.ndarray, _pw: list | None = None) -> np.ndarray:
+    """Wigner function D^L_{MK} of the rotation given by the unit quaternion(s) ``q``
+    (shape ``(4, ...)``).
+
+    Equal to ``exp(-i M alpha) d^L_MK(beta) exp(-i K gamma)`` for
+    ``q = _euler2quat_active(alpha, beta, gamma)``, but a polynomial in the
+    components of q, so regular at the poles beta = 0 and pi.  Zero for
+    ``|M| > L`` or ``|K| > L``.
+    """
+    from math import factorial
+    if abs(M) > L or abs(K) > L:
+        return np.zeros(np.shape(q)[1:], dtype=complex)
+    pw = _quat_powers(q, 2 * L) if _pw is None else _pw
+    pref = np.sqrt(float(factorial(L + M) * factorial(L - M) * factorial(L + K) * factorial(L - K)))
+    out = 0.0
+    for s in range(max(0, K - M), min(L + K, L - M) + 1):
+        denom = factorial(L + K - s) * factorial(M - K + s) * factorial(s) * factorial(L - M - s)
+        out = out + pw[0][L + K - s] * pw[1][M - K + s] * pw[2][s] * pw[3][L - M - s] / denom
+    return pref * out
+
+
+def _wigner_potential_energy(LMK: np.ndarray, lam: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """Potential energy U/kT at the quaternion(s) ``q`` (shape ``(4, ...)``)."""
+    pw = _quat_powers(q, 2 * int(np.max(LMK[:, 0])))
+    U = np.zeros(np.shape(q)[1:], dtype=np.float64)
+    for (L, M, K), lam_i in zip(LMK, lam):
+        L, M, K = int(L), int(M), int(K)
+        w = 1.0 if (M == 0 and K == 0) else 2.0
+        U -= w * np.real(lam_i * _wignerd_quat(L, M, K, q, pw))
+    return U
+
 
 def _calc_aniso_torque(
     LMK: np.ndarray,
     lam: np.ndarray,
     q: np.ndarray,
 ) -> np.ndarray:
-    """Compute anisotropic torque from Wigner potential on quaternions.
+    """Body-frame torque of a Wigner-function potential, in units of kT.
 
-    This is a simplified implementation for the most common case:
-    axial potential with L=2, M=0, K=0.  For general LMK terms,
-    the torque is computed via numerical differentiation of the
-    Wigner D-function expansion.
+    ``torque[k] = -dU/d(eps)`` for a rotation by eps about the molecular axis
+    k (q -> q (x) dq_k(eps)), for any L, M, K (see the conventions above).
 
     Parameters
     ----------
@@ -315,130 +412,149 @@ def _calc_aniso_torque(
     torque:
         Torque vector, shape ``(3, nTraj)``.
     """
-    nTraj = q.shape[1]
-    torque = np.zeros((3, nTraj), dtype=np.float64)
-
-    # Convert quaternions to Euler angles for gradient
-    alpha, beta, gamma = _quat2euler_active(q)
-
-    eps = 1e-6
-    for dim, angles_name in enumerate(['alpha', 'beta', 'gamma']):
-        # Numerical gradient of the potential w.r.t. each Euler angle
-        U_plus = np.zeros(nTraj, dtype=np.float64)
-        U_minus = np.zeros(nTraj, dtype=np.float64)
-
-        a_p, b_p, g_p = alpha.copy(), beta.copy(), gamma.copy()
-        a_m, b_m, g_m = alpha.copy(), beta.copy(), gamma.copy()
-
-        if dim == 0:
-            a_p += eps; a_m -= eps
-        elif dim == 1:
-            b_p += eps; b_m -= eps
-        else:
-            g_p += eps; g_m -= eps
-
-        for i, (L, M, K) in enumerate(LMK):
-            L, M, K = int(L), int(M), int(K)
-            lam_i = lam[i]
-            U_plus += np.real(-lam_i * _wignerd_small(L, M, K, a_p, b_p, g_p))
-            U_minus += np.real(-lam_i * _wignerd_small(L, M, K, a_m, b_m, g_m))
-
-        torque[dim] = -(U_plus - U_minus) / (2.0 * eps)
-
+    torque = np.zeros((3,) + np.shape(q)[1:], dtype=np.float64)
+    pw = _quat_powers(q, 2 * int(np.max(LMK[:, 0])))
+    for (L, M, K), lam_i in zip(LMK, lam):
+        L, M, K = int(L), int(M), int(K)
+        w = 1.0 if (M == 0 and K == 0) else 2.0
+        cp = np.sqrt(L * (L + 1) - K * (K + 1))
+        cm = np.sqrt(L * (L + 1) - K * (K - 1))
+        Dp = cp * _wignerd_quat(L, M, K + 1, q, pw) if cp else 0.0
+        Dm = cm * _wignerd_quat(L, M, K - 1, q, pw) if cm else 0.0
+        # dU/d(eps) = i J_k U, with J_k acting on the body index K
+        torque[0] -= w * np.real(0.5j * lam_i * (Dp + Dm))
+        torque[1] -= w * np.real(0.5 * lam_i * (Dp - Dm))
+        if K:
+            torque[2] -= w * np.real(1j * K * lam_i * _wignerd_quat(L, M, K, q, pw))
     return torque
 
 
-def _wignerd_small(L: int, M: int, K: int,
-                   alpha: np.ndarray, beta: np.ndarray, gamma: np.ndarray
-                   ) -> np.ndarray:
-    """Compute Wigner D^L_{MK}(alpha, beta, gamma).
-
-    Uses the small-d formula with explicit phase factors.
-    For M=0, K=0 this reduces to the Legendre polynomial P_L(cos(beta)).
-    """
-    # D^L_{MK} = exp(-i*M*alpha) * d^L_{MK}(beta) * exp(-i*K*gamma)
-    d = _small_d(L, M, K, beta)
-    return np.exp(-1j * M * alpha) * d * np.exp(-1j * K * gamma)
+def _euler2quat_batch(alpha: np.ndarray, beta: np.ndarray, gamma: np.ndarray) -> np.ndarray:
+    """:func:`_euler2quat_active` for arrays of angles; returns ``(4, ...)``."""
+    return np.stack(_euler2quat_active(np.asarray(alpha), np.asarray(beta), np.asarray(gamma)), axis=0)
 
 
-def _small_d(L: int, M: int, K: int, beta: np.ndarray) -> np.ndarray:
-    """Wigner small-d matrix element d^L_{MK}(beta).
+def _wigner_potential_min(LMK: np.ndarray, lam: np.ndarray) -> float:
+    """Global minimum of U/kT (grid search, then local refinement)."""
+    from scipy.optimize import minimize
+    na = 1 if np.all(LMK[:, 1] == 0) else 49      # U depends on alpha only through M
+    ng = 1 if np.all(LMK[:, 2] == 0) else 49
+    a = np.linspace(0, 2 * np.pi, na, endpoint=na == 1)
+    b = np.linspace(0, np.pi, 91)
+    g = np.linspace(0, 2 * np.pi, ng, endpoint=ng == 1)
+    Ag, Bg, Gg = np.meshgrid(a, b, g, indexing='ij')
+    U = _wigner_potential_energy(LMK, lam, _euler2quat_batch(Ag, Bg, Gg)).ravel()
+    fun = lambda x: float(_wigner_potential_energy(LMK, lam, _euler2quat_batch(x[0], x[1], x[2])))
+    Umin = float(U.min())
+    for i in np.argsort(U)[:8]:
+        x0 = np.array([Ag.ravel()[i], Bg.ravel()[i], Gg.ravel()[i]])
+        Umin = min(Umin, float(minimize(fun, x0, method='Nelder-Mead',
+                                        options={'xatol': 1e-7, 'fatol': 1e-12}).fun))
+    return Umin
 
-    Uses the explicit sum formula:
-    d^L_{MK}(beta) = sum_s (-1)^s * sqrt(...) * cos^a * sin^b / factorials
-    """
-    from math import factorial
 
-    cb2 = np.cos(beta / 2.0)
-    sb2 = np.sin(beta / 2.0)
+def _boltzmann_starts_wigner(gen: np.random.Generator, n: int, LMK: np.ndarray, lam: np.ndarray,
+                             Umin: float) -> np.ndarray:
+    """``n`` Euler-angle triples ``(3, n)`` drawn from p ~ exp(-U) on the rotation
+    group (uniform proposals, rejection)."""
+    out = np.empty((3, n), dtype=np.float64)
+    have = 0
+    for _ in range(100000):
+        m = max(4 * (n - have), 4096)
+        prop = np.stack([gen.uniform(0, 2 * np.pi, m), np.arccos(gen.uniform(-1, 1, m)),
+                         gen.uniform(0, 2 * np.pi, m)], axis=0)
+        U = _wigner_potential_energy(LMK, lam, _euler2quat_batch(*prop))
+        acc = prop[:, gen.uniform(0, 1, m) < np.exp(-(U - Umin))]
+        take = min(acc.shape[1], n - have)
+        out[:, have:have + take] = acc[:, :take]
+        have += take
+        if have == n:
+            return out
+    raise RuntimeError("Could not draw equilibrium starting orientations for this Potential (it is too "
+                       "strongly peaked for rejection sampling); give the starting orientations in OriStart.")
 
-    s_min = max(0, K - M)
-    s_max = min(L + K, L - M)
 
-    result = np.zeros_like(beta, dtype=np.float64)
-    prefactor = np.sqrt(
-        factorial(L + M) * factorial(L - M) *
-        factorial(L + K) * factorial(L - K)
-    )
-
-    for s in range(s_min, s_max + 1):
-        denom = (factorial(L + K - s) * factorial(s) *
-                 factorial(M - K + s) * factorial(L - M - s))
-        exp_c = 2 * L + K - M - 2 * s
-        exp_s = M - K + 2 * s
-        sign = (-1) ** (M - K + s)
-        result += sign * cb2**exp_c * sb2**exp_s / denom
-
-    return prefactor * result
+def _boltzmann_starts_grid(gen: np.random.Generator, n: int, potential_grid: np.ndarray) -> np.ndarray:
+    """``n`` Euler-angle triples ``(3, n)`` for a potential given on a grid: grid
+    points drawn with p ~ exp(-U) sin(beta), moved uniformly within their cell."""
+    alpha_grid, beta_grid, gamma_grid = _numeric_grid_axes(potential_grid.shape)
+    U = np.asarray(potential_grid, dtype=np.float64)
+    w = np.exp(-(U - U.min())) * np.sin(beta_grid)[None, :, None]
+    # the end points of the periodic axes are half cells
+    for ax, grid in ((0, alpha_grid), (2, gamma_grid)):
+        if grid.size > 1:
+            edge = np.ones(grid.size); edge[0] = edge[-1] = 0.5
+            w = w * edge.reshape([-1 if i == ax else 1 for i in range(3)])
+    idx = gen.choice(w.size, size=n, p=w.ravel() / w.sum())
+    ia, ib, ig = np.unravel_index(idx, w.shape)
+    out = np.empty((3, n), dtype=np.float64)
+    for row, (grid, i, period) in enumerate(((alpha_grid, ia, 2 * np.pi), (beta_grid, ib, None),
+                                             (gamma_grid, ig, 2 * np.pi))):
+        step = grid[1] - grid[0] if grid.size > 1 else 0.0
+        x = grid[i] + step * gen.uniform(-0.5, 0.5, n)
+        out[row] = np.mod(x, period) if period else np.clip(x, 1e-6, np.pi - 1e-6)
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Numerical potential gradient
 # ---------------------------------------------------------------------------
 
+def _numeric_grid_axes(shape) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Euler-angle axes of a potential grid of the given shape: alpha and gamma
+    from 0 to 2 pi (both ends included), beta between 0 and pi without the poles."""
+    na, nb, ng = shape
+    return (np.linspace(0, 2 * np.pi, na), np.linspace(0, np.pi, nb + 2)[1:-1],
+            np.linspace(0, 2 * np.pi, ng))
+
+
 def _build_numeric_gradient(potential_grid: np.ndarray):
-    """Build gradient interpolant from 3D potential grid.
+    """Build the interpolant of the body-frame gradient of a 3D potential grid.
 
     Parameters
     ----------
     potential_grid:
         3D array of shape ``(n_alpha, n_beta, n_gamma)`` defining the
-        orienting potential over Euler angles.
+        orienting potential U/kT over Euler angles.
 
     Returns
     -------
     interp_fn:
-        Callable ``(alpha, beta, gamma) -> (3, N)`` gradient array.
+        Callable ``(alpha, beta, gamma) -> (3, N)``: the derivatives of U for
+        rotations about the molecular x, y and z axes (minus the torque).
     """
     from scipy.interpolate import RegularGridInterpolator
 
-    na, nb, ng = potential_grid.shape
-    alpha_grid = np.linspace(0, 2 * np.pi, na)
-    beta_grid_full = np.linspace(0, np.pi, nb + 2)
-    beta_grid = beta_grid_full[1:-1]  # avoid poles
-    gamma_grid = np.linspace(0, 2 * np.pi, ng)
+    potential_grid = np.asarray(potential_grid, dtype=np.float64)
+    if min(potential_grid.shape) < 2:
+        raise ValueError("A Potential grid needs at least 2 points along alpha, beta and gamma.")
+    alpha_grid, beta_grid, gamma_grid = _numeric_grid_axes(potential_grid.shape)
 
-    # Compute gradient via np.gradient
-    da = np.gradient(potential_grid, alpha_grid, axis=0)
-    db = np.gradient(potential_grid, beta_grid, axis=1)
-    dg = np.gradient(potential_grid, gamma_grid, axis=2)
+    # derivatives with respect to the Euler angles (second order, also at the edges)
+    eo = 2 if min(potential_grid.shape) >= 3 else 1
+    da = np.gradient(potential_grid, alpha_grid, axis=0, edge_order=eo)
+    db = np.gradient(potential_grid, beta_grid, axis=1, edge_order=eo)
+    dg = np.gradient(potential_grid, gamma_grid, axis=2, edge_order=eo)
 
-    interp_a = RegularGridInterpolator(
-        (alpha_grid, beta_grid, gamma_grid), da, method='linear',
-        bounds_error=False, fill_value=0.0
-    )
-    interp_b = RegularGridInterpolator(
-        (alpha_grid, beta_grid, gamma_grid), db, method='linear',
-        bounds_error=False, fill_value=0.0
-    )
-    interp_g = RegularGridInterpolator(
-        (alpha_grid, beta_grid, gamma_grid), dg, method='linear',
-        bounds_error=False, fill_value=0.0
-    )
+    # ... converted to derivatives for rotations about the body axes x, y, z
+    # (EasySpin stochtraj_diffusion.m, gradient_euler): with R = Rz(a) Ry(b) Rz(g),
+    # a unit rotation rate about body x changes the angles at the rates
+    # (-cos g / sin b, sin g, cos g cot b), about body y at (sin g / sin b, cos g, -sin g cot b).
+    B = beta_grid[None, :, None]
+    G = gamma_grid[None, None, :]
+    dx = -np.cos(G) / np.sin(B) * da + np.sin(G) * db + np.cos(G) / np.tan(B) * dg
+    dy = np.sin(G) / np.sin(B) * da + np.cos(G) * db - np.sin(G) / np.tan(B) * dg
+    dz = dg
+
+    interps = [RegularGridInterpolator((alpha_grid, beta_grid, gamma_grid), d, method='linear')
+               for d in (dx, dy, dz)]
 
     def grad_fn(alpha, beta, gamma):
-        pts = np.stack([alpha, beta, gamma], axis=-1)
-        return np.stack([interp_a(pts), interp_b(pts), interp_g(pts)], axis=0)
+        # alpha and gamma are periodic; beta beyond the first/last grid point (next
+        # to the poles) uses the nearest grid value
+        pts = np.stack([np.mod(alpha, 2 * np.pi), np.clip(beta, beta_grid[0], beta_grid[-1]),
+                        np.mod(gamma, 2 * np.pi)], axis=-1)
+        return np.stack([f(pts) for f in interps], axis=0)
 
     return grad_fn
 
@@ -463,7 +579,8 @@ def _euler2quat_active(alpha: float, beta: float, gamma: float) -> np.ndarray:
 
 
 def _quat2euler_active(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Convert quaternion(s) to Euler angles (active, z-y'-z'').
+    """Convert quaternion(s) to Euler angles (active, z-y'-z''); the inverse of
+    :func:`_euler2quat_active`.
 
     Parameters
     ----------
@@ -473,26 +590,32 @@ def _quat2euler_active(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
     Returns
     -------
     alpha, beta, gamma:
-        Euler angles in radians.
+        Euler angles in radians (alpha and gamma in (-pi, pi]).  At the poles
+        (beta = 0 or pi) only one combination of alpha and gamma is defined;
+        gamma is then set to zero.
     """
     if q.ndim == 1:
         q = q[:, np.newaxis]
 
     q0, q1, q2, q3 = q[0], q[1], q[2], q[3]
 
-    beta = np.arccos(np.clip(q0**2 - q1**2 - q2**2 + q3**2, -1, 1))
+    # with s = (alpha+gamma)/2 and d = (gamma-alpha)/2:
+    #   q0 = cos(beta/2) cos s, q3 = cos(beta/2) sin s, q1 = sin(beta/2) sin d, q2 = sin(beta/2) cos d
+    cosb = q0**2 - q1**2 - q2**2 + q3**2
+    sb = 2.0 * np.sqrt((q1**2 + q2**2) * (q0**2 + q3**2))    # sin(beta) >= 0, accurate near the poles
+    beta = np.arctan2(sb, cosb)
+    safe = sb > 1e-10
 
-    sb = np.sin(beta)
-    safe = np.abs(sb) > 1e-10
-
+    # pole: R = Rz(alpha) for beta = 0, Rz(alpha) Ry(pi) for beta = pi
+    pole_sign = np.where(cosb >= 0, 1.0, -1.0)
     alpha = np.where(
         safe,
-        np.arctan2(q2 * q3 + q0 * q1, -q1 * q3 + q0 * q2),
-        np.arctan2(2 * (q0 * q3 + q1 * q2), q0**2 + q1**2 - q2**2 - q3**2),
+        np.arctan2(q2 * q3 - q0 * q1, q1 * q3 + q0 * q2),
+        np.arctan2(pole_sign * 2 * (q0 * q3 + q1 * q2), pole_sign * (q0**2 + q1**2 - q2**2 - q3**2)),
     )
     gamma = np.where(
         safe,
-        np.arctan2(q2 * q3 - q0 * q1, q1 * q3 + q0 * q2),
+        np.arctan2(q2 * q3 + q0 * q1, -q1 * q3 + q0 * q2),
         0.0,
     )
 

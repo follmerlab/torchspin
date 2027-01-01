@@ -56,6 +56,22 @@ Mims ENDOR, and user-defined sequences.  The experiment is a
 ((256,), (256,))
 ```
 
+Orientation selection works as in salt: with `mwFreq` (GHz) and `ExciteWidth`
+(MHz) set, each orientation (each transition, for S > 1/2) is weighted by a
+Gaussian of the offset between its EPR transition and the microwave
+frequency.  `ExciteWidth` is the full width at half maximum of the
+excitation; `Sys.HStrain` adds to it in quadrature.
+
+```pycon
+>>> sel = PulseExperiment(Field=350.0, Sequence='2pESEEM', tau=0.12, dt=0.012,
+...                       nPoints=256, mwFreq=9.8, ExciteWidth=100)
+```
+
+`SpinSystem.n` (equivalent nuclei), `gnscale`, `sigma` and `nn` are included.
+`T1` and `T2` (µs) add decays to the predefined ESEEM and HYSCORE sequences:
+`T2` during the two `tau` periods (and along the 2pESEEM axis), `T1` along the
+incremented axes of the others.
+
 Times are in µs.  For real (shaped, finite) pulses and explicit time
 evolution, see [`spidyan`](../api/generated/torchspin.spidyan.rst) and the
 other pages under [Pulse EPR](../api/pulse.rst).

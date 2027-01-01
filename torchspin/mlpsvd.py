@@ -87,7 +87,9 @@ def mlpsvd(
         Method for handling multiple spectra:
 
         - ``'sum'``   — sum of time series for pole determination (default)
-        - ``'stack'`` — stacked Hankel matrices
+        - ``'stack'`` — Hankel matrices of all spectra decomposed together
+          (side by side for ``'ss'``/``'tls'``, on top of each other for
+          ``'kt'``), so the poles are common to all spectra
 
     Returns
     -------
@@ -138,7 +140,17 @@ def mlpsvd(
             row = np.conj(dat_norm[i])
             H = hankel(row[1:N - L + 1], row[N - L:N])
             blocks.append(H)
-        A = np.vstack(blocks)
+        if method == 'kt':
+            # Linear prediction: one coefficient vector b (length L) for all
+            # spectra, [H_1; H_2; ...] b = [h_1; h_2; ...].
+            A = np.vstack(blocks)
+        else:
+            # 'ss'/'tls' use the shift invariance of the column space (U), which
+            # all spectra share only when the blocks sit side by side
+            # (HTLSstack, ref. [6]).  Stacked on top of each other, the "shift
+            # by one row" in U runs across spectrum boundaries and biases the
+            # poles (B190).
+            A = np.hstack(blocks)
         U, S, Vt = svd(A, full_matrices=False)
         V = Vt.T.conj()
     else:
@@ -161,9 +173,10 @@ def mlpsvd(
 
     # Extract signal poles
     if method == 'kt':
-        dat_sum = np.sum(data, axis=0)
-        dat_sum = dat_sum / np.max(np.abs(dat_sum))
-        h = -np.conj(dat_sum[:N - L])
+        if method2d == 'stack':
+            h = -np.conj(dat_norm[:, :N - L]).ravel()   # one block per spectrum, as in A
+        else:
+            h = -np.conj(dat[:N - L])
         b = Vm @ (np.diag(1.0 / Sm) @ (Um.T.conj() @ h))
         coeffs = np.concatenate([b[::-1], [1.0]])
         s = np.roots(coeffs)

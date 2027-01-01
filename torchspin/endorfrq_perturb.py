@@ -192,7 +192,9 @@ def endorfrq_perturb(
 
         # A tensor
         if sys.fullA:
-            A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt)
+            # The formulas below are written for I·A·S (hyperfine field A u); the package's
+            # full A is S·A·I (ham.py), so a non-symmetric A enters transposed (B190).
+            A_mat = sys.A[3 * iNuc : 3 * iNuc + 3, :].to(dt).T
         else:
             A_diag = torch.diag(sys.A[iNuc, :].to(dt))
             R_A2M = erot(sys.AFrame[iNuc, :]).T
@@ -243,13 +245,12 @@ def endorfrq_perturb(
             else:
                 k_vec = Kh / normKh
 
-            # First-order nuclear energy
+            # First-order nuclear energy.  mI is the projection on k = K/|K|, the
+            # nuclear quantization axis of this mS manifold, and every term below is
+            # written for that same mI.  EasySpin flips the sign of E1A and E2A for
+            # strong coupling and mS < 0, which leaves the quadrupole and D-A terms
+            # with the wrong sign relative to them (B190, P15); no flip is needed.
             E1A = mI_arr * float(normKh)
-
-            # Strong coupling sign flip (Iwasaki convention)
-            strong_coup = HFfield.norm() > Larmor.norm()
-            if strong_coup and mS_val < 0:
-                E1A = -E1A
 
             # First-order quadrupole
             if Q_mat is not None:
@@ -273,8 +274,6 @@ def endorfrq_perturb(
                     - A2 * (SS1 - mS_val ** 2) * mI_arr
                     + A3 / 2 * mS_val * (II1 - mI_arr ** 2)
                 ) / (2 * E0)
-                if strong_coup and mS_val < 0:
-                    E2A = -E2A
 
                 # ZFS-hyperfine cross-term (high-spin only)
                 if high_spin and Du is not None:
@@ -287,7 +286,7 @@ def endorfrq_perturb(
                 if Q_mat is not None:
                     kPPk = float(k_vec @ Q_mat @ Q_mat @ k_vec)
                     P1_sq = kPPk - kPk ** 2
-                    P2_sq = 2 * float(Q_mat.trace()) ** 2 + kPk ** 2 - 4 * kPPk
+                    P2_sq = 2 * float((Q_mat @ Q_mat).trace()) + kPk ** 2 - 4 * kPPk   # tr(Q^2); Q is traceless
                     denom = 2 * float(normKh) + 1e-30
                     E2Q = -(
                         P1_sq * mI_arr * (4 * II1 - 8 * mI_arr ** 2 - 1)

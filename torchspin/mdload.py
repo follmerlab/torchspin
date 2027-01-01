@@ -520,7 +520,9 @@ def _dihedral_angle(p1, p2, p3, p4):
     Returns
     -------
     angle : float or ndarray
-        Dihedral angle in radians.
+        Dihedral angle in radians, in (-pi, pi], with the IUPAC sign: looking
+        along the p2 -> p3 bond, positive when p4 is rotated clockwise from p1
+        (EasySpin ``mdload.m`` uses the same sign).
     """
     b1 = p2 - p1
     b2 = p3 - p2
@@ -536,7 +538,7 @@ def _dihedral_angle(p1, p2, p3, p4):
     n2 = n2 / np.maximum(n2_norm, 1e-30)
 
     b2_unit = b2 / np.maximum(np.linalg.norm(b2, axis=0, keepdims=True), 1e-30)
-    m1 = np.cross(n1, b2_unit, axis=0)
+    m1 = np.cross(b2_unit, n1, axis=0)     # y = b2.(n1 x n2): IUPAC sign (B190)
 
     x = np.sum(n1 * n2, axis=0)
     y = np.sum(m1 * n2, axis=0)

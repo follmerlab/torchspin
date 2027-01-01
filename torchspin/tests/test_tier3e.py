@@ -409,22 +409,34 @@ class TestCardamomISTOs:
             tcorr=5e-9,
         )
         exp = Experiment(mwFreq=9.5, Range=[330, 350], Harmonic=1)
+        # The same trajectories for both methods: CardamomPar.seed (np.random.seed
+        # does not reach cardamom's generators).
         par = CardamomPar(
             Model='diffusion', dtSpin=2e-10, nSteps=100,
-            dtSpatial=2e-11, nTraj=5, nOrients=3,
+            dtSpatial=2e-11, nTraj=5, nOrients=3, seed=1,
         )
 
-        np.random.seed(42)
         opt_fast = CardamomOptions(Method='fast', Verbosity=0)
         B_fast, spc_fast, _, _ = cardamom(sys, exp, par, opt_fast)
 
-        np.random.seed(42)
         opt_istos = CardamomOptions(Method='ISTOs', Verbosity=0)
         B_istos, spc_istos, _, _ = cardamom(sys, exp, par, opt_istos)
 
-        # Both should produce valid spectra (not identical due to different physics)
+        spc_fast, spc_istos = np.asarray(spc_fast), np.asarray(spc_istos)
         assert np.all(np.isfinite(spc_fast))
         assert np.all(np.isfinite(spc_istos))
-        # Both should have signal in the sweep range
-        assert np.max(np.abs(spc_fast)) > 0
-        assert np.max(np.abs(spc_istos)) > 0
+        # A g-only S=1/2 has no nuclear dynamics, so on the same trajectories
+        # the two propagation schemes describe the same physics: the spectra
+        # agree in shape (cosine 0.9999999) and in amplitude (0.06 %).
+        cosine = spc_fast @ spc_istos / np.linalg.norm(spc_fast) / np.linalg.norm(spc_istos)
+        assert cosine > 0.999
+        assert np.max(np.abs(spc_fast)) == pytest.approx(np.max(np.abs(spc_istos)), rel=0.02)
+        # Rotational motion does not move the first moment of the absorption:
+        # it stays at the isotropic resonance field h·nu/(g_iso·mu_B) = 338.418 mT
+        # (338.436 mT with these 15 trajectories).
+        from torchspin.constants import BMAGN, PLANCK
+        B_iso = PLANCK * 9.5e9 / BMAGN / np.mean([2.009, 2.006, 2.002]) * 1e3
+        for B, spc in ((B_fast, spc_fast), (B_istos, spc_istos)):
+            B = np.asarray(B)
+            absorption = np.cumsum(spc)
+            assert (absorption * B).sum() / absorption.sum() == pytest.approx(B_iso, abs=0.15)
