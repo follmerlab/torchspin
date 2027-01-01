@@ -6,6 +6,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.2.0] — 2027-01-01
+
+New: 57Fe Mössbauer spectra from the same spin system as EPR (`mossbauer`), and joint fits of both. Most other entries
+are corrections from a review of the whole code (B153 to B191). Many change results, so compare before you mix numbers
+from 1.1.0 and 1.2.0.
+
+**If you use `saffron` with `Exp.ExciteWidth` or `Sys.HStrain`:** both are now true full widths at half maximum. Multiply
+them by 1.665 to get the results of 1.1.0, or of EasySpin (B188).
+
 **Default results that change:**
 
 - `chili`: usually by less than 0.1 % of the maximum, up to 1 % with an orienting potential (B153); field sweeps with a

@@ -157,7 +157,7 @@ class TestCardamomDiffusion:
         g anisotropy at Q band with tcorr = 1 ns: one line, peak-to-peak 0.255 mT in
         chili and 0.26 mT in garlic, where the slow-motion spectrum spans over 5 mT.
 
-        Until 1.1.1 this test was xfail ("needs many more trajectories").  The cause
+        Until 1.2.0 this test was xfail ("needs many more trajectories").  The cause
         was the test, not the physics: its fast-motion FID was 20 ns long, which
         limits the resolution to about 1 mT, so the "fast" spectrum (5.4 mT at the
         5 % level) looked wider than the slow one (1.5 mT).  The FID must cover

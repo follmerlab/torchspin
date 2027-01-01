@@ -52,7 +52,7 @@ is the analytical derivative of the potential for rotations about the molecular 
 and the trajectories start from the Boltzmann distribution. The equilibrium averages match Boltzmann
 statistics (`test_g2_motion.py`), and with λ = 2 cardamom agrees with chili at cosine 0.997. Versions
 up to 1.1.0 stated here that the torque was exact for axial L = 2 potentials; it was not, and potentials
-ordered the wrong way (B171, fixed in 1.1.1).
+ordered the wrong way (B171, fixed in 1.2.0).
 
 **Jump models** start from the equilibrium populations of the rate matrix (EasySpin starts all states
 with equal probability). **Tilted frames:** `Method='fast'` uses `gFrame` and `AFrame`; `Method='ISTOs'`

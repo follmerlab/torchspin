@@ -227,7 +227,7 @@ class TestDiffusionWithPotential:
     def test_potential_biases_distribution(self):
         """With lambda>0 for L=2,M=0,K=0, orientations should cluster near poles.
 
-        Was xfail ("requires longer equilibration") until 1.1.1; the cause was the
+        Was xfail ("requires longer equilibration") until 1.2.0; the cause was the
         wrong potential torque (B171), not the run length.
         """
         from scipy.integrate import quad
