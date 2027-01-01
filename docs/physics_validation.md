@@ -2,7 +2,7 @@
 
 This page summarizes, for each torchspin simulator, what it computes and how well that is checked.
 Each simulator has its own page with the equations, the method, the full list of tests, and the
-limitations. This page describes torchspin 1.1.0.
+limitations. This page describes torchspin 1.2.0.
 
 | Simulator | Computes | Method | Validated against | Strongest evidence | Main caveat |
 |---|---|---|---|---|---|
@@ -14,6 +14,7 @@ limitations. This page describes torchspin 1.1.0.
 | [cardamom](physics/cardamom.md) | CW EPR from stochastic or MD orientation trajectories | Density-matrix propagation along trajectories, FFT of the FID | EasySpin (3 cases, statistical) | Cosine 0.9992–0.9998 for diffusion | Finite-ensemble noise; test tolerance only cosine > 0.97 ([§ Cardamom](../KNOWN_LIMITATIONS.md#cardamom--validated-against-easyspin-2026-09-02)) |
 | [curry, blochsteady](physics/curry_blochsteady.md) | Magnetization, susceptibility; Bloch steady state | Boltzmann averages over a powder; frequency-domain Bloch solve | EasySpin, Curie law | 0.5–1 % of the maximum on 4 curry cases | χ is a 1 mT finite difference, as in EasySpin |
 | [esfit](physics/esfit.md) | Fits of any simulator to data | Eleven local and global optimizers; exact derivatives for pepper and chili | EasySpin fits, SciPy | Reaches EasySpin's residual or better on 6 fits | Uncertainties are checked on synthetic data only, not against EasySpin |
+| [mossbauer](guide/mossbauer.md) | <sup>57</sup>Fe Mössbauer powder spectra, slow to fast relaxation, alone or fitted with EPR | Nuclear levels of each electron level, exact or second order; powder grid | Closed forms, full diagonalization, Liouville-space and master-equation calculations, two measured data sets | Sextet, doublet and zero-field hyperfine splitting agree with closed forms; a measured [2Fe-2S] spectrum in 60 mT within the noise | Finite relaxation rates and coupled spins in strong fields are experimental; thin absorbers only ([§ Mossbauer](../KNOWN_LIMITATIONS.md#mossbauer--what-has-been-checked-and-what-is-missing-2026-12-30)) |
 | [lft](physics/ligand_field.md) | Ligand-field models: levels, g, magnetometry, powder spectra | Full dⁿ determinant basis; degenerate-safe derivatives | Closed forms, telser-tools, part of the Fortran output | 10Dq, 15B, Curie, TIP; exact gradients through degeneracies | telser-tools parity runs in CI against frozen references; Telser's Fortran printout is compared only for DTD and part of DLSD5 ([lft.md](lft.md)) |
 
 ## How torchspin validates

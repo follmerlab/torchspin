@@ -639,7 +639,7 @@ interpolated linearly; all others keep the global cubic `G3`. This is decided pe
 - `salt` (ENDOR) has its own rule and is unchanged: with any missing knot it skips the
   interpolation altogether.
 
-## Looping transitions lose intensity (measured 1.1.1, B190; not fixed)
+## Looping transitions lose intensity (measured 1.2.0, B190; not fixed)
 
 A looping transition resonates at two fields over part of the sphere and not at all over the
 rest. `pepper` drops every facet that has a knot without a resonance (see the section above), so
@@ -1619,7 +1619,7 @@ template does not.
   (0.44 of the peak); 1H + 14N with Q (matrix path) on 1.5–19 MHz, 0.45 and 0.56. Both now agree
   with EasySpin at `PaddingMultiplier` 3, 1 and 0 (tests/data/range_padding_refs.mat).
 
-## ENDOR — `endorfrq_perturb` (0.8.8; second order corrected in 1.1.1, B190)
+## ENDOR — `endorfrq_perturb` (0.8.8; second order corrected in 1.2.0, B190)
 
 For systems without a quadrupole coupling, a zero-field splitting or a non-symmetric full A,
 `endorfrq_perturb` matches EasySpin's `endorfrq_perturb.m` element by element: frequencies within
@@ -1629,7 +1629,7 @@ all eight reference systems.
 Before 0.8.8 the intensities were wrong (lowest transition 0, ∏(2I+1) missing), the elements were
 in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
 
-- **Deliberate deviations from EasySpin (1.1.1, B190), each checked against exact
+- **Deliberate deviations from EasySpin (1.2.0, B190), each checked against exact
   diagonalization** (test_g3_minor_cw.py, test_endorfrq_perturb_matlab_validation.py):
   1. *No strong-coupling sign flip.* endorfrq_perturb.m (239, 265) flips the sign of the
      first- and second-order hyperfine energies when the hyperfine field exceeds the nuclear
@@ -1661,7 +1661,7 @@ in a different order and a full 3×3 Q was misread (B20, B27; see CHANGELOG).
   is not differentiable: values pass through `float()` and a tensor that requires grad gives an
   output without grad. Use `endorfrq` (matrix diagonalization) or `salt` for these.
 
-## Perturbation theory — non-symmetric full A, parallel mode, populations (1.1.1, B190)
+## Perturbation theory — non-symmetric full A, parallel mode, populations (1.2.0, B190)
 
 - **Non-symmetric full `Sys.A`: deliberate deviation from EasySpin.** A full hyperfine matrix
   means S·A·I in the Hamiltonian (`ham`, and EasySpin's). The Iwasaki formulas in
@@ -1971,7 +1971,7 @@ against MATLAB at ~1e-12 relative L2, so this is a round-off floor and not a
 frame-handling error; it is worth knowing only if you compare the two setups
 to each other over a long transient.
 
-## Pulse EPR: deliberate deviations from EasySpin (1.1.1, B174-B179, B188)
+## Pulse EPR: deliberate deviations from EasySpin (1.2.0, B174-B179, B188)
 
 - **`Exp.ExciteWidth` in saffron is a full width at half maximum (B188).** The excitation
   weight of the fast algorithm is `exp(-4 ln2 dnu^2 / (HStrain_proj^2 + ExciteWidth^2))`, with
@@ -2054,7 +2054,7 @@ Remaining caveats audited in v0.1.0:
   derivatives of U with respect to the Euler angles were used as torque components
   about the molecular axes, and a potential with λ > 0 ordered the wrong way
   (⟨P2⟩ = −0.14 for λ = 2, where the Boltzmann distribution gives +0.44). Fixed in
-  1.1.1, see § cardamom: orienting potentials, frames and starting states.
+  1.2.0, see § cardamom: orienting potentials, frames and starting states.
 
 ---
 
@@ -2504,7 +2504,7 @@ differentiable through the same approach (`test_salt_autograd.py`,
 the two-bin linear split for grad tensors (sub-bin quantisation difference).
 `saffron` is differentiable for ESEEM/HYSCORE with grad tensors (returns tensors
 and uses `TimeDomain=True` accumulation, with and without `ProductRule`; Mims-ENDOR raises).
-Since 1.1.1 this covers `HStrain`, `T1`, `T2`, `gnscale`, `sigma`, the component `weight`,
+Since 1.2.0 this covers `HStrain`, `T1`, `T2`, `gnscale`, `sigma`, the component `weight`,
 `D` of S > 1/2 systems (the transition weights are on the graph) and systems with
 degenerate nuclear levels, e.g. two identical nuclei (B179).
 Custom sequences and orientations with coinciding nuclear levels take a route that is 2-8 times slower. `chili` has
@@ -2568,9 +2568,9 @@ torchspin's matrix path is not the slower of the two.
 
 ---
 
-## Test counts (2026-12-28, after 1.1.0)
+## Test counts (2026-12-31, 1.2.0)
 
-`pytest --collect-only -q torchspin/tests` collects **7702 tests** (it was 2666
+`pytest --collect-only -q torchspin/tests` collects **8031 tests** (it was 2666
 at v0.3.0, the last time this section was updated).  The suite is not summarized
 here as pass/xfail/skip totals any more, because those depend on the machine
 (CUDA, optional packages, `TORCHSPIN_RUN_EXPENSIVE`, the stored EasySpin
@@ -2593,7 +2593,7 @@ fails.
 
 ---
 
-## Utilities: deliberate deviations from EasySpin (1.1.1, B190)
+## Utilities: deliberate deviations from EasySpin (1.2.0, B190)
 
 - **`datasmooth(..., 'savgol', deriv=d)` returns the d-th derivative** per point spacing.
   EasySpin's `datasmooth.m` returns the polynomial coefficient, which is the derivative divided
@@ -2632,7 +2632,7 @@ EasySpin references in `tests/data/`.
 - An MD trajectory is used as given: `FrameTraj` needs one column per `nTraj` and enough steps. EasySpin cuts
   one long trajectory into overlapping windows (`Opt.LagTime`); torchspin does not.
 
-## cardamom: orienting potentials, frames and starting states (1.1.1)
+## cardamom: orienting potentials, frames and starting states (1.2.0)
 
 - **Orienting potential (B171).** `stochtraj_diffusion` (and so `cardamom` with `Sys.Potential`) takes the
   torque as the derivative of U for rotations about the molecular axes, analytically from Wigner functions
@@ -2646,7 +2646,7 @@ EasySpin references in `tests/data/`.
   one term of each conjugate pair, so a potential that both accept means the same.
 - **Starting orientations with a potential.** Without `OriStart`, they are drawn from the Boltzmann
   distribution `exp(-U) sin β` (rejection sampling), so the trajectories are stationary from the first step.
-  torchspin before 1.1.1 drew them uniformly. EasySpin draws Wigner-potential starts from `exp(-U)` on a
+  torchspin before 1.2.0 drew them uniformly. EasySpin draws Wigner-potential starts from `exp(-U)` on a
   grid that is uniform in β, without the `sin β` weight, which puts too many starts near the poles;
   torchspin does not copy that.
 - **Potential on a grid.** The grid derivatives are converted to rotations about the molecular axes (as
@@ -2654,24 +2654,24 @@ EasySpin references in `tests/data/`.
   The result is as accurate as the grid: with 25 × 60 × 25 points ⟨P2⟩ is within about 0.01 of the
   Boltzmann value.
 - **Jump model starting states (B173).** Without `JumpPar.StatesStart` the states are drawn from the
-  equilibrium populations of `TransRates`/`TransProb`. EasySpin (and torchspin before 1.1.1) draws all
+  equilibrium populations of `TransRates`/`TransProb`. EasySpin (and torchspin before 1.2.0) draws all
   states with equal probability, which is right only for equal populations: for 90:10 populations in slow
   exchange the two lines came out at a ratio of 1.17 where two-site exchange theory gives 10.6. If the
   states fall into groups that never exchange, each group keeps the share it has with equal starts.
 - **Tilted tensor frames (B172).** `Method='fast'` uses `Sys.gFrame` and `Sys.AFrame` (the tensors are
   rotated into the molecular frame, which is the frame of the trajectories). `Method='ISTOs'` raises for
-  nonzero frames. Before 1.1.1 the frames were ignored without a message, as EasySpin's cardamom
+  nonzero frames. Before 1.2.0 the frames were ignored without a message, as EasySpin's cardamom
   appears to do (it never reads them).
-- **`Sys.lwpp` (B172)** is converted to FWHM as in the other simulators; before 1.1.1 cardamom read `Sys.lw`
+- **`Sys.lwpp` (B172)** is converted to FWHM as in the other simulators; before 1.2.0 cardamom read `Sys.lw`
   only and returned an unbroadened spectrum for `lwpp`.
 
-## garlic: narrow Lorentzian lines are evaluated at the output points (B185, 1.1.1)
+## garlic: narrow Lorentzian lines are evaluated at the output points (B185, 1.2.0)
 
 In the fast-motion regime (and with `Options.AccumMethod='explicit'`) EasySpin's garlic.m evaluates the
 Lorentzian lines on a finer axis with 5 points per narrowest line width and interpolates linearly onto the
 output axis (`interp1`). That is 2 to 9 % off for a first-derivative spectrum whose lines are narrower than
 5 field steps, and because the fine axis depends on the width, the error jumps (by up to 8.5 %) when
-`tcorr` changes slightly, which disturbs fits. torchspin did the same until 1.1.0. From 1.1.1 the lines
+`tcorr` changes slightly, which disturbs fits. torchspin did the same until 1.1.0. From 1.2.0 the lines
 are evaluated analytically at the output points. With Gaussian broadening (`Sys.lw(1) > 0`) the
 convolution is done on the output axis subdivided an integer number of times (5 points per narrowest
 Lorentzian or Gaussian width) and read off at the output points; a Gaussian narrower than two field
@@ -2679,14 +2679,14 @@ steps is therefore applied too (before, it was dropped in this branch). The spec
 longer depends on `nPoints`. A line much narrower than the field step is still undersampled by the
 output axis itself: use more points or a narrower range to resolve it.
 
-## chili: `PostConvNucs` with full 3×3 matrices (B181, 1.1.1)
+## chili: `PostConvNucs` with full 3×3 matrices (B181, 1.2.0)
 
 The post-convolution uses the isotropic values of g and of the post-convolved A: the mean principal
 value, or trace/3 of a full matrix. EasySpin's chili.m takes `mean(g(:))` and `mean(A(k,:),2)`, which for
 full matrices are a third of the isotropic g and the mean of one matrix row of the stacked A; torchspin
 did the same until 1.1.0 (and passed the wrong rows of a full A to the SLE for the remaining nuclei).
 
-### Position of the post-convolution kernel (1.1.1)
+### Position of the post-convolution kernel (1.2.0)
 
 The kernel (the isotropic multiplet of the post-convolved nuclei) is centered on a point of the output
 axis. EasySpin's chili.m centers it on the middle of the axis, which lies between two points when
@@ -2697,18 +2697,18 @@ off center). torchspin did the same until 1.1.0. Field sweeps with an odd `nPoin
 What remains: each kernel line is put on its nearest axis point (as in EasySpin), an error of at most
 half a point per line.
 
-## chili: `Sys.Q` raises (1.1.1)
+## chili: `Sys.Q` raises (1.2.0)
 
 The SLE Hamiltonian of chili has no nuclear quadrupole term. EasySpin's chili drops `Sys.Q` without a
-message (`includeNQI = false`), and so did torchspin until 1.1.0. From 1.1.1 a nonzero `Sys.Q` raises;
+message (`includeNQI = false`), and so did torchspin until 1.1.0. From 1.2.0 a nonzero `Sys.Q` raises;
 zero or absent `Q` is unchanged.
 
-## cardamom: `MDInput` fields that are not used (1.1.1)
+## cardamom: `MDInput` fields that are not used (1.2.0)
 
 `Model='MD-direct'` propagates along `MDInput.FrameTraj` exactly as given, for every value of
 `removeGlobal`. EasySpin's cardamom simulates `MD.FrameTrajwrtProt` instead when `MD.removeGlobal` is true
 (its default) and adds global diffusion from `MD.DiffGlobal`. torchspin does neither, and until 1.1.0
-ignored these fields without a message. From 1.1.1:
+ignored these fields without a message. From 1.2.0:
 
 - `FrameTrajwrtProt` given with `removeGlobal=True` (the default) raises: pass the protein-frame trajectory
   as `FrameTraj` to leave out the global motion, or set `removeGlobal=False` to simulate `FrameTraj`;
