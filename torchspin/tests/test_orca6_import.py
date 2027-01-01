@@ -1,7 +1,7 @@
 """ORCA 6 outputs and property files, and which g and D are read (B148-B152).
 
-The ``*_v611`` files are ORCA 6.1.1 runs of small molecules in tilted orientations (cof2, cuf2 and
-ohscan are cut down to the parts that hold the tensors)."""
+The ``*_v611`` files are ORCA 6.1.1 runs of small molecules in tilted orientations (cof2, cof2qd,
+cuf2 and ohscan are cut down to the parts that hold the tensors)."""
 import warnings
 from pathlib import Path
 
@@ -37,7 +37,7 @@ def _tensors(sys):
 
 
 @pytest.mark.parametrize('name, S, charge', [('methyl', 0.5, 0), ('nhtriplet', 1.0, 0), ('bh3anion', 0.5, -1),
-                                             ('oh_dh', 0.5, 0), ('cof2', 1.5, 0)])
+                                             ('oh_dh', 0.5, 0), ('cof2', 1.5, 0), ('cof2qd', 1.5, 0)])
 def test_main_output_and_property_file_agree(name, S, charge):
     (s1, d1), (s2, d2) = _load(name + '_v611.out'), _load(name + '_v611.property.txt')
     assert d1.orca_version == d2.orca_version == '6.1.1'
@@ -82,6 +82,18 @@ def test_multireference_reads_the_effective_hamiltonian_not_a_doublet(ending):
     np.testing.assert_allclose(np.sort(sys.g.numpy().ravel()), [1.1879986, 1.6090605, 4.2114470], atol=2e-6)
     assert abs(float(sys.D.sum())) < 1e-6 * float(sys.D.abs().max())
     assert [(k['pair'], round(k['g'][2], 3)) for k in data.kramers_g] == [(1, 11.548), (1, 11.513)]
+
+
+@pytest.mark.parametrize('ending', ['.out', '.property.txt'])
+def test_quasi_degenerate_nevpt2_is_the_last_level_and_is_named(ending):
+    """ORCA writes its g matrices to the property file under the name of CASSCF, after those of NEVPT2.  The
+    numbers are the g-factors that ORCA prints below "QDPT WITH QD-NEVPT2 ENERGIES AND CI-VECTORS"."""
+    sys, data = _load('cof2qd_v611' + ending)
+    assert data.g_source == data.D_source == 'QD-NEVPT2 effective Hamiltonian'
+    printed = (ORCA / 'cof2qd_v611.out').read_text().split('QDPT WITH QD-NEVPT2')[1].split('g-factors:')[1].split()[:3]
+    np.testing.assert_allclose(np.sort(sys.g.numpy().ravel()), np.sort(np.array(printed, dtype=float)), atol=2e-6)
+    assert [(k['source'], k['pair']) for k in data.kramers_g] == [
+        (f'{level} Kramers pair {n}', n) for level in ('CASSCF', 'NEVPT2', 'QD-NEVPT2') for n in (1, 2)]
 
 
 def test_multireference_doublet_and_poor_projection_warning():
