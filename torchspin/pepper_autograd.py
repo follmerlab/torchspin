@@ -746,7 +746,8 @@ def _pepper_autograd_single(sys: SpinSystem, exp: Experiment, opt: Options) -> t
                     col[s0:e0] = list(vals)
             return out
         all_B, all_I, all_Wl, all_P = _pep._research_missing_knots(
-            (all_B, all_I, all_Wl, all_P), (B_lo, B_hi), _search, verbose=opt.Verbosity >= 1)
+            (all_B, all_I, all_Wl, all_P), (B_lo, B_hi), _search, verbose=opt.Verbosity >= 1,
+            knots=(phi_arr, theta_arr))
     if all(b is None or b.numel() == 0 for b in all_B):
         return x, torch.zeros(nPoints, dtype=_F64)
     has_strain = any(w is not None and w.numel() > 0 for w in all_Wl)

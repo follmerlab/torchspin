@@ -6,6 +6,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- `pepper`, `pepper_autograd`: lines that leave the field range at some orientations were interpolated linearly, not with
+  the cubic spline, if the same level pair resonates a second time further out (high spin with D of about 1 cm⁻¹ at X band,
+  for example). The search beyond the range counted the second line as a missing one and dropped what it had found. For
+  S = 5/2, D = 0.99 cm⁻¹, 50 to 450 mT, `GridSize=[31, 4]` the spectrum was wrong by up to 8.6 % of its height, and it
+  jumped by 9 % between D = 1.012 and 1.014 cm⁻¹, where a fit could get caught. Now 0.55 %, without a jump (B193).
+
 ## [1.2.1] — 2027-01-01
 
 Two corrections. No other result changes.
