@@ -24,8 +24,11 @@ How salt computes the spectrum:
 
 - Resonance fields always come from matrix diagonalization.
 - ENDOR frequencies come from first-order perturbation theory for one
-  electron spin without quadrupole couplings, and from matrix
-  diagonalization otherwise.  The matrix path is also used with
+  electron spin with weak couplings, and from matrix diagonalization
+  otherwise: with a quadrupole coupling, with a zero-field splitting, and
+  when the second-order hyperfine shift exceeds 0.02 MHz (A above about
+  28 MHz at X band) in systems of up to 64 states.  Larger systems stay at
+  first order, with a warning above 0.1 MHz.  The matrix path is also used with
   `Options(Enhancement=True)` (hyperfine enhancement: the rf field couples to
   the total magnetic moment) and with a custom `SpinSystem.Ham`.
 - Both paths give the same intensity scale, |⟨i|μ⊥|j⟩|² in (MHz/mT)².
@@ -60,7 +63,10 @@ Orientation selection works as in salt: with `mwFreq` (GHz) and `ExciteWidth`
 (MHz) set, each orientation (each transition, for S > 1/2) is weighted by a
 Gaussian of the offset between its EPR transition and the microwave
 frequency.  `ExciteWidth` is the full width at half maximum of the
-excitation; `Sys.HStrain` adds to it in quadrature.
+excitation; `Sys.HStrain` adds to it in quadrature.  EasySpin's saffron
+uses a different width for the same number: multiply `ExciteWidth` and
+`HStrain` by 1.665 when you port an EasySpin script, or to repeat a
+calculation made with torchspin 1.1.0 or older.
 
 ```pycon
 >>> sel = PulseExperiment(Field=350.0, Sequence='2pESEEM', tau=0.12, dt=0.012,
