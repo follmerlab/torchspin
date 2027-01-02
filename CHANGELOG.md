@@ -6,6 +6,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+**Results that change:** `esfit` error bars (`pstd`, `ci95`, `cov`) of fits with `target='diff'` whose model has an
+offset, a baseline or a component much broader than the sweep (B192). Fitted values do not change, and neither do
+error bars with `target='fcn'` (the default) or `'int'`.
+
+### Fixed
+
+- **`esfit` with `target='diff'`: the error bar of an offset, a baseline or a broad component was far too small** (B192).
+  Differencing removes such a component from every point but the first, so the fit is pinned to the first data point and
+  its residual there is near zero whatever the noise. The error estimate read that as a parameter known exactly: for a
+  line with a constant offset, `pstd` of the offset was 260 times too small and the 95 % interval covered the true value
+  in 0.3 % of 300 noisy data sets. A point the fit is pinned to now enters the estimate with the mean squared noise of
+  its spectrum; coverage is 95 %. The other parameters of such a fit change by a few percent at most, and fits whose
+  model vanishes at the start of the sweep keep their error bars bit for bit. Error bars of this kind reported with
+  1.2.1 or earlier should be recomputed.
+
 ## [1.2.1] — 2027-01-01
 
 Two corrections. No other result changes.
