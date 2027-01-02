@@ -110,7 +110,9 @@ class FitOptions:
         else ``'fcn'``; the choice is made from the data alone, not from the
         simulator's ``Harmonic``. For ``'int'`` and ``'diff'`` the reported
         uncertainties account for the noise correlation the transformation
-        introduces. A rugged derivative fit can be started with ``'int'`` (or
+        introduces. With ``'diff'`` an offset, baseline or very broad
+        component is determined by the first data point alone; its
+        uncertainty is then computed from the mean noise of the spectrum. A rugged derivative fit can be started with ``'int'`` (or
         ``method='global'``) and finished with ``'fcn'`` from its ``pfit``.
     max_iter : int, default 2000
         Iteration or evaluation budget. Its meaning depends on ``method``:
@@ -1782,6 +1784,12 @@ def _fit_scale_baseline_lsq(
     if return_negative:
         return scale, baseline, negative
     return scale, baseline
+
+
+# For target 'int'/'diff': a data point whose plain residual has less than this fraction of
+# the noise variance (because the fit is pinned to it) gets the block's mean squared noise in
+# the sandwich instead of its own squared residual (B192).
+_LEVERAGE_C_MIN = 0.8
 
 
 def _target_transform_adjoint(X: np.ndarray, target: str) -> np.ndarray:
@@ -3724,21 +3732,35 @@ def _estimate_uncertainties(
             slices = blocks.slices
             M = np.concatenate([w * _target_transform_adjoint_rows(J[sl], options.target, shape)
                                 for sl, shape, w in zip(slices, blocks.shapes, blocks.norm_weights)])
+        noise = residuals
+        if options.target != 'fcn':
+            # these targets do not minimize the plain residuals, which therefore keep a
+            # smooth misfit from the parameter error itself; it is not noise: take out
+            # what the parameters can still explain
+            shapes = [(n_data,)] if blocks is None else blocks.shapes
+            ws = [1.0] if blocks is None else blocks.norm_weights
+            J_plain = np.concatenate([
+                _undo_target_transform_rows(J[sl] / w, options.target, shape) if w > 0 else 0.0 * J[sl]
+                for sl, shape, w in zip(slices, shapes, ws)])
+            noise = residuals - J_plain @ np.linalg.lstsq(J_plain, residuals, rcond=None)[0]
+            # A point that alone determines a parameter has a residual near zero whatever the
+            # noise, so its r^2 says nothing about the noise there and the sandwich would
+            # report that parameter as exact (B192: with 'diff', the first point of a block
+            # carries every offset, baseline or broad component).  E[r_i^2] = c_i sigma^2 with
+            # c = diag((1 - X P)(1 - X P)'), P = (J'J)^-1 M' the map from noise to parameters.
+            # Where c_i is small, use the mean squared noise of the block instead of r_i^2.
+            P = np.where(np.isnan(JtJ_inv), 0.0, JtJ_inv) @ M.T
+            XP_diag = np.einsum('ik,ki->i', J_plain, P)
+            c = 1.0 - 2.0 * XP_diag + np.einsum('ik,kl,il->i', J_plain, P @ P.T, J_plain)
+            lever = c < _LEVERAGE_C_MIN
+            if lever.any():
+                W = W.copy()
+                for sl in slices:
+                    W[sl] = np.where(lever[sl], np.mean(noise[sl] ** 2), W[sl])
         # noise correlated between neighboring points: every block counts as N_eff points
         n_eff = float(n_data)
         if options.correlated_noise:
             from torchspin.fitstats import effective_sample_size
-            noise = residuals
-            if options.target != 'fcn':
-                # these targets do not minimize the plain residuals, which therefore keep a
-                # smooth misfit from the parameter error itself; it is not noise: take out
-                # what the parameters can still explain
-                shapes = [(n_data,)] if blocks is None else blocks.shapes
-                ws = [1.0] if blocks is None else blocks.norm_weights
-                J_plain = np.concatenate([
-                    _undo_target_transform_rows(J[sl] / w, options.target, shape) if w > 0 else 0.0 * J[sl]
-                    for sl, shape, w in zip(slices, shapes, ws)])
-                noise = residuals - J_plain @ np.linalg.lstsq(J_plain, residuals, rcond=None)[0]
             n_eff, M = 0.0, np.array(M, dtype=float)
             for sl in slices:
                 n_b = effective_sample_size(noise[sl])

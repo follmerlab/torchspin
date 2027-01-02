@@ -2241,6 +2241,22 @@ on a bound costs about one more simplex run (64 to 405 extra evaluations in thos
 models without an exact Jacobian. It is a local repair, not a global search: other local minima
 remain (use `n_starts` or `'global'`).
 
+## esfit — error bars of a parameter carried by one data point (B192)
+
+With `target='diff'` the first point of each spectrum carries every offset, baseline or very broad component
+of the model, and the fit reproduces that point almost exactly. Its squared residual cannot measure the noise
+there, so after 1.2.1 `esfit` uses the mean squared noise of the spectrum for such points (those whose plain
+residual is expected to hold less than 80 % of the noise variance). Consequences:
+
+* If the noise is not uniform across the sweep, the error bar of such a parameter reflects the average noise,
+  not the noise at the first point (2.6 times too wide in a test with noise growing fourfold across the sweep).
+  The other parameters keep the estimate that follows the local noise.
+* `target='fcn'` is not changed. A model with a parameter that acts on a single data point has the same
+  problem there; this has not been seen in EPR models and is not corrected.
+* Independently of this, the correction for correlated noise (`FitOptions.correlated_noise`, on by default)
+  only ever widens error bars: for white noise the estimated `n_eff` is 4 % below `n_data` in the median
+  (400 points), so `pstd` is a few percent conservative, more with `target='int'` (up to about 10 %).
+
 ## fitstats — `target='int'`/`'diff'` and global fits (B184)
 
 `profile_likelihood` and `mcmc` took the sum of squares that `esfit` minimizes as a chi-square of
