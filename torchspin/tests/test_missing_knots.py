@@ -237,8 +237,8 @@ def test_no_research_without_missing_knots(research_calls, monkeypatch, func, gr
     seen = []
     orig = _pep._research_missing_knots
 
-    def spy(lists, rng, search, verbose=False):
-        out = orig(lists, rng, search, verbose)
+    def spy(lists, rng, search, verbose=False, knots=None):
+        out = orig(lists, rng, search, verbose, knots)
         seen.append(out is lists)
         return out
     monkeypatch.setattr(_pep, '_research_missing_knots', spy)

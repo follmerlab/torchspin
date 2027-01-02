@@ -483,7 +483,94 @@ def _merge_line_lists(a, b, width):
     return out
 
 
-def _research_missing_knots(lists, rng, search, verbose=False):
+def _without_further_resonances(lists, most, lo, hi, near=None):
+    """Drop resonances that a widened search found in addition to the missing ones.
+
+    ``most = {(u, v): n}``: the largest number of resonances of the pair at any orientation
+    before the search was widened.  Further out the same pair may resonate again at some
+    orientations.  Those resonances belong to slots that do not exist inside ``[lo, hi]``;
+    counted, they make a pair look less complete than before although every missing knot was
+    found, and the transition would fall back to linear interpolation.  If the pair has nothing
+    below ``lo``, its slots are numbered from the low-field side, so the ``n`` lowest are kept;
+    if it has nothing above ``hi``, the ``n`` highest.  With resonances on both sides the
+    numbering is ambiguous and the pair is left as it is.  Resonances inside the range are never
+    dropped (there are at most ``n``).
+
+    The pair is also left as it is where the kept resonances do not continue from one knot to the
+    next: if two resonances merge and vanish between two knots, the lowest one behind that border
+    is another line, often thousands of mT away, and a cubic through the jump would ring into the
+    range.  It shows in a kept resonance that is closer to a dropped one than to any kept one of a
+    neighboring knot (``near``: (n_orient, m) indices of the neighbors; ``None``: not checked).
+    Indexing only, so tensors stay on the graph."""
+    below, above, extra = set(), set(), set()
+    rows = []
+    for B, P in zip(lists[0], lists[3]):
+        if B is None or P is None or B.numel() == 0:
+            rows.append(None)
+            continue
+        b, pairs = B.detach().cpu().numpy(), P.detach().cpu().numpy()
+        by_pair = {uv: i for uv in most if (i := np.nonzero((pairs[:, 0] == uv[0]) & (pairs[:, 1] == uv[1]))[0]).size}
+        for uv, i in by_pair.items():
+            if (b[i] < lo).any():
+                below.add(uv)
+            if (b[i] > hi).any():
+                above.add(uv)
+            if len(i) > most[uv]:
+                extra.add(uv)
+        rows.append((b, by_pair))
+    extra -= below & above
+    if not extra:
+        return lists
+    def _parts(k, uv):
+        """Fields of the pair at knot k: (kept, dropped)."""
+        if rows[k] is None or uv not in rows[k][1]:
+            return np.zeros(0), np.zeros(0)
+        f, n = np.sort(rows[k][0][rows[k][1][uv]]), most[uv]
+        cut = max(f.size - n, 0)
+        return (f[cut:], f[:cut]) if uv in below else (f[:n], f[n:])
+
+    if near is not None:
+        for uv in list(extra):
+            parts = [_parts(k, uv) for k in range(len(rows))]
+            for j in (j for j, (_, gone) in enumerate(parts) if gone.size):
+                kept_j, gone_j = parts[j]
+                others = [parts[k][0] for k in near[j]]
+                f = np.concatenate(others) if others else np.zeros(0)
+                if f.size and (np.abs(f[:, None] - gone_j).min(axis=1) < np.abs(f[:, None] - kept_j).min(axis=1)).any():
+                    extra.discard(uv)
+                    break
+        if not extra:
+            return lists
+    out = tuple(list(x) for x in lists)
+    for k, row in enumerate(rows):
+        if row is None:
+            continue
+        b, by_pair = row
+        drop = []
+        for uv in extra & by_pair.keys():
+            i = by_pair[uv][np.argsort(b[by_pair[uv]], kind='stable')]
+            n = most[uv]
+            drop.extend((i[:max(i.size - n, 0)] if uv in below else i[n:]).tolist())
+        if drop:
+            keep = torch.as_tensor(np.setdiff1d(np.arange(b.size), drop), device=lists[0][k].device)
+            for col in out:
+                if col[k] is not None and col[k].numel():
+                    col[k] = col[k][keep]
+    return out
+
+
+def _neighboring_knots(phi, theta, m=8):
+    """(n_orient, m) indices of the knots closest to every knot of the powder grid, or ``None``
+    for fewer than three knots."""
+    from scipy.spatial import cKDTree
+    ph, th = (np.asarray(torch.as_tensor(a).detach().cpu(), dtype=float).ravel() for a in (phi, theta))
+    if ph.size < 3:
+        return None
+    v = np.stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)], axis=1)
+    return cKDTree(v).query(v, k=min(m + 1, ph.size))[1][:, 1:]
+
+
+def _research_missing_knots(lists, rng, search, verbose=False, knots=None):
     """Search again the level pairs that miss resonances at some orientations
     (B88, B75).
 
@@ -503,7 +590,9 @@ def _research_missing_knots(lists, rng, search, verbose=False):
     to the next, wider band, the others keep what they have (what is still
     missing then does not resonate at those orientations at any field nearby,
     e.g. a looping transition, and very wide windows make the detection of its
-    near-tangent resonances roundoff-sensitive).  Out-of-range positions are
+    near-tangent resonances roundoff-sensitive).  Resonances that a pair has in
+    addition, further out, do not count (:func:`_without_further_resonances`;
+    ``knots = (phi, theta)`` of the orientations).  Out-of-range positions are
     kept: projection and summation clip them to the sweep window, and the
     interpolation sees the transition at every knot.  Returns ``lists`` itself
     (same objects) when no pair is partly missing or none improves, so such
@@ -521,6 +610,7 @@ def _research_missing_knots(lists, rng, search, verbose=False):
     W = hi0 - lo0
     active = list(missing)
     acc = lists                       # main search plus every band searched so far
+    near = None                       # neighbors of every knot, when first needed
     lo_prev, hi_prev = lo0, hi0
     for f in _RESEARCH_PADS:
         lo_n, hi_n = max(0.0, lo0 - f * W), hi0 + f * W
@@ -539,6 +629,12 @@ def _research_missing_knots(lists, rng, search, verbose=False):
         acc = _merge_line_lists(acc, found, W)
         old = _pair_counts(lists[0], lists[3])
         trial = _pair_counts(acc[0], acc[3])
+        more = {uv: int(old[uv].max()) for uv in active if uv in trial and trial[uv].max() > old[uv].max()}
+        if more:
+            near = _neighboring_knots(*knots) if near is None and knots is not None else near
+            first = _without_further_resonances(acc, more, lo0, hi0, near)
+            if first is not acc:
+                acc, trial = first, _pair_counts(first[0], first[3])
         # the bands only add resonances: a pair improves if it has no fewer
         # resonances at any orientation and fewer missing
         better = [uv for uv in active if uv in trial and (trial[uv] >= old[uv]).all()
@@ -2380,7 +2476,8 @@ def _pepper_single(
                 for col, vals in zip(out, res):
                     col[s0:e0] = list(vals)
             return out
-        return _research_missing_knots(lists, exp.Range, _search, verbose=opt.Verbosity >= 1)
+        return _research_missing_knots(lists, exp.Range, _search, verbose=opt.Verbosity >= 1,
+                                       knots=(phi_arr, theta_arr))
 
     # -----------------------------------------------------------------------
     # Step 2: Spherical powder grid

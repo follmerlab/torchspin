@@ -616,6 +616,13 @@ interpolated linearly; all others keep the global cubic `G3`. This is decided pe
   they were already equal since 0.9.4). Gradients through the re-searched slots (d/dA, d/dg,
   d/dlw on the Cu case on a Ci grid and the 91Zr case) agree with converged central
   differences to 1e-6 / 4e-8 / 1e-8.
+- **A second resonance further out** (B193). The widened search may find, besides the missing first resonance of a pair, a
+  second one at some orientations. It was counted as missing at all others, so the pair looked less complete than before, the
+  search result was dropped and the slot stayed linear. Now such further resonances are left out
+  (`pepper._without_further_resonances`), if the pair leaves the range on one side only and every first resonance continues
+  that of the neighboring knots. Where two resonances merge and vanish, the lowest one behind that border is another line; a
+  cubic through the jump would ring into the range, so the slot stays linear there. S = 5/2, D = 0.9919 cm⁻¹, E/D = 0.239,
+  9.4 GHz, [50 450] mT, [31 4], largest deviation from [421 1]: 8.59 % → 0.55 % of the height.
 - **Unchanged when nothing is missing.** If every level pair has the same number of resonances
   at every orientation the re-search is not run and no slot goes linear: 29 spectra (9 grid
   symmetries, Cu with and without strain, high spin, perturbation theory, frequency sweeps,
