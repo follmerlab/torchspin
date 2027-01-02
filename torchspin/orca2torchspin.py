@@ -14,7 +14,7 @@ Supported file formats (auto-detected):
 Which tensors are used
 ----------------------
 A file can hold several g and D tensors.  The last level of theory wins (relaxed MP2 density
-after SCF in a double-hybrid run, NEVPT2 after CASSCF).  From a multireference run come the
+after SCF in a double-hybrid run, NEVPT2 and then QD-NEVPT2 after CASSCF).  From a multireference run come the
 g and D of the *effective Hamiltonian*, which belong to the true spin; the g matrices of single
 Kramers doublets belong to an effective spin 1/2 and are listed in ``OrcaData.kramers_g``.
 ``OrcaData.g_source`` and ``D_source`` say what was used.
@@ -504,7 +504,7 @@ def _scan_g_and_D(lines: list, krange: range) -> tuple:
 
     for k in krange:
         text = lines[k].strip()
-        m = re.match(r'QDPT WITH (\S+) DIAGONAL ENERGIES', text)
+        m = re.match(r'QDPT WITH (\S+) (?:DIAGONAL )?ENERGIES', text)      # the level is CASSCF, NEVPT2 or QD-NEVPT2
         if m:
             level, pair = m.group(1), None
             notes.pop('norm', None)
@@ -1266,6 +1266,12 @@ def _read_property_blocks(lines: list) -> list:
     return blocks
 
 
+def _multireference_level(block: dict, name: str) -> str:
+    """Level of theory of a multireference tensor.  ORCA 6.1 files those of QD-NEVPT2 under the block
+    names of CASSCF (g) and NEVPT2 (D); only their ``Method`` tells."""
+    return 'QD-NEVPT2' if 'QD-NEVPT2' in str(block.get('Method', [''])[0]) else name
+
+
 def _parse_proptxt6(lines: list, multiplicity: Optional[int] = None) -> list:
     """Parse an ORCA 6 property file (``name.property.txt``): one dict per geometry."""
     blocks = _read_property_blocks(lines)
@@ -1306,12 +1312,14 @@ def _parse_proptxt6(lines: list, multiplicity: Optional[int] = None) -> list:
                 source = f"{c.get('Method', [method])[0]}, {c.get('Level', [''])[0]}"
                 kind = 'density'
                 if method in ('CASSCF', 'CASPT2'):
+                    method = _multireference_level(c, method.replace('CASPT2', 'NEVPT2'))
                     n_multiref[method] = n_multiref.get(method, 0) + 1
-                    kind, source = 'multireference', method.replace('CASPT2', 'NEVPT2')
+                    kind, source = 'multireference', method
                 g_list.append(dict(kind=kind, matrix=c['g_matrix'][0], mult=None, pair=None, field_first=True,
                                    source=source, method=method, mult_=c.get('Mult', [d['multiplicity']])[0]))
             elif name.startswith('D_Tensor_') and 'd_raw' in c:
                 _, _, level, kind = name.split('_', 3)
+                level = _multireference_level(c, level)
                 heff = kind.lower() == 'heff'
                 D_list.append(dict(kind='heff' if heff else '2nd', matrix=c['d_raw'][0],
                                    source=f"{level} {'effective Hamiltonian' if heff else 'second-order perturbation theory'}"))
