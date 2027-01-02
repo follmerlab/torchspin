@@ -29,8 +29,10 @@ manifold come from `endorfrq`, optionally with hyperfine enhancement.
 ## Method
 
 1. The EPR resonance search uses `resfields_batch`.
-2. The ENDOR lines come from first-order perturbation theory when there is one electron, no Q and no
-   `Ham` (EasySpin's `perturb1`). Otherwise they come from diagonalization.
+2. The ENDOR lines come from first-order perturbation theory (EasySpin's `perturb1`) when there is one
+   electron without zero-field splitting, no Q, no `Ham`, and a second-order hyperfine shift
+   $A^2/4\nu_e$ of at most 0.02 MHz. Otherwise they come from diagonalization; with a larger shift and more
+   than 64 states the first order is kept.
 3. The powder average uses G3 interpolation and triangle projection, as in pepper.
 
 ## Validation
