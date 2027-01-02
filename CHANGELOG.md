@@ -6,6 +6,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.2.1] — 2027-01-01
+
+Two corrections. No other result changes.
+
 ### Fixed
 
 - `orca2torchspin`: ORCA 6.1 property files of QD-NEVPT2 runs gave g of the preceding NEVPT2 step, together with D of

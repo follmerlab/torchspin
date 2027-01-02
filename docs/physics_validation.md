@@ -2,7 +2,7 @@
 
 This page summarizes, for each torchspin simulator, what it computes and how well that is checked.
 Each simulator has its own page with the equations, the method, the full list of tests, and the
-limitations. This page describes torchspin 1.2.0.
+limitations. This page describes torchspin 1.2.1.
 
 | Simulator | Computes | Method | Validated against | Strongest evidence | Main caveat |
 |---|---|---|---|---|---|
