@@ -349,7 +349,7 @@ def _interp_l3_t(y: torch.Tensor, N_f: int) -> torch.Tensor:
         T = torch.cat([torch.zeros_like(y[:, :1]), Tin, torch.zeros_like(y[:, :1])], dim=1)
     C = torch.stack([y[:, :-1], y[:, 1:], T[:, :-1], T[:, 1:]], dim=1)      # (S, 4, n-1)
     yii = torch.einsum('fk,kl,slm->sfm', X, H, C)                            # (S, factor, n-1)
-    fine = yii.permute(0, 2, 1).reshape(y.shape[0], -1)                      # column-major flatten
+    fine = yii.permute(0, 2, 1).reshape(y.shape[0], yii.shape[1] * yii.shape[2])      # column-major flatten; no -1, which fails without slots
     return torch.cat([fine, y[:, -1:]], dim=1)
 
 

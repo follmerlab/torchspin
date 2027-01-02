@@ -11,6 +11,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `orca2torchspin`: ORCA 6.1 property files of QD-NEVPT2 runs gave g of the preceding NEVPT2 step, together with D of
   QD-NEVPT2, and listed the QD-NEVPT2 doublets as CASSCF. g is now that of QD-NEVPT2, as from the main output. Both
   formats name this level `QD-NEVPT2` in `g_source`, `D_source` and `kramers_g`.
+- `salt`: a frequency range without any ENDOR line raised a `RuntimeError` for axial and isotropic systems when the
+  Hamiltonian is diagonalized (`Options.Transitions='all'`, or a large hyperfine coupling). The spectrum is now zero there,
+  as it was for the other symmetries.
 
 ## [1.2.0] — 2027-01-01
 

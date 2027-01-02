@@ -259,7 +259,7 @@ def _o3_lines(Pdat: torch.Tensor, Idat: torch.Tensor, weights: torch.Tensor, tot
     from torchspin.pepper_autograd import gaussian_bins_t
     n = freq_axis.shape[0]
     pos = Pdat.reshape(-1)
-    amp = (Idat.reshape(Idat.shape[0], -1) * (weights / total_weight)).reshape(-1)
+    amp = (Idat.reshape(Idat.shape[0], weights.numel()) * (weights / total_weight)).reshape(-1)
     ok = ~torch.isnan(pos.detach())
     pos, amp = pos[ok], amp[ok]
     lw = torch.as_tensor(lw_mhz, dtype=torch.float64, device=pos.device)
